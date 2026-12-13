@@ -152,6 +152,10 @@ holds unreplayed transactions after a deadline reset (op2hfsw replays them first
 
 ## 6. Results tables (one per day, 2026-12-05 to 2026-12-13)
 
+The GPU speed boots of 2026-12-13 from 13:59 on are written up in docs/ARCTURUS-PORT.md, not here: cache cleaning removed
+(boot-arg `gpu_wc=6`), direct scan-out, kicks timed to TE, the backboardd profiles (decoded with `tools/prof/`) and the
+userland CPU fixes; SystemCheck's Effects test went from ~22 to 44-50 fps.
+
 One row per boot. Times are when the boot started; each row was read from that boot's console log (the USB log when it
 is complete, else the TWRP copy). "What changed" is the image's snapshot note in out/snapshots; "same image again" is
 a repeat boot of the row above. Frames are the TL line's `presents` counter at minutes 2, 3 and 4 (it counts up through
@@ -325,7 +329,7 @@ Rows from 20:06 (missing before) and from 21:52 on were added on 2026-12-13 from
 | Boot | What changed | CPU | Frames min 2 / 3 / 4 | Best fps | mediaserverd | Widgets | SpringBoard | Peak °C |
 |---|---|---|---|---|---|---|---|---|
 | 13:19 | 8 Dec kernel rebuilt, boost off | 3 cores, 768 MHz | 6 / 275 / – | 26.9 | 0 | 0 | 0 | 50 |
-| 13:31 | same image again, 900 s | 3 cores, 768 MHz | running now |  |  |  |  |  |
+| 13:31 | same image again, 900 s | 3 cores, 768 MHz | 6 / 6 / 6 (Home service only at 307 s, first press after 150 s; then 32 frames in 10 min with 11 more touches: frozen or still) | – | 0 | 0 | 0 | 52 |
 
 \* in the later tables: a high frame rate that does not mean speed: a still screen redrawn (5 December evening,
 the boot progress screen), or one buffer drawn while shown (9 December 20:32 and 20:41), or the power-off screen (21:22).
