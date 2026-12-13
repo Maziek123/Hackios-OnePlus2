@@ -1,0 +1,41 @@
+--- a/src/freedreno/drm/msm/msm_bo.c
++++ b/src/freedreno/drm/msm/msm_bo.c
+@@ -69,6 +69,13 @@
+    };
+    int ret;
+ 
++#ifdef __APPLE__
++   /* OnePlus 2 (2026-12-13): our kernel never purges a buffer and always answers "retained", but each request is a
++    * signed Mach message, sent for every buffer freedreno's cache takes back or hands out. Answer it here.
++    */
++   return willneed;
++#endif
++
+    /* older kernels do not support this: */
+    if (bo->dev->version < FD_VERSION_MADVISE)
+       return willneed;
+--- a/src/gallium/drivers/freedreno/a4xx/fd4_draw.c
++++ b/src/gallium/drivers/freedreno/a4xx/fd4_draw.c
+@@ -165,12 +165,16 @@
+       OUT_RING(ring, 0);
+    }
+ 
+-   /* and now binning pass: */
+-   emit.binning_pass = true;
+-   emit.dirty = dirty & ~(FD_DIRTY_BLEND);
+-   emit.vs = NULL; /* we changed key so need to refetch vs */
+-   emit.fs = NULL;
+-   draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   /* and now binning pass (OnePlus 2, 2026-12-13: only the GMEM path reads it, fd4_gmem.c emit_binning_pass; with
++    * FD_MESA_DEBUG=sysmem every batch takes render_sysmem, and building it doubled the CPU cost of each draw):
++    */
++   if (!FD_DBG(SYSMEM)) {
++      emit.binning_pass = true;
++      emit.dirty = dirty & ~(FD_DIRTY_BLEND);
++      emit.vs = NULL; /* we changed key so need to refetch vs */
++      emit.fs = NULL;
++      draw_impl(ctx, ctx->batch->binning, &emit, index_offset);
++   }
+ 
+    fd_context_all_clean(ctx);
+ 

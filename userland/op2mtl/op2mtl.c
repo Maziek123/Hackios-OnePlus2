@@ -31,6 +31,7 @@
 #include "util/u_inlines.h"
 #include "freedreno/ir3/ir3_gallium.h"   /* ir3_get_shader: what ir3 made of a fragment function (fb_read) */
 #include "util/u_sampler.h"
+#include "util/u_gen_mipmap.h"
 #include "util/u_memory.h"
 #include "util/ralloc.h"
 #include <xf86drm.h>
@@ -92,6 +93,41 @@ pixel_format(uint32_t f)
    switch (f) {
    case 1:   return PIPE_FORMAT_A8_UNORM;
    case 10:  return PIPE_FORMAT_R8_UNORM;
+   /* 2026-12-09: the integer, signed and packed formats (SystemCheck metal.store.uint, metal.packed32); the
+    * values are MTLPixelFormat's (Metal headers, iOS 15.5 SDK). fd4 refuses what it cannot sample at creation. */
+   case 11:  return PIPE_FORMAT_R8_SRGB;
+   case 12:  return PIPE_FORMAT_R8_SNORM;
+   case 13:  return PIPE_FORMAT_R8_UINT;
+   case 14:  return PIPE_FORMAT_R8_SINT;
+   case 20:  return PIPE_FORMAT_R16_UNORM;
+   case 22:  return PIPE_FORMAT_R16_SNORM;
+   case 23:  return PIPE_FORMAT_R16_UINT;
+   case 24:  return PIPE_FORMAT_R16_SINT;
+   case 32:  return PIPE_FORMAT_R8G8_SNORM;
+   case 33:  return PIPE_FORMAT_R8G8_UINT;
+   case 34:  return PIPE_FORMAT_R8G8_SINT;
+   case 53:  return PIPE_FORMAT_R32_UINT;
+   case 54:  return PIPE_FORMAT_R32_SINT;
+   case 60:  return PIPE_FORMAT_R16G16_UNORM;
+   case 62:  return PIPE_FORMAT_R16G16_SNORM;
+   case 63:  return PIPE_FORMAT_R16G16_UINT;
+   case 64:  return PIPE_FORMAT_R16G16_SINT;
+   case 72:  return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case 73:  return PIPE_FORMAT_R8G8B8A8_UINT;
+   case 74:  return PIPE_FORMAT_R8G8B8A8_SINT;
+   case 91:  return PIPE_FORMAT_R10G10B10A2_UINT;
+   case 92:  return PIPE_FORMAT_R11G11B10_FLOAT;
+   case 93:  return PIPE_FORMAT_R9G9B9E5_FLOAT;
+   case 94:  return PIPE_FORMAT_B10G10R10A2_UNORM;
+   case 103: return PIPE_FORMAT_R32G32_UINT;
+   case 104: return PIPE_FORMAT_R32G32_SINT;
+   case 105: return PIPE_FORMAT_R32G32_FLOAT;
+   case 110: return PIPE_FORMAT_R16G16B16A16_UNORM;
+   case 112: return PIPE_FORMAT_R16G16B16A16_SNORM;
+   case 113: return PIPE_FORMAT_R16G16B16A16_UINT;
+   case 114: return PIPE_FORMAT_R16G16B16A16_SINT;
+   case 123: return PIPE_FORMAT_R32G32B32A32_UINT;
+   case 124: return PIPE_FORMAT_R32G32B32A32_SINT;
    case 25:  return PIPE_FORMAT_R16_FLOAT;
    case 30:  return PIPE_FORMAT_R8G8_UNORM;
    case 55:  return PIPE_FORMAT_R32_FLOAT;
@@ -254,7 +290,8 @@ primitive(uint32_t p, enum mesa_prim *out)
 
 /* -- objects ------------------------------------------------------------------------------------------ */
 
-#define STAGES 2   /* 0 vertex, 1 fragment */
+#define STAGES 3   /* 0 vertex, 1 fragment, 2 compute (OP2MTL_STAGE_COMPUTE: bindings only, no pipeline stage) */
+#define RSTAGES 2  /* the render stages */
 #define MAX_TEX 16
 #define MAX_FENCES 64
 
@@ -280,6 +317,8 @@ struct op2mtl_texture {
    struct pipe_sampler_view *view;
    struct pipe_surface *surf;
    uint32_t w, h;
+   uint32_t base;                     /* a view's first level of res (op2mtl_texture_view); 0 for a texture */
+   uint32_t layer, layers;            /* first layer of res (cube face / array slice) and how many it shows */
 };
 
 struct op2mtl_sampler {
@@ -296,6 +335,7 @@ struct op2mtl_pipeline {
    unsigned num_vb;                   /* gallium vertex buffer slots */
    int vb_metal[OP2MTL_MAX_BUFFERS];  /* slot -> Metal buffer index */
    uint32_t ubo[STAGES], ssbo[STAGES];        /* Metal buffer indices read as constant / device buffers */
+   uint32_t vs_pulled;                /* vertex `device` buffers read as constant buffers (vs_ssbo_to_ubo): whole size */
    uint32_t textures[STAGES];
    uint32_t samplers[STAGES];
    void *inline_sampler[STAGES][PIPE_MAX_SAMPLERS];
@@ -336,7 +376,7 @@ struct op2mtl_device {
    pthread_mutex_t lock;
    struct pipe_screen *screen;
    struct pipe_context *pipe;
-   const nir_shader_compiler_options *nir_opts[STAGES];
+   const nir_shader_compiler_options *nir_opts[STAGES];   /* [2]: compute */
    void *dsa, *rast[3];               /* rasterizer without / with scissor; [2] OP2MTL_SOLID: no scissor, no z clip */
    bool solid;                        /* OP2MTL_SOLID (metal=163): magenta, full viewport, rast[2] */
    bool solid_rt;                     /* OP2MTL_SOLIDRT (metal=2083): colour 0 only, blend_plain */
@@ -833,6 +873,7 @@ op2mtl_device_open(void)
       return fail("device: %s gave no context", dev->screen->get_name(dev->screen));
    dev->nir_opts[0] = dev->screen->get_compiler_options(dev->screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_VERTEX);
    dev->nir_opts[1] = dev->screen->get_compiler_options(dev->screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_FRAGMENT);
+   dev->nir_opts[2] = dev->screen->get_compiler_options(dev->screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
    tcache_init(&dev->tcache);
 
    dev->dsa = dev->pipe->create_depth_stencil_alpha_state(dev->pipe,
@@ -1394,7 +1435,7 @@ translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_sha
    }
    struct air_to_nir_options opts = { .constants = fc, .num_constants = num_fc };
    const char *err = NULL;
-   unsigned s = want == MESA_SHADER_VERTEX ? 0 : 1;
+   unsigned s = want == MESA_SHADER_VERTEX ? 0 : want == MESA_SHADER_FRAGMENT ? 1 : 2;
    struct tcache *c = &dev->tcache;
    unsigned char key[20];
    nir_shader *nir = NULL;
@@ -1470,6 +1511,75 @@ link_varyings(nir_shader *fs, const struct air_shader_info *vinfo, const struct 
       }
       var->data.location = to;
    }
+}
+
+/*
+ * A vertex function that reads its vertices out of a `device` buffer by [[vertex_id]] (vertex pulling: SystemCheck's
+ * v_colored, SpriteKit, SceneKit) compiles to load_ssbo. The A4xx has no shader buffers in the vertex stage
+ * (freedreno_screen.c offers them to FS and CS only: one state block, shared with the images), so those reads gave
+ * zeros and the triangles collapsed to black (metal.vbuffer, 2026-12-08). A buffer the function never writes is
+ * read as a constant buffer instead: ir3 reads a constant buffer at a run-time offset with ldg from its address, at
+ * any size. Only 32-bit loads at a constant index: anything else keeps the old path. Returns the converted indices.
+ */
+static uint32_t
+vs_ssbo_to_ubo(nir_shader *s)
+{
+   uint32_t keep = 0, read = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            int src = -1;
+            switch (in->intrinsic) {
+            case nir_intrinsic_load_ssbo:
+               if (!nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) >= 32)
+                  return 0;   /* an index computed at run time: leave this function alone */
+               if (in->def.bit_size != 32)
+                  keep |= 1u << nir_src_as_uint(in->src[0]);
+               else
+                  read |= 1u << nir_src_as_uint(in->src[0]);
+               continue;
+            case nir_intrinsic_store_ssbo: src = 1; break;
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_get_ssbo_size: src = 0; break;
+            default:
+               if (strstr(nir_intrinsic_infos[in->intrinsic].name, "ssbo"))
+                  return 0;   /* some other buffer access this does not know: leave it all */
+               continue;
+            }
+            if (!nir_src_is_const(in->src[src]))
+               return 0;
+            if (nir_src_as_uint(in->src[src]) < 32)
+               keep |= 1u << nir_src_as_uint(in->src[src]);
+         }
+      }
+   }
+   uint32_t convert = read & ~keep;
+   if (!convert)
+      return 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_ssbo || !(convert & (1u << nir_src_as_uint(in->src[0]))))
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *v = nir_load_ubo(&b, in->def.num_components, 32, in->src[0].ssa, in->src[1].ssa,
+                                      .access = nir_intrinsic_access(in), .align_mul = nir_intrinsic_align_mul(in),
+                                      .align_offset = nir_intrinsic_align_offset(in), .range_base = 0, .range = ~0u);
+            nir_def_rewrite_uses(&in->def, v);
+            nir_instr_remove(instr);
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+   return convert;
 }
 
 static void
@@ -1569,6 +1679,7 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
              left_v || left_f ? " SOME LEFT (fd4 skips)" : "", d->vertex.name, d->fragment.name);
       }
    }
+   p->vs_pulled = vs_ssbo_to_ubo(vs);
    link_varyings(fs, &vinfo, &finfo, d->vertex.name, d->fragment.name);
    if (lower_point_coord(fs))
       say("pipeline: %s reads [[point_coord]]: a PNTC input", d->fragment.name);
@@ -1733,6 +1844,14 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
 
    note_resources(p, 0, &vinfo);
    note_resources(p, 1, &finfo);
+   if (p->vs_pulled) {
+      p->ssbo[0] &= ~p->vs_pulled;
+      p->ubo[0] |= p->vs_pulled;
+      static unsigned said_pull;
+      if (said_pull++ < 20)
+         say("pipeline: %s reads device buffers 0x%x: as constant buffers (no vertex SSBOs on A4xx)", d->vertex.name,
+             p->vs_pulled);
+   }
 
    struct pipe_blend_state bs = { .independent_blend_enable = 1 };
    for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++) {
@@ -1836,6 +1955,7 @@ texture_wrap(op2mtl_device *dev, struct pipe_resource *res, uint32_t w, uint32_t
    t->res = res;
    t->w = w;
    t->h = h;
+   t->layers = res->target == PIPE_TEXTURE_3D ? 1 : res->array_size;
    struct pipe_sampler_view vt;
    u_sampler_view_default_template(&vt, res, res->format);
    t->view = dev->pipe->create_sampler_view(dev->pipe, res, &vt);
@@ -1844,26 +1964,110 @@ texture_wrap(op2mtl_device *dev, struct pipe_resource *res, uint32_t w, uint32_t
    return t;
 }
 
+/* newTextureViewWithPixelFormat:textureType:levels:slices: on a 2D texture: the same memory from level `base`, `count`
+ * levels, read as `mtl_format` (same block size; 0 keeps the format). Its sampler view starts at `base` and its render
+ * surface is level `base`, so a pass drawing "into level 1" of a chain draws into a view of it (2026-12-09). */
+static const enum pipe_texture_target kind_target[3] = { PIPE_TEXTURE_2D, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE };
+
+OP2MTL_API op2mtl_texture *
+op2mtl_texture_view(op2mtl_texture *t, uint32_t mtl_format, uint32_t base, uint32_t count)
+{
+   return t ? op2mtl_texture_view_layers(t, mtl_format, base, count, 0, t->layers,
+                                         t->res->target == PIPE_TEXTURE_CUBE && !t->layer && t->layers == 6 ? 2 :
+                                         t->layers > 1 ? 1 : 0)
+            : fail("texture view: no texture");
+}
+
+/* the same with layers: `layer`.. `nlayers` of them (cube faces 0-5 +X -X +Y -Y +Z -Z), seen as kind 0 2D (one layer),
+ * 1 a 2D array or 2 a cube (six). Its passes draw into level `base`, layer `layer`. */
+OP2MTL_API op2mtl_texture *
+op2mtl_texture_view_layers(op2mtl_texture *t, uint32_t mtl_format, uint32_t base, uint32_t count, uint32_t layer,
+                           uint32_t nlayers, uint32_t kind)
+{
+   if (!t)
+      return fail("texture view: no texture");
+   if (!nlayers || layer + nlayers > t->layers || kind > 2 || (kind == 0 && nlayers != 1) ||
+       (kind == 2 && nlayers != 6))
+      return fail("texture view: layers %u+%u of %u as kind %u", layer, nlayers, t->layers, kind);
+   layer += t->layer;
+   op2mtl_device *dev = t->dev;
+   enum pipe_format f = mtl_format ? pixel_format(mtl_format) : t->res->format;
+   base += t->base;
+   if (f == PIPE_FORMAT_NONE)
+      return fail("texture view: MTLPixelFormat %u is not mapped", mtl_format);
+   if (util_format_get_blocksize(f) != util_format_get_blocksize(t->res->format))
+      return fail("texture view: %s as %s: block sizes differ", util_format_short_name(t->res->format),
+                  util_format_short_name(f));
+   if (!count || base + count - 1 > t->res->last_level)
+      return fail("texture view: levels %u..%u of %u", base, base + count - 1, t->res->last_level + 1);
+   pthread_mutex_lock(&dev->lock);
+   op2mtl_texture *v = CALLOC_STRUCT(op2mtl_texture);
+   v->dev = dev;
+   pipe_resource_reference(&v->res, t->res);
+   v->base = base;
+   v->layer = layer;
+   v->layers = nlayers;
+   v->w = u_minify(t->res->width0, base);
+   v->h = u_minify(t->res->height0, base);
+   struct pipe_sampler_view vt;
+   u_sampler_view_default_template(&vt, t->res, f);
+   vt.target = kind_target[kind];
+   vt.u.tex.first_level = base;
+   vt.u.tex.last_level = base + count - 1;
+   vt.u.tex.first_layer = layer;
+   vt.u.tex.last_layer = layer + nlayers - 1;
+   v->view = dev->pipe->create_sampler_view(dev->pipe, t->res, &vt);
+   if ((t->res->bind & PIPE_BIND_RENDER_TARGET) &&
+       dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_RENDER_TARGET)) {
+      struct pipe_surface st = { .format = f };
+      st.u.tex.level = base;
+      st.u.tex.first_layer = st.u.tex.last_layer = layer;
+      v->surf = dev->pipe->create_surface(dev->pipe, t->res, &st);
+   }
+   pthread_mutex_unlock(&dev->lock);
+   return v;
+}
+
 OP2MTL_API op2mtl_texture *
 op2mtl_texture_new(op2mtl_device *dev, uint32_t mtl_format, uint32_t w, uint32_t h, uint32_t levels,
                    uint32_t usage)
 {
+   return op2mtl_texture_new_layers(dev, mtl_format, w, h, levels, usage, 0, 1);
+}
+
+/* kind 0 2D, 1 a 2D array of `layers`, 2 a cube (layers 6) (2026-12-09: SystemCheck metal.mipmaps and
+ * metal.view.range draw into, read and mipmap cube faces; MTLTextureType 3 and 5) */
+OP2MTL_API op2mtl_texture *
+op2mtl_texture_new_layers(op2mtl_device *dev, uint32_t mtl_format, uint32_t w, uint32_t h, uint32_t levels,
+                          uint32_t usage, uint32_t kind, uint32_t layers)
+{
+   if (kind > 2 || !layers || (kind == 2 && layers != 6) || (kind == 0 && layers != 1) || layers > 2048)
+      return fail("texture: kind %u with %u layers", kind, layers);
    enum pipe_format f = pixel_format(mtl_format);
    if (f == PIPE_FORMAT_NONE)
       return fail("texture: MTLPixelFormat %u is not mapped", mtl_format);
    unsigned bind = PIPE_BIND_SAMPLER_VIEW;
-   if ((usage & 4) && dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
-                                                       PIPE_BIND_RENDER_TARGET))
+   /* a mip chain is a render target too: generateMipmapsForTexture draws each level (u_gen_mipmap) */
+   if ((usage & 4 || levels > 1) && dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
+                                                                     PIPE_BIND_RENDER_TARGET))
       bind |= PIPE_BIND_RENDER_TARGET;
+   /* MTLTextureUsageShaderWrite: a kernel's storage image (op2mtl_dispatch). fd4's is_format_supported never answers
+    * yes for PIPE_BIND_SHADER_IMAGE (fd4_screen.c has no case for it: every image-writing test of SystemCheck's Metal
+    * tab got "not made with ShaderWrite", 2026-12-09), while fd4_image.c takes any format with a colour and a texture
+    * format: the same test as a render target, which is what is asked here. */
+   if ((usage & 2) && dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
+                                                       PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))
+      bind |= PIPE_BIND_SHADER_IMAGE;
    pthread_mutex_lock(&dev->lock);
    struct pipe_resource *res = dev->screen->resource_create(dev->screen, &(struct pipe_resource){
-      .target = PIPE_TEXTURE_2D, .format = f, .width0 = w, .height0 = h, .depth0 = 1, .array_size = 1,
+      .target = kind_target[kind], .format = f, .width0 = w, .height0 = h, .depth0 = 1, .array_size = (uint16_t)layers,
       .last_level = levels ? levels - 1 : 0, .bind = bind,
    });
    op2mtl_texture *t = res ? texture_wrap(dev, res, w, h) : NULL;
    pthread_mutex_unlock(&dev->lock);
    if (!t)
-      return fail("texture: %ux%u %s could not be made", w, h, util_format_short_name(f));
+      return fail("texture: %ux%u %s%s could not be made", w, h, util_format_short_name(f),
+                  kind == 2 ? " cube" : kind == 1 ? " array" : "");
    return t;
 }
 
@@ -1904,8 +2108,8 @@ op2mtl_texture_replace(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y
                        const void *bytes, size_t bpr)
 {
    pthread_mutex_lock(&t->dev->lock);
-   t->dev->pipe->texture_subdata(t->dev->pipe, t->res, level, PIPE_MAP_WRITE,
-                                 &(struct pipe_box){ .x = (int)x, .y = (int)y, .width = (int)w,
+   t->dev->pipe->texture_subdata(t->dev->pipe, t->res, level + t->base, PIPE_MAP_WRITE,
+                                 &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w,
                                                      .height = (int)h, .depth = 1 },
                                  bytes, (unsigned)bpr, (unsigned)(bpr * h));
    pthread_mutex_unlock(&t->dev->lock);
@@ -1918,8 +2122,9 @@ op2mtl_texture_read(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, u
 {
    pthread_mutex_lock(&t->dev->lock);
    struct pipe_transfer *xfer = NULL;
-   const uint8_t *src = t->dev->pipe->texture_map(t->dev->pipe, t->res, level, PIPE_MAP_READ,
-      &(struct pipe_box){ .x = (int)x, .y = (int)y, .width = (int)w, .height = (int)h, .depth = 1 }, &xfer);
+   const uint8_t *src = t->dev->pipe->texture_map(t->dev->pipe, t->res, level + t->base, PIPE_MAP_READ,
+      &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w, .height = (int)h, .depth = 1 },
+      &xfer);
    if (src) {
       size_t row = (size_t)w * util_format_get_blocksize(t->res->format);
       for (uint32_t r = 0; r < h; r++)
@@ -1941,10 +2146,155 @@ op2mtl_texture_copy(op2mtl_texture *src, uint32_t src_level, uint32_t src_x, uin
                   util_format_name(dst->res->format)), false;
    op2mtl_device *dev = src->dev;
    pthread_mutex_lock(&dev->lock);
-   struct pipe_box box = { .x = (int)src_x, .y = (int)src_y, .width = (int)w, .height = (int)h, .depth = 1 };
-   dev->pipe->resource_copy_region(dev->pipe, dst->res, dst_level, dst_x, dst_y, 0, src->res, src_level, &box);
+   struct pipe_box box = { .x = (int)src_x, .y = (int)src_y, .z = (int)src->layer, .width = (int)w, .height = (int)h,
+                           .depth = 1 };
+   dev->pipe->resource_copy_region(dev->pipe, dst->res, dst_level + dst->base, dst_x, dst_y, dst->layer, src->res,
+                                   src_level + src->base, &box);
    pthread_mutex_unlock(&dev->lock);
    return true;
+}
+
+/* -- blits (2026-12-09) ------------------------------------------------------------------------------------ *
+ * MTLBlitCommandEncoder's buffer work. OP2Metal used to memcpy buffers at encode time and had no buffer <-> texture
+ * copies or mipmaps at all (SystemCheck: metal.blit, metal.blit.copy, metal.mipmaps). Each of these maps WITHOUT
+ * PIPE_MAP_UNSYNCHRONIZED: freedreno first flushes and waits for any GPU work that writes (or, for a write, reads)
+ * the resource, so the copy lands in Metal's order after everything encoded before it, on the CPU. Fine for the
+ * sizes blits are used for here; a GPU copy path can come later. */
+
+static void *
+map_range(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t len, unsigned access, struct pipe_transfer **x)
+{
+   if (!b || off > b->size || len > b->size - off)
+      return NULL;
+   return pipe_buffer_map_range(dev->pipe, b->res, (unsigned)off, (unsigned)len, access, x);
+}
+
+OP2MTL_API bool
+op2mtl_buffer_copy(op2mtl_device *dev, op2mtl_buffer *src, size_t src_off, op2mtl_buffer *dst, size_t dst_off,
+                   size_t size)
+{
+   if (!size)
+      return true;
+   pthread_mutex_lock(&dev->lock);
+   bool ok = false;
+   struct pipe_transfer *xs = NULL, *xd = NULL;
+   if (src == dst) {
+      size_t lo = MIN2(src_off, dst_off), hi = MAX2(src_off, dst_off) + size;
+      uint8_t *p = map_range(dev, src, lo, hi - lo, PIPE_MAP_READ | PIPE_MAP_WRITE, &xs);
+      if (p) {
+         memmove(p + (dst_off - lo), p + (src_off - lo), size);
+         pipe_buffer_unmap(dev->pipe, xs);
+         ok = true;
+      }
+   } else {
+      const uint8_t *s = map_range(dev, src, src_off, size, PIPE_MAP_READ, &xs);
+      uint8_t *d = s ? map_range(dev, dst, dst_off, size, PIPE_MAP_WRITE, &xd) : NULL;
+      if (d) {
+         memcpy(d, s, size);
+         ok = true;
+      }
+      if (xd)
+         pipe_buffer_unmap(dev->pipe, xd);
+      if (xs)
+         pipe_buffer_unmap(dev->pipe, xs);
+   }
+   pthread_mutex_unlock(&dev->lock);
+   return ok ? true : (fail("buffer copy: %zu bytes at %zu -> %zu out of range", size, src_off, dst_off), false);
+}
+
+OP2MTL_API bool
+op2mtl_buffer_fill(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t size, uint8_t value)
+{
+   if (!size)
+      return true;
+   pthread_mutex_lock(&dev->lock);
+   struct pipe_transfer *x = NULL;
+   uint8_t *p = map_range(dev, b, off, size, PIPE_MAP_WRITE, &x);
+   if (p) {
+      memset(p, value, size);
+      pipe_buffer_unmap(dev->pipe, x);
+   }
+   pthread_mutex_unlock(&dev->lock);
+   return p ? true : (fail("buffer fill: %zu bytes at %zu out of range", size, off), false);
+}
+
+/* read bytes of a buffer once the GPU has finished writing them (indirect arguments) */
+OP2MTL_API bool
+op2mtl_buffer_read(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t size, void *out)
+{
+   pthread_mutex_lock(&dev->lock);
+   struct pipe_transfer *x = NULL;
+   const uint8_t *p = map_range(dev, b, off, size, PIPE_MAP_READ, &x);
+   if (p) {
+      memcpy(out, p, size);
+      pipe_buffer_unmap(dev->pipe, x);
+   }
+   pthread_mutex_unlock(&dev->lock);
+   return p ? true : (fail("buffer read: %zu bytes at %zu out of range", size, off), false);
+}
+
+OP2MTL_API bool
+op2mtl_buffer_to_texture(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t bpr, op2mtl_texture *t,
+                         uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+   if (!w || !h)
+      return true;
+   size_t len = bpr * (h - 1) + (size_t)util_format_get_stride(t->res->format, w);
+   pthread_mutex_lock(&dev->lock);
+   struct pipe_transfer *xs = NULL;
+   const uint8_t *s = map_range(dev, b, off, len, PIPE_MAP_READ, &xs);
+   if (s) {
+      dev->pipe->texture_subdata(dev->pipe, t->res, level + t->base, PIPE_MAP_WRITE,
+                                 &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w,
+                                                     .height = (int)h, .depth = 1 },
+                                 s, (unsigned)bpr, (unsigned)(bpr * h));
+      pipe_buffer_unmap(dev->pipe, xs);
+   }
+   pthread_mutex_unlock(&dev->lock);
+   return s ? true : (fail("buffer to texture: %zu bytes at %zu out of range", len, off), false);
+}
+
+OP2MTL_API bool
+op2mtl_texture_to_buffer(op2mtl_device *dev, op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
+                         uint32_t h, op2mtl_buffer *b, size_t off, size_t bpr)
+{
+   if (!w || !h)
+      return true;
+   size_t row = (size_t)util_format_get_stride(t->res->format, w);
+   size_t len = bpr * (h - 1) + row;
+   pthread_mutex_lock(&dev->lock);
+   struct pipe_transfer *xt = NULL, *xb = NULL;
+   const uint8_t *s = dev->pipe->texture_map(dev->pipe, t->res, level + t->base, PIPE_MAP_READ,
+      &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w, .height = (int)h, .depth = 1 },
+      &xt);
+   uint8_t *d = s ? map_range(dev, b, off, len, PIPE_MAP_WRITE, &xb) : NULL;
+   if (d) {
+      unsigned rows = util_format_get_nblocksy(t->res->format, h);
+      for (unsigned r = 0; r < rows; r++)
+         memcpy(d + r * bpr, s + r * xt->stride, MIN2(row, bpr));
+   }
+   if (xb)
+      pipe_buffer_unmap(dev->pipe, xb);
+   if (xt)
+      dev->pipe->texture_unmap(dev->pipe, xt);
+   pthread_mutex_unlock(&dev->lock);
+   return d ? true : (fail("texture to buffer: %s", s ? "the buffer range is out of range" : "texture not readable"),
+                      false);
+}
+
+/* generateMipmapsForTexture: levels 1.. from level 0, linear, on the GPU (u_gen_mipmap: one blit per level) */
+OP2MTL_API bool
+op2mtl_texture_generate_mipmaps(op2mtl_device *dev, op2mtl_texture *t)
+{
+   if (!t || t->base >= t->res->last_level)
+      return true;
+   pthread_mutex_lock(&dev->lock);
+   bool ok = !dev->in_pass &&
+             util_gen_mipmap(dev->pipe, t->res, t->res->format, t->base, t->res->last_level, t->layer,
+                             t->layer + t->layers - 1, PIPE_TEX_FILTER_LINEAR);
+   pthread_mutex_unlock(&dev->lock);
+   return ok ? true : (fail("mipmaps: %s %ux%u, %u levels: not generated%s", util_format_short_name(t->res->format),
+                            t->w, t->h, t->res->last_level + 1, dev->in_pass ? " (inside a render pass)" : ""), false);
 }
 
 OP2MTL_API void
@@ -2369,7 +2719,7 @@ bind_for_draw(op2mtl_device *dev)
    }
    pipe->set_vertex_buffers(pipe, p->num_vb, vb);
 
-   for (unsigned st = 0; st < STAGES; st++) {
+   for (unsigned st = 0; st < RSTAGES; st++) {
       enum pipe_shader_type ps = st == 0 ? PIPE_SHADER_VERTEX : PIPE_SHADER_FRAGMENT;
       u_foreach_bit(i, p->ubo[st]) {
          struct binding *b = &dev->bind[st][i];
@@ -2389,7 +2739,7 @@ bind_for_draw(op2mtl_device *dev)
             return fail("draw: %s constant buffer %u is not bound", st ? "fragment" : "vertex", i), false;
          pipe->set_constant_buffer(pipe, ps, i, false, &(struct pipe_constant_buffer){
             .buffer = res, .buffer_offset = (unsigned)(b->bytes || res == dev->zero_ubo ? 0 : b->offset),
-            .buffer_size = (unsigned)MIN2(size, 65536) });
+            .buffer_size = (unsigned)(st == 0 && (p->vs_pulled & (1u << i)) ? size : MIN2(size, 65536)) });
       }
       if (p->ssbo[st]) {
          struct pipe_shader_buffer sb[32];
@@ -2574,6 +2924,250 @@ op2mtl_pass_end(op2mtl_device *dev)
    dev->att0 = NULL;
    memset(dev->att, 0, sizeof dev->att);
    pthread_mutex_unlock(&dev->lock);
+}
+
+/* -- compute (2026-12-08) ------------------------------------------------------------------------------- *
+ * SystemCheck's Metal tab: every kernel test said "no compute encoder", and CoreImage, MPS and the blits Metal does
+ * with kernels need one. fd4 has compute (fd4_compute.c) and ir3 compiles a variable workgroup size (Metal's
+ * threadsPerThreadgroup is a dispatch argument, so the size comes with each launch_grid). One compute state per
+ * kernel; bindings are dev->bind/tex/smp[OP2MTL_STAGE_COMPUTE]. */
+
+struct op2mtl_kernel {
+   op2mtl_device *dev;
+   void *mem;
+   void *cso;
+   char name[64];
+   uint32_t ubo, ssbo, ssbo_written, textures, images, samplers;
+   void *inline_sampler[PIPE_MAX_SAMPLERS];
+   unsigned shared_bytes;             /* static threadgroup memory, plus room for a [[threadgroup(0)]] argument */
+   unsigned static_bytes;             /* the function's own threadgroup arrays */
+   unsigned max_threads;
+};
+
+/* a 16-bit value stored to an image goes in as 32 bits: the A4xx stib takes no half sources (ir3_validate.c:452 on
+ * SystemCheck's k_gradient16, 2026-12-08); the image's own format does the packing either way */
+static bool
+widen_16bit_image_stores(nir_shader *s)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_image_deref_store && in->intrinsic != nir_intrinsic_image_store &&
+                in->intrinsic != nir_intrinsic_bindless_image_store)
+               continue;
+            nir_def *v = in->src[3].ssa;
+            if (v->bit_size != 16)
+               continue;
+            nir_alu_type t = nir_intrinsic_src_type(in);
+            b.cursor = nir_before_instr(instr);
+            nir_def *w = nir_alu_type_get_base_type(t) == nir_type_float ? nir_f2f32(&b, v) :
+                         nir_alu_type_get_base_type(t) == nir_type_int ? nir_i2i32(&b, v) : nir_u2u32(&b, v);
+            nir_src_rewrite(&in->src[3], w);
+            nir_intrinsic_set_src_type(in, nir_alu_type_get_base_type(t) | 32);
+            progress = true;
+         }
+      }
+      nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+OP2MTL_API op2mtl_kernel *
+op2mtl_kernel_new(op2mtl_device *dev, const struct op2mtl_function *fn)
+{
+   op2mtl_kernel *k = CALLOC_STRUCT(op2mtl_kernel);
+   k->dev = dev;
+   k->mem = ralloc_context(NULL);
+   snprintf(k->name, sizeof k->name, "%s", fn->name ? fn->name : "?");
+   pthread_mutex_lock(&dev->lock);
+   struct air_shader_info info;
+   nir_shader *cs = translate(dev, k->mem, fn, MESA_SHADER_COMPUTE, &info);
+   if (!cs)
+      goto bad;
+   lower_scratch(cs);
+   if (widen_16bit_image_stores(cs))
+      say("kernel: %s stores 16-bit values to an image: widened to 32 bits", k->name);
+   cs->info.workgroup_size[0] = cs->info.workgroup_size[1] = cs->info.workgroup_size[2] = 0;
+   cs->info.workgroup_size_variable = true;
+   finalize_for_gallium(cs);
+
+   for (unsigned i = 0; i < info.num_resources; i++) {
+      const struct air_resource *r = &info.resources[i];
+      if (r->index >= 32)
+         continue;
+      switch (r->kind) {
+      case AIR_RESOURCE_CONSTANT_BUFFER: k->ubo |= 1u << r->index; break;
+      case AIR_RESOURCE_DEVICE_BUFFER:
+         k->ssbo |= 1u << r->index;
+         if (r->write || r->ir_write)
+            k->ssbo_written |= 1u << r->index;
+         break;
+      case AIR_RESOURCE_TEXTURE: if (!r->null_texture) k->textures |= 1u << r->index; break;
+      case AIR_RESOURCE_IMAGE: k->images |= 1u << r->index; break;
+      case AIR_RESOURCE_SAMPLER: k->samplers |= 1u << r->index; break;
+      default: break;
+      }
+   }
+   /* the inline (constexpr) samplers: the same code as a render pipeline's, through a scratch pipeline */
+   {
+      op2mtl_pipeline tmp = { .dev = dev };
+      note_resources(&tmp, 0, &info);
+      memcpy(k->inline_sampler, tmp.inline_sampler[0], sizeof k->inline_sampler);
+   }
+
+   uint64_t local_max = 0, threads_max = 0;
+   dev->screen->get_compute_param(dev->screen, PIPE_SHADER_IR_NIR, PIPE_COMPUTE_CAP_MAX_LOCAL_SIZE, &local_max);
+   dev->screen->get_compute_param(dev->screen, PIPE_SHADER_IR_NIR, PIPE_COMPUTE_CAP_MAX_THREADS_PER_BLOCK,
+                                  &threads_max);
+   k->static_bytes = MAX2(cs->info.shared_size, info.threadgroup_bytes);
+   k->shared_bytes = k->static_bytes;
+   if (info.has_threadgroup_arg) {
+      /* sized by setThreadgroupMemoryLength: at encode time, after the state exists: whatever is left */
+      k->shared_bytes = MAX2(k->shared_bytes, (unsigned)(local_max ? local_max : 16384));
+   }
+   if (local_max && k->shared_bytes > local_max) {
+      fail("kernel %s: %u bytes of threadgroup memory, the GPU has %llu", k->name, k->shared_bytes,
+           (unsigned long long)local_max);
+      goto bad;
+   }
+   cs->info.shared_size = k->shared_bytes;
+   k->max_threads = threads_max ? (unsigned)threads_max : 256;
+   k->cso = dev->pipe->create_compute_state(dev->pipe, &(struct pipe_compute_state){
+      .ir_type = PIPE_SHADER_IR_NIR, .prog = cs, .static_shared_mem = k->shared_bytes });
+   pthread_mutex_unlock(&dev->lock);
+   if (!k->cso) {
+      op2mtl_kernel_free(k);
+      return fail("kernel %s: the driver refused it", fn->name ? fn->name : "?");
+   }
+   say("kernel: %s: ubo 0x%x ssbo 0x%x (written 0x%x) tex 0x%x img 0x%x smp 0x%x, %u bytes shared", k->name, k->ubo,
+       k->ssbo, k->ssbo_written, k->textures, k->images, k->samplers, k->shared_bytes);
+   return k;
+
+bad:
+   pthread_mutex_unlock(&dev->lock);
+   op2mtl_kernel_free(k);
+   return NULL;
+}
+
+OP2MTL_API void
+op2mtl_kernel_free(op2mtl_kernel *k)
+{
+   if (!k)
+      return;
+   struct pipe_context *pipe = k->dev->pipe;
+   pthread_mutex_lock(&k->dev->lock);
+   if (k->cso)
+      pipe->delete_compute_state(pipe, k->cso);
+   for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++)
+      if (k->inline_sampler[i])
+         pipe->delete_sampler_state(pipe, k->inline_sampler[i]);
+   pthread_mutex_unlock(&k->dev->lock);
+   ralloc_free(k->mem);
+   FREE(k);
+}
+
+OP2MTL_API unsigned op2mtl_kernel_max_threads(op2mtl_kernel *k) { return k ? k->max_threads : 0; }
+OP2MTL_API unsigned op2mtl_kernel_static_threadgroup_bytes(op2mtl_kernel *k) { return k ? k->static_bytes : 0; }
+
+OP2MTL_API bool
+op2mtl_dispatch(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3], const uint32_t threads[3])
+{
+   if (!k || !k->cso)
+      return fail("dispatch: no kernel"), false;
+   if (!groups[0] || !groups[1] || !groups[2] || !threads[0] || !threads[1] || !threads[2])
+      return true;   /* nothing to run */
+   if ((uint64_t)threads[0] * threads[1] * threads[2] > k->max_threads)
+      return fail("dispatch: %s: %ux%ux%u threads in a group, the most is %u", k->name, threads[0], threads[1],
+                  threads[2], k->max_threads), false;
+   const unsigned st = OP2MTL_STAGE_COMPUTE;
+   struct pipe_context *pipe = dev->pipe;
+   pthread_mutex_lock(&dev->lock);
+   if (dev->in_pass) {
+      pthread_mutex_unlock(&dev->lock);
+      return fail("dispatch: %s inside a render pass", k->name), false;
+   }
+   pipe->bind_compute_state(pipe, k->cso);
+
+   u_foreach_bit(i, k->ubo) {
+      struct binding *b = &dev->bind[st][i];
+      size_t size;
+      struct pipe_resource *res = binding_res(b, &size);
+      if (!res) {
+         res = dev->zero_ubo;
+         size = 4096;
+      }
+      pipe->set_constant_buffer(pipe, PIPE_SHADER_COMPUTE, i, false, &(struct pipe_constant_buffer){
+         .buffer = res, .buffer_offset = (unsigned)(b->bytes || res == dev->zero_ubo ? 0 : b->offset),
+         .buffer_size = (unsigned)size });
+   }
+   if (k->ssbo) {
+      struct pipe_shader_buffer sb[32];
+      memset(sb, 0, sizeof sb);
+      u_foreach_bit(i, k->ssbo) {
+         struct binding *b = &dev->bind[st][i];
+         size_t size;
+         sb[i].buffer = binding_res(b, &size);
+         sb[i].buffer_offset = (unsigned)(b->bytes ? 0 : b->offset);
+         sb[i].buffer_size = (unsigned)size;
+         if (!sb[i].buffer) {
+            static unsigned said;
+            if (said++ < 10)
+               say("dispatch: %s: device buffer %u is not bound", k->name, i);
+         }
+      }
+      pipe->set_shader_buffers(pipe, PIPE_SHADER_COMPUTE, 0, util_last_bit(k->ssbo), sb, k->ssbo_written);
+   }
+   if (k->images) {
+      struct pipe_image_view iv[32];
+      memset(iv, 0, sizeof iv);
+      u_foreach_bit(i, k->images) {
+         op2mtl_texture *t = i < MAX_TEX ? dev->tex[st][i] : NULL;
+         if (!t || !(t->res->bind & PIPE_BIND_SHADER_IMAGE)) {
+            static unsigned said;
+            if (said++ < 10)
+               say("dispatch: %s: image %u is %s", k->name, i, t ? "not made with ShaderWrite" : "not bound");
+            continue;
+         }
+         iv[i] = (struct pipe_image_view){ .resource = t->res, .format = t->res->format,
+                                           .access = PIPE_IMAGE_ACCESS_READ_WRITE,
+                                           .shader_access = PIPE_IMAGE_ACCESS_READ_WRITE };
+      }
+      pipe->set_shader_images(pipe, PIPE_SHADER_COMPUTE, 0, util_last_bit(k->images), 0, iv);
+   }
+   unsigned ntex = util_last_bit(k->textures);
+   if (ntex) {
+      struct pipe_sampler_view *views[MAX_TEX] = { 0 };
+      for (unsigned i = 0; i < ntex && i < MAX_TEX; i++)
+         views[i] = dev->tex[st][i] && (k->textures & (1u << i)) ? dev->tex[st][i]->view : dev->zero_view;
+      pipe->set_sampler_views(pipe, PIPE_SHADER_COMPUTE, 0, MIN2(ntex, MAX_TEX), 0, false, views);
+   }
+   unsigned nsmp = MAX2(util_last_bit(k->samplers), ntex);
+   if (nsmp) {
+      void *smp[MAX_TEX] = { 0 };
+      for (unsigned i = 0; i < nsmp && i < MAX_TEX; i++)
+         smp[i] = k->inline_sampler[i] ? k->inline_sampler[i] :
+                  dev->smp[st][i] ? dev->smp[st][i]->cso : dev->default_sampler;
+      pipe->bind_sampler_states(pipe, PIPE_SHADER_COMPUTE, 0, MIN2(nsmp, MAX_TEX), smp);
+   }
+
+   struct pipe_grid_info grid = {
+      .work_dim = 3,
+      .block = { threads[0], threads[1], threads[2] },
+      .grid = { groups[0], groups[1], groups[2] },
+   };
+   pipe->launch_grid(pipe, &grid);
+   pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
+   static unsigned said_dispatch;
+   if (said_dispatch++ < 40)
+      say("dispatch: %s %ux%ux%u groups of %ux%ux%u", k->name, groups[0], groups[1], groups[2], threads[0],
+          threads[1], threads[2]);
+   pthread_mutex_unlock(&dev->lock);
+   return true;
 }
 
 /* -- submission --------------------------------------------------------------------------------------- */

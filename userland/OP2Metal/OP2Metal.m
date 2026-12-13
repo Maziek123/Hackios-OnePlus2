@@ -20,6 +20,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <errno.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <execinfo.h>
@@ -552,6 +553,9 @@ deviceForwardInvocation(id self, SEL _cmd, NSInvocation *invocation)
 			t->logged = 1;
 			op2_log(@"inherited -[%s %s] %s", object_getClassName(self), sel_getName(sel), t->types);
 		}
+		/* 2026-12-13: logged once, so from now on Apple's method is called directly: every further call went through
+		 * _objc_msgForward, two scans of gTraced and an NSInvocation (the top function of backboardd's profile) */
+		class_replaceMethod(t->cls, sel, t->imp, t->types);
 		[invocation invokeUsingIMP:t->imp];
 		return;
 	}
@@ -580,11 +584,30 @@ static Class gPipelineClass;
 static void **
 stateOf(__unsafe_unretained id self)
 {
-	Ivar ivar = class_getInstanceVariable(object_getClass(self), "_op2State");
+	/* 2026-12-13: the ivar's offset per class, kept: looking it up by name on every call compared strings all the time.
+	 * An entry is claimed once (busy marker, offset, then the class) and never changes; a full table looks up again. */
+	static struct { _Atomic(uintptr_t) cls; ptrdiff_t off; } known[16];
+	Class cls = object_getClass(self);
+	uintptr_t key = (uintptr_t)(__bridge void *)cls;
+	unsigned i;
+	for (i = 0; i < 16; i++) {
+		uintptr_t c = atomic_load_explicit(&known[i].cls, memory_order_acquire);
+		if (c == key)
+			return (void **)((uint8_t *)(__bridge void *)self + known[i].off);
+		if (c == 0)
+			break;
+	}
+	Ivar ivar = class_getInstanceVariable(cls, "_op2State");
 	if (ivar == NULL) {
 		return NULL;
 	}
-	return (void **)((uint8_t *)(__bridge void *)self + ivar_getOffset(ivar));
+	ptrdiff_t off = ivar_getOffset(ivar);
+	uintptr_t none = 0;
+	if (i < 16 && atomic_compare_exchange_strong(&known[i].cls, &none, (uintptr_t)1)) {
+		known[i].off = off;
+		atomic_store_explicit(&known[i].cls, key, memory_order_release);
+	}
+	return (void **)((uint8_t *)(__bridge void *)self + off);
 }
 
 static void
@@ -1025,21 +1048,77 @@ commandBufferBlitEncoder(__unused id self, __unused SEL _cmd)
 /* the render encoder (G5b) is with the pipelines, after the texture and function code it uses */
 
 /* ---- Blit Command Encoder ---- */
+/*
+ * 2026-12-09: op2mtl's blit calls (optional symbols, looked up once). Buffer copies and fills on GPU buffers go
+ * through op2mtl, which first waits for earlier GPU work on them, so a blit after a dispatch or a pass sees its
+ * results (the old memcpy at encode time did not wait). Plain-memory buffers keep the memcpy.
+ */
+static struct {
+	bool (*buffer_copy)(op2mtl_device *, op2mtl_buffer *, size_t, op2mtl_buffer *, size_t, size_t);
+	bool (*buffer_fill)(op2mtl_device *, op2mtl_buffer *, size_t, size_t, uint8_t);
+	bool (*buffer_to_texture)(op2mtl_device *, op2mtl_buffer *, size_t, size_t, op2mtl_texture *, uint32_t, uint32_t,
+	                          uint32_t, uint32_t, uint32_t);
+	bool (*texture_to_buffer)(op2mtl_device *, op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+	                          op2mtl_buffer *, size_t, size_t);
+	bool (*generate_mipmaps)(op2mtl_device *, op2mtl_texture *);
+	op2mtl_texture *(*texture_view)(op2mtl_texture *, uint32_t, uint32_t, uint32_t);
+	op2mtl_texture *(*texture_new_layers)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+	                                      uint32_t);
+	op2mtl_texture *(*view_layers)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+} BL;
+
+static void
+blitLookup(void)
+{
+	static int looked;
+	if (looked || !gMtlHandle)
+		return;
+	looked = 1;
+	BL.buffer_copy = dlsym(gMtlHandle, "op2mtl_buffer_copy");
+	BL.buffer_fill = dlsym(gMtlHandle, "op2mtl_buffer_fill");
+	BL.buffer_to_texture = dlsym(gMtlHandle, "op2mtl_buffer_to_texture");
+	BL.texture_to_buffer = dlsym(gMtlHandle, "op2mtl_texture_to_buffer");
+	BL.generate_mipmaps = dlsym(gMtlHandle, "op2mtl_texture_generate_mipmaps");
+	BL.texture_view = dlsym(gMtlHandle, "op2mtl_texture_view");
+	BL.texture_new_layers = dlsym(gMtlHandle, "op2mtl_texture_new_layers");
+	BL.view_layers = dlsym(gMtlHandle, "op2mtl_texture_view_layers");
+	op2_log(@"G blits: copy %s, fill %s, buffer<->texture %s, mipmaps %s, views %s, cube/array %s",
+	        BL.buffer_copy ? "GPU" : "CPU", BL.buffer_fill ? "GPU" : "CPU",
+	        BL.buffer_to_texture && BL.texture_to_buffer ? "yes" : "no", BL.generate_mipmaps ? "yes" : "no",
+	        BL.texture_view ? "yes" : "no", BL.texture_new_layers && BL.view_layers ? "yes" : "no");
+}
+
 static void
 blitCopyBuffer(__unused id self, __unused SEL _cmd, id src, unsigned long srcOff, id dst, unsigned long dstOff, unsigned long size)
 {
+	struct op2_buffer *bs = bufferOf(src), *bd = bufferOf(dst);
+	op2mtl_device *dev = mtl();
+	blitLookup();
+	if (bs && bd && bs->gpu && bd->gpu && dev && BL.buffer_copy) {
+		if (!BL.buffer_copy(dev, bs->gpu, srcOff, bd->gpu, dstOff, size))
+			op2_log(@"G blit buffer copy: %s", M.last_error());
+		return;
+	}
 	void *s = bufferContents(src, NULL);
 	void *d = bufferContents(dst, NULL);
-	if (s && d && size) {
-		memcpy((char *)d + dstOff, (const char *)s + srcOff, size);
+	if (s && d && size && bs && bd && srcOff + size <= bs->length && dstOff + size <= bd->length) {
+		memmove((char *)d + dstOff, (const char *)s + srcOff, size);
 	}
 }
 
 static void
 blitFillBuffer(__unused id self, __unused SEL _cmd, id buf, NSRange range, uint8_t val)
 {
+	struct op2_buffer *b = bufferOf(buf);
+	op2mtl_device *dev = mtl();
+	blitLookup();
+	if (b && b->gpu && dev && BL.buffer_fill) {
+		if (!BL.buffer_fill(dev, b->gpu, range.location, range.length, val))
+			op2_log(@"G blit fill: %s", M.last_error());
+		return;
+	}
 	void *d = bufferContents(buf, NULL);
-	if (d && range.length) {
+	if (d && range.length && b && range.location + range.length <= b->length) {
 		memset((char *)d + range.location, val, range.length);
 	}
 }
@@ -1082,6 +1161,10 @@ struct op2_texture {
 	BOOL yuv;
 	uint32_t yuvSeed;
 	uint8_t *yuvBuf;
+	/* 2026-12-09: layers (cube 6, 2D array arrayLength) and, for a view, its parent */
+	NSUInteger arrayLength, layerCount;
+	id parent;
+	NSUInteger parentLevel, parentSlice;
 };
 static volatile uint64_t gFrameGen = 1;   /* bumped by every GPU commit */
 
@@ -1138,6 +1221,7 @@ textureFree(void *state)
 		free(t->yuvBuf);
 		t->device = nil;
 		t->descriptor = nil;
+		t->parent = nil;
 		free(t);
 	}
 }
@@ -1164,17 +1248,46 @@ textureOf(id self)
 static bool (*gTexCopy)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, op2mtl_texture *, uint32_t,
                         uint32_t, uint32_t);
 
+/* the GPU texture of one slice (cube face, array layer): the texture itself for slice 0, else a one-layer view that
+ * the caller frees with M.texture_free (*temp set). NULL if there is no such slice. */
+static op2mtl_texture *
+sliceOf(struct op2_texture *t, NSUInteger slice, bool *temp)
+{
+	*temp = false;
+	if (!t || !t->gpu)
+		return NULL;
+	if (slice == 0)
+		return t->gpu;
+	blitLookup();
+	if (!BL.view_layers || slice >= MAX(t->layerCount, (NSUInteger)1))
+		return NULL;
+	op2mtl_texture *v = BL.view_layers(t->gpu, 0, 0, (uint32_t)MAX(t->levels, (NSUInteger)1), (uint32_t)slice, 1, 0);
+	if (!v) {
+		static unsigned said;
+		if (said++ < 6)
+			op2_log(@"G slice %lu of a %lu-layer texture: %s", (unsigned long)slice, (unsigned long)t->layerCount,
+			        M.last_error());
+		return NULL;
+	}
+	*temp = true;
+	return v;
+}
+
 static void
 blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSlice, unsigned long srcLevel,
                 MTLOrigin srcOrigin, MTLSize size, id dst, unsigned long dstSlice, unsigned long dstLevel,
                 MTLOrigin dstOrigin)
 {
-	struct op2_texture *s = textureOf(src), *d = textureOf(dst);
+	struct op2_texture *s0 = textureOf(src), *d0 = textureOf(dst);
 	static unsigned sLogged, sFailed;
-	(void)srcSlice; (void)dstSlice;
-	if (!s || !d || !s->gpu || !d->gpu || !size.width || !size.height) {
+	bool sTemp = false, dTemp = false;
+	op2mtl_texture *sg = sliceOf(s0, srcSlice, &sTemp), *dg = sliceOf(d0, dstSlice, &dTemp);
+	struct op2_texture *s = s0, *d = d0;
+	if (!s || !d || !sg || !dg || !size.width || !size.height) {
+		if (sTemp) M.texture_free(sg);
+		if (dTemp) M.texture_free(dg);
 		if (sFailed++ < 8)
-			op2_log(@"G blit copy skipped: texture not on the GPU (%p %p)", s ? s->gpu : NULL, d ? d->gpu : NULL);
+			op2_log(@"G blit copy skipped: texture not on the GPU (%p %p)", s ? sg : NULL, d ? dg : NULL);
 		return;
 	}
 	static int looked;
@@ -1184,15 +1297,15 @@ blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSl
 	}
 	bool ok = false;
 	if (gTexCopy)
-		ok = gTexCopy(s->gpu, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y, (uint32_t)size.width,
-		              (uint32_t)size.height, d->gpu, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y);
+		ok = gTexCopy(sg, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y, (uint32_t)size.width,
+		              (uint32_t)size.height, dg, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y);
 	if (!ok) {
 		size_t bpr = (size_t)size.width * 8;   /* room for 8-byte pixels */
 		void *tmp = malloc(bpr * size.height);
 		if (tmp) {
-			ok = M.texture_read(s->gpu, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y,
+			ok = M.texture_read(sg, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y,
 			                    (uint32_t)size.width, (uint32_t)size.height, tmp, bpr) &&
-			     M.texture_replace(d->gpu, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y,
+			     M.texture_replace(dg, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y,
 			                       (uint32_t)size.width, (uint32_t)size.height, tmp, bpr);
 			free(tmp);
 		}
@@ -1201,6 +1314,8 @@ blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSl
 		op2_log(@"G blit copy %lux%lu fmt %lu -> %lu (%s): %s", (unsigned long)size.width, (unsigned long)size.height,
 		        (unsigned long)s->pixelFormat, (unsigned long)d->pixelFormat, gTexCopy ? "GPU" : "CPU",
 		        ok ? "ok" : M.last_error());
+	if (sTemp) M.texture_free(sg);
+	if (dTemp) M.texture_free(dg);
 }
 
 static void
@@ -1211,6 +1326,107 @@ blitCopyTextureWhole(id self, SEL _cmd, id src, id dst)
 		return;
 	blitCopyTexture(self, _cmd, src, 0, 0, (MTLOrigin){ 0, 0, 0 }, (MTLSize){ s->width, s->height, 1 }, dst, 0, 0,
 	                (MTLOrigin){ 0, 0, 0 });
+}
+
+/* copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:... (2026-12-09; was
+ * unimplemented: SystemCheck metal.blit / metal.blit.copy read back zeros). 2D, one slice. */
+static void
+blitCopyBufferToTexture(__unused id self, __unused SEL _cmd, id buf, unsigned long off, unsigned long bpr,
+                        __unused unsigned long bpi, MTLSize size, id tex, unsigned long slice,
+                        unsigned long level, MTLOrigin o)
+{
+	struct op2_buffer *b = bufferOf(buf);
+	struct op2_texture *t = textureOf(tex);
+	op2mtl_device *dev = mtl();
+	static unsigned sLogged;
+	blitLookup();
+	bool ok = false, temp = false;
+	op2mtl_texture *g = sliceOf(t, slice, &temp);
+	if (b && g && dev) {
+		if (b->gpu && BL.buffer_to_texture)
+			ok = BL.buffer_to_texture(dev, b->gpu, off, bpr, g, (uint32_t)level, (uint32_t)o.x, (uint32_t)o.y,
+			                          (uint32_t)size.width, (uint32_t)size.height);
+		else if (b->bytes && off + bpr * (size.height ? size.height - 1 : 0) < b->length)
+			ok = M.texture_replace(g, (uint32_t)level, (uint32_t)o.x, (uint32_t)o.y, (uint32_t)size.width,
+			                       (uint32_t)size.height, (const uint8_t *)b->bytes + off, bpr);
+	}
+	if (temp)
+		M.texture_free(g);
+	if (sLogged++ < 6 || !ok)
+		op2_log(@"G blit buffer -> texture %lux%lu level %lu fmt %lu: %s", (unsigned long)size.width,
+		        (unsigned long)size.height, level, t ? (unsigned long)t->pixelFormat : 0UL,
+		        ok ? "ok" : (t && t->gpu ? M.last_error() : "texture not on the GPU"));
+}
+
+static void
+blitCopyBufferToTextureOptions(id self, SEL _cmd, id buf, unsigned long off, unsigned long bpr, unsigned long bpi,
+                               MTLSize size, id tex, unsigned long slice, unsigned long level, MTLOrigin o,
+                               __unused unsigned long options)
+{
+	blitCopyBufferToTexture(self, _cmd, buf, off, bpr, bpi, size, tex, slice, level, o);
+}
+
+static void
+blitCopyTextureToBuffer(__unused id self, __unused SEL _cmd, id tex, unsigned long slice, unsigned long level,
+                        MTLOrigin o, MTLSize size, id buf, unsigned long off, unsigned long bpr,
+                        __unused unsigned long bpi)
+{
+	struct op2_buffer *b = bufferOf(buf);
+	struct op2_texture *t = textureOf(tex);
+	op2mtl_device *dev = mtl();
+	static unsigned sLogged;
+	blitLookup();
+	bool ok = false, temp = false;
+	op2mtl_texture *g = sliceOf(t, slice, &temp);
+	if (b && g && dev) {
+		if (b->gpu && BL.texture_to_buffer)
+			ok = BL.texture_to_buffer(dev, g, (uint32_t)level, (uint32_t)o.x, (uint32_t)o.y, (uint32_t)size.width,
+			                          (uint32_t)size.height, b->gpu, off, bpr);
+		else if (b->bytes && off + bpr * size.height <= b->length)
+			ok = M.texture_read(g, (uint32_t)level, (uint32_t)o.x, (uint32_t)o.y, (uint32_t)size.width,
+			                    (uint32_t)size.height, (uint8_t *)b->bytes + off, bpr);
+	}
+	if (temp)
+		M.texture_free(g);
+	if (sLogged++ < 6 || !ok)
+		op2_log(@"G blit texture -> buffer %lux%lu level %lu fmt %lu: %s", (unsigned long)size.width,
+		        (unsigned long)size.height, level, t ? (unsigned long)t->pixelFormat : 0UL,
+		        ok ? "ok" : (t && t->gpu ? M.last_error() : "texture not on the GPU"));
+}
+
+static void
+blitCopyTextureToBufferOptions(id self, SEL _cmd, id tex, unsigned long slice, unsigned long level, MTLOrigin o,
+                               MTLSize size, id buf, unsigned long off, unsigned long bpr, unsigned long bpi,
+                               __unused unsigned long options)
+{
+	blitCopyTextureToBuffer(self, _cmd, tex, slice, level, o, size, buf, off, bpr, bpi);
+}
+
+/* generateMipmapsForTexture: on the GPU (op2mtl: one linear blit per level) */
+static void
+blitGenerateMipmaps(__unused id self, __unused SEL _cmd, id tex)
+{
+	struct op2_texture *t = textureOf(tex);
+	op2mtl_device *dev = mtl();
+	static unsigned sLogged;
+	blitLookup();
+	bool ok = t && t->gpu && dev && BL.generate_mipmaps && BL.generate_mipmaps(dev, t->gpu);
+	if (sLogged++ < 6 || !ok)
+		op2_log(@"G mipmaps %lux%lu, %lu levels, fmt %lu, type %lu: %s", t ? (unsigned long)t->width : 0UL,
+		        t ? (unsigned long)t->height : 0UL, t ? (unsigned long)t->levels : 0UL,
+		        t ? (unsigned long)t->pixelFormat : 0UL, t ? (unsigned long)t->textureType : 0UL,
+		        ok ? "ok" : (t && t->gpu ? M.last_error() : "texture not on the GPU"));
+}
+
+/* the blit encoder's ordering and residency calls: nothing to do here (each blit already waits for its resources) */
+static void
+blitNoop1(__unused id self, __unused SEL _cmd, __unused id a)
+{
+}
+
+static void
+blitNoop3(__unused id self, __unused SEL _cmd, __unused id a, __unused unsigned long b, __unused unsigned long c)
+{
 }
 
 static id
@@ -1359,8 +1575,17 @@ static void
 textureReplaceSlice(id self, SEL _cmd, MTLRegion r, NSUInteger level, NSUInteger slice, const void *bytes,
                     NSUInteger bpr, __unused NSUInteger bpi)
 {
-	if (slice == 0)
+	if (slice == 0) {
 		textureReplace(self, _cmd, r, level, bytes, bpr);
+		return;
+	}
+	bool temp = false;
+	op2mtl_texture *g = sliceOf(textureOf(self), slice, &temp);
+	if (g && bytes && !M.texture_replace(g, (uint32_t)level, (uint32_t)r.origin.x, (uint32_t)r.origin.y,
+	                                     (uint32_t)r.size.width, (uint32_t)r.size.height, bytes, bpr))
+		op2_log(@"G replaceRegion slice %lu: %s", (unsigned long)slice, M.last_error());
+	if (temp)
+		M.texture_free(g);
 }
 
 /* getBytes:bytesPerRow:fromRegion:mipmapLevel: */
@@ -1385,6 +1610,92 @@ textureGetBytes(id self, __unused SEL _cmd, void *bytes, NSUInteger bpr, MTLRegi
 		       (const uint8_t *)t->bytes + (r.origin.y + y) * row + r.origin.x * px, n);
 }
 
+/* getBytes:...slice: (one slice: 2D textures) */
+static void
+textureGetBytesSlice(id self, SEL _cmd, void *bytes, NSUInteger bpr, __unused NSUInteger bpi, MTLRegion r,
+                     NSUInteger level, NSUInteger slice)
+{
+	if (slice) {
+		bool temp = false;
+		op2mtl_texture *g = sliceOf(textureOf(self), slice, &temp);
+		if (g && bytes && !M.texture_read(g, (uint32_t)level, (uint32_t)r.origin.x, (uint32_t)r.origin.y,
+		                                  (uint32_t)r.size.width, (uint32_t)r.size.height, bytes, bpr))
+			op2_log(@"G getBytes slice %lu: %s", (unsigned long)slice, M.last_error());
+		if (temp)
+			M.texture_free(g);
+		return;
+	}
+	textureGetBytes(self, _cmd, bytes, bpr, r, level);
+}
+
+/*
+ * newTextureViewWithPixelFormat:(textureType:levels:slices:) (2026-12-09; returned nil before: SystemCheck
+ * metal.view.range). A view of a GPU texture shares its memory from levels.location (op2mtl_texture_view); its
+ * width and height are that level's. One slice; a CPU texture has no views.
+ */
+OP2_RETURNS_RETAINED static id
+textureNewView(id self, __unused SEL _cmd, NSUInteger format, NSUInteger type, NSRange levels, NSRange slices)
+{
+	struct op2_texture *s = textureOf(self);
+	blitLookup();
+	/* 2026-12-09: views of a cube's face (2D), of its six faces (2D array or cube) and of an array's slices */
+	uint32_t kind = type == 2 ? 0 : type == 3 ? 1 : type == 5 ? 2 : 9;
+	if (!s || !s->gpu || !BL.view_layers || gTextureClass == Nil || kind > 2 || !levels.length || !slices.length ||
+	    levels.location + levels.length > MAX(s->levels, (NSUInteger)1) ||
+	    slices.location + slices.length > MAX(s->layerCount, (NSUInteger)1)) {
+		op2_log(@"G texture view fmt %lu type %lu levels %lu+%lu slices %lu+%lu of %lu: %s", (unsigned long)format,
+		        (unsigned long)type, (unsigned long)levels.location, (unsigned long)levels.length,
+		        (unsigned long)slices.location, (unsigned long)slices.length, s ? (unsigned long)s->layerCount : 0UL,
+		        !s || !s->gpu ? "texture not on the GPU" : "not supported (2D, 2D array or cube views of what is there)");
+		return nil;
+	}
+	op2mtl_texture *g = BL.view_layers(s->gpu, format == s->pixelFormat ? 0 : (uint32_t)format,
+	                                   (uint32_t)levels.location, (uint32_t)levels.length, (uint32_t)slices.location,
+	                                   (uint32_t)slices.length, kind);
+	if (!g) {
+		op2_log(@"G texture view fmt %lu -> %lu type %lu levels %lu+%lu slices %lu+%lu: %s",
+		        (unsigned long)s->pixelFormat, (unsigned long)format, (unsigned long)type, (unsigned long)levels.location,
+		        (unsigned long)levels.length, (unsigned long)slices.location, (unsigned long)slices.length,
+		        M.last_error());
+		return nil;
+	}
+	id tex = [[gTextureClass alloc] init];
+	struct op2_texture *t = calloc(1, sizeof(*t));
+	void **slot = stateOf(tex);
+	if (!t || !slot) {
+		free(t);
+		M.texture_free(g);
+		return nil;
+	}
+	static uint64_t gNextViewID = 900000;
+	t->device = s->device;
+	t->descriptor = s->descriptor;
+	t->textureType = type;
+	t->pixelFormat = format;
+	t->width = MAX((NSUInteger)1, s->width >> levels.location);
+	t->height = MAX((NSUInteger)1, s->height >> levels.location);
+	t->usage = s->usage;
+	t->uniqueID = ++gNextViewID;
+	t->levels = levels.length;
+	t->storageMode = s->storageMode;
+	t->layerCount = slices.length;
+	t->arrayLength = type == 3 ? slices.length : 1;
+	t->parent = self;
+	t->parentLevel = levels.location;
+	t->parentSlice = slices.location;
+	t->gpu = g;
+	*slot = t;
+	return tex;
+}
+
+OP2_RETURNS_RETAINED static id
+textureNewViewFormat(id self, SEL _cmd, NSUInteger format)
+{
+	struct op2_texture *s = textureOf(self);
+	return textureNewView(self, _cmd, format, s ? s->textureType : 2, NSMakeRange(0, s ? MAX(s->levels, 1UL) : 1),
+	                      NSMakeRange(0, s ? MAX(s->layerCount, 1UL) : 1));
+}
+
 static NSUInteger
 textureSampleCount(__unused id self, __unused SEL _cmd)
 {
@@ -1392,9 +1703,31 @@ textureSampleCount(__unused id self, __unused SEL _cmd)
 }
 
 static NSUInteger
-textureArrayLength(__unused id self, __unused SEL _cmd)
+textureArrayLength(id self, __unused SEL _cmd)
 {
-	return 1;
+	struct op2_texture *t = textureOf(self);
+	return t && t->textureType == 3 && t->arrayLength ? t->arrayLength : 1;
+}
+
+static id
+textureParent(id self, __unused SEL _cmd)
+{
+	struct op2_texture *t = textureOf(self);
+	return t ? t->parent : nil;
+}
+
+static NSUInteger
+textureParentLevel(id self, __unused SEL _cmd)
+{
+	struct op2_texture *t = textureOf(self);
+	return t ? t->parentLevel : 0;
+}
+
+static NSUInteger
+textureParentSlice(id self, __unused SEL _cmd)
+{
+	struct op2_texture *t = textureOf(self);
+	return t ? t->parentSlice : 0;
 }
 
 static NSUInteger
@@ -1594,13 +1927,28 @@ deviceNewTexture(id self, __unused SEL _cmd, id descriptor)
 	t->levels = [descriptor respondsToSelector:@selector(mipmapLevelCount)] ? [descriptor mipmapLevelCount] : 1;
 	t->storageMode = [descriptor respondsToSelector:@selector(storageMode)] ? [descriptor storageMode] : 0;
 	*slot = t;
-	/* G5b: 2D textures on the GPU; anything else keeps the CPU copy */
+	t->arrayLength = [descriptor respondsToSelector:@selector(arrayLength)] ? [descriptor arrayLength] : 1;
+	if (!t->arrayLength)
+		t->arrayLength = 1;
+	t->layerCount = t->textureType == 5 ? 6 : t->textureType == 3 ? t->arrayLength : 1;
+	/* G5b: 2D textures on the GPU; 2026-12-09 also 2D arrays (3) and cubes (5); anything else keeps the CPU copy */
 	op2mtl_device *dev = mtl();
+	blitLookup();
 	if (dev && t->textureType == 2 /* MTLTextureType2D */) {
 		t->gpu = M.texture_new(dev, (uint32_t)t->pixelFormat, (uint32_t)t->width, (uint32_t)t->height,
 		                       (uint32_t)t->levels, (uint32_t)t->usage);
 		if (!t->gpu)
 			op2_log(@"G texture not on the GPU: %s", M.last_error());
+	} else if (dev && (t->textureType == 3 || t->textureType == 5) && BL.texture_new_layers) {
+		t->gpu = BL.texture_new_layers(dev, (uint32_t)t->pixelFormat, (uint32_t)t->width, (uint32_t)t->height,
+		                               (uint32_t)t->levels, (uint32_t)t->usage, t->textureType == 5 ? 2 : 1,
+		                               (uint32_t)t->layerCount);
+		static unsigned said;
+		if (said++ < 6 || !t->gpu)
+			op2_log(@"G texture %s %lux%lu, %lu layers, %lu levels, fmt %lu: %s",
+			        t->textureType == 5 ? "cube" : "2D array", (unsigned long)t->width, (unsigned long)t->height,
+			        (unsigned long)t->layerCount, (unsigned long)t->levels, (unsigned long)t->pixelFormat,
+			        t->gpu ? "on the GPU" : M.last_error());
 	} else if (dev) {
 		op2_log(@"G texture type %lu not on the GPU", (unsigned long)t->textureType);
 	}
@@ -1893,6 +2241,45 @@ libraryNewFunctionConstants(id self, SEL _cmd, NSString *name, id constants, __u
 		f->nfc = (unsigned)n;
 	}
 	op2_log(@"newFunction %@ constants %s (%u kept)", name, constants ? "yes" : "no", f ? f->nfc : 0);
+	return fn;
+}
+
+/* -[MTLFunction newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:error:] and
+ * -[MTLLibrary newFunctionWithDescriptor:error:] (2026-12-09: CoreImage / MPS; our function had neither, returned
+ * nil with no error and Metal aborted, SystemCheck SIGABRT): the descriptor's name (else this function's) with its
+ * constant values, as newFunctionWithName:constantValues:error: */
+static struct op2_function *functionOf(id self);
+
+static NSError *
+noFunctionError(NSString *name)
+{
+	return [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:5 /* MTLLibraryErrorFunctionNotFound */ userInfo:@{
+		NSLocalizedDescriptionKey: [NSString stringWithFormat:@"OP2Metal: no function %@ in this library", name] }];
+}
+
+OP2_RETURNS_RETAINED static id
+libraryNewFunctionDescriptor(id self, SEL _cmd, id desc, NSError **error)
+{
+	NSString *name = [desc respondsToSelector:@selector(name)] ? [desc name] : nil;
+	id constants = [desc respondsToSelector:@selector(constantValues)] ? [desc constantValues] : nil;
+	id fn = name ? libraryNewFunctionConstants(self, _cmd, name, constants, error) : nil;
+	if (!fn && error)
+		*error = noFunctionError(name ?: @"(no name)");
+	return fn;
+}
+
+OP2_RETURNS_RETAINED static id
+functionNewSpecialized(id self, SEL _cmd, id desc, __unused id archive, __unused id cache, NSError **error)
+{
+	struct op2_function *f = functionOf(self);
+	NSString *name = [desc respondsToSelector:@selector(name)] && [desc name] ? [desc name] : (f ? f->name : nil);
+	id constants = [desc respondsToSelector:@selector(constantValues)] ? [desc constantValues] : nil;
+	id fn = f && f->library && name ? libraryNewFunctionConstants(f->library, _cmd, name, constants, error) : nil;
+	static unsigned said;
+	if (said++ < 10 || !fn)
+		op2_log(@"G specialised function %@ from %s: %s", name, getprogname(), fn ? "ok" : "not found");
+	if (!fn && error)
+		*error = noFunctionError(name ?: @"(no name)");
 	return fn;
 }
 
@@ -2266,6 +2653,7 @@ struct op2_encoder {
 	NSUInteger off[2][OP2MTL_MAX_BUFFERS];
 	op2mtl_texture *att0;     /* 2026-12-05 diagnostic: colour 0, read back at endEncoding for the first passes */
 	unsigned att0w, att0h, passNo, drawsAtBegin;
+	op2mtl_texture *levelView[OP2MTL_MAX_COLOR];   /* an attachment's level/slice, freed after the pass */
 };
 
 /* one whole frame logged, draw by draw (round fable-22: icons and dock missing under metal=2): the first commit
@@ -2291,6 +2679,12 @@ encoderClose(struct op2_encoder *e)
 		busyEnd();
 		e->gpu = NO;
 		pthread_mutex_unlock(&gPassLock);
+	}
+	for (unsigned i = 0; e && i < OP2MTL_MAX_COLOR; i++) {
+		if (e->levelView[i]) {
+			M.texture_free(e->levelView[i]);
+			e->levelView[i] = NULL;
+		}
 	}
 }
 
@@ -2345,7 +2739,23 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 			return enc;
 		}
 		MTLClearColor cc = a.clearColor;
-		att[i] = (struct op2mtl_pass_attachment){ .texture = t->gpu, .load_action = (uint32_t)a.loadAction,
+		/* 2026-12-09: a pass into a mip level or a cube face / array slice draws into a one-level, one-layer view
+		 * (it drew into level 0, slice 0 whatever the attachment said: SystemCheck metal.view.range) */
+		op2mtl_texture *target = t->gpu;
+		NSUInteger lv = a.level, sl = a.slice;
+		if (lv || sl) {
+			blitLookup();
+			e->levelView[i] = BL.view_layers ? BL.view_layers(t->gpu, 0, (uint32_t)lv, 1, (uint32_t)sl, 1, 0) : NULL;
+			static unsigned said;
+			if (said++ < 8 || !e->levelView[i])
+				op2_log(@"G pass colour %u into level %lu slice %lu of %lux%lu fmt %lu: %s", i, (unsigned long)lv,
+				        (unsigned long)sl, (unsigned long)t->width, (unsigned long)t->height,
+				        (unsigned long)t->pixelFormat, e->levelView[i] ? "a view" : M.last_error());
+			if (!e->levelView[i])
+				return enc;
+			target = e->levelView[i];
+		}
+		att[i] = (struct op2mtl_pass_attachment){ .texture = target, .load_action = (uint32_t)a.loadAction,
 		                                          .clear = { cc.red, cc.green, cc.blue, cc.alpha } };
 		if (i == 0 && t->iosurface && t->width >= 640)
 			captureNote(t->gpu, (unsigned)t->width, (unsigned)t->height);
@@ -2632,9 +3042,25 @@ encSetTexture(id self, unsigned st, id texture, NSUInteger index)
 		textureUploadYUV(t);
 	/* which textures draws sample (each distinct binding once): round g5b-11 has the ASTC wallpaper on the GPU
 	 * but not on the screen */
+	/* 2026-12-13: op2_trace formats and hashes its line before it drops a repeat; this ran at every bind. The same
+	 * numbers are hashed here first, and a binding seen before is not formatted again (one slot per hash: a collision
+	 * only formats a line op2_trace then drops). */
+	struct op2_encoder *ee = t ? encOf(self) : NULL;
+	struct op2_pipeline *pp = ee ? pipelineOf(ee->pipeline) : NULL;
+	BOOL fresh = NO;
 	if (t) {
-		struct op2_encoder *ee = encOf(self);
-		struct op2_pipeline *pp = ee ? pipelineOf(ee->pipeline) : NULL;
+		static _Atomic(uint64_t) seen[1024];
+		const uint64_t part[] = { st, index, t->width, t->height, t->pixelFormat,
+			(t->gpu ? 1u : 0u) | (t->src ? 2u : 0u) | (t->iosurface ? 4u : 0u), pp ? pp->serial : 0 };
+		uint64_t h = 14695981039346656037ull;
+		for (unsigned i = 0; i < sizeof part / sizeof part[0]; i++)
+			h = (h ^ part[i]) * 0x9e3779b97f4a7c15ull, h ^= h >> 32;
+		h |= 1;
+		fresh = atomic_load_explicit(&seen[(h >> 1) & 1023], memory_order_relaxed) != h;
+		if (fresh)
+			atomic_store_explicit(&seen[(h >> 1) & 1023], h, memory_order_relaxed);
+	}
+	if (fresh) {
 		op2_trace("X %c%lu %lux%lu fmt %lu %s%s P%u", st ? 'f' : 'v', (unsigned long)index, (unsigned long)t->width,
 		          (unsigned long)t->height, (unsigned long)t->pixelFormat, t->gpu ? "gpu" : "cpu",
 		          t->src ? " bytes" : t->iosurface ? " iosurface" : "", pp ? pp->serial : 0);
@@ -3045,6 +3471,622 @@ deviceSupportsFeatureSet(__unused id self, __unused SEL _cmd, unsigned long feat
 	return (featureSet <= 5 || featureSet == 8);
 }
 
+/* ---- Compute (2026-12-08) ----
+ * SystemCheck's Metal tab: every kernel test failed with "no compute encoder" (the command buffer had no
+ * computeCommandEncoder, and newComputePipelineStateWithFunction: made an empty stub). op2mtl runs kernels on the
+ * Adreno (op2mtl_kernel_new / op2mtl_dispatch, looked up one by one: an older op2mtl.dylib simply has no compute). */
+static struct {
+	op2mtl_kernel *(*kernel_new)(op2mtl_device *, const struct op2mtl_function *);
+	void (*kernel_free)(op2mtl_kernel *);
+	unsigned (*kernel_max_threads)(op2mtl_kernel *);
+	unsigned (*kernel_static_threadgroup_bytes)(op2mtl_kernel *);
+	bool (*dispatch)(op2mtl_device *, op2mtl_kernel *, const uint32_t[3], const uint32_t[3]);
+} K;
+static BOOL gHaveCompute;
+static Class gComputePipelineClass;
+static Class gComputeEncoderClass;
+
+static void
+computeLookup(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		if (!mtl() || !gMtlHandle)
+			return;
+		K.kernel_new = dlsym(gMtlHandle, "op2mtl_kernel_new");
+		K.kernel_free = dlsym(gMtlHandle, "op2mtl_kernel_free");
+		K.kernel_max_threads = dlsym(gMtlHandle, "op2mtl_kernel_max_threads");
+		K.kernel_static_threadgroup_bytes = dlsym(gMtlHandle, "op2mtl_kernel_static_threadgroup_bytes");
+		K.dispatch = dlsym(gMtlHandle, "op2mtl_dispatch");
+		gHaveCompute = K.kernel_new && K.kernel_free && K.kernel_max_threads && K.kernel_static_threadgroup_bytes &&
+		               K.dispatch;
+		if (!gHaveCompute)
+			op2_trace("G op2mtl has no compute (older op2mtl.dylib): no compute encoders");
+	});
+}
+
+struct op2_kernel {
+	op2mtl_kernel *gpu;     /* NULL: did not compile (logged) */
+	char name[64];
+	unsigned serial;
+	NSString *label;
+};
+
+static void
+kernelPipelineFree(void *state)
+{
+	struct op2_kernel *k = state;
+	if (k->gpu)
+		K.kernel_free(k->gpu);
+	k->label = nil;
+	free(k);
+}
+
+static void
+computePipelineDealloc(__unsafe_unretained id self, SEL _cmd)
+{
+	deallocWith(self, _cmd, gComputePipelineClass, kernelPipelineFree);
+}
+
+static struct op2_kernel *
+kernelOf(id p)
+{
+	void **slot = p ? stateOf(p) : NULL;
+	return slot ? (struct op2_kernel *)*slot : NULL;
+}
+
+/* nil (and the error) when the function will not run here: Metal's contract, which apps check */
+static id
+computePipelineMake(id function, NSError **error)
+{
+	computeLookup();
+	struct op2mtl_function fn;
+	memset(&fn, 0, sizeof fn);
+	char name[64] = "?";
+	const char *why = NULL;
+	struct op2_kernel *k = NULL;
+	if (!gHaveCompute || gComputePipelineClass == Nil)
+		why = "this GPU driver has no compute";
+	else if (!fillFunction(&fn, function, name, sizeof name))
+		why = "the function is not on the GPU";
+	else {
+		k = calloc(1, sizeof *k);
+		static unsigned serial;
+		k->serial = ++serial;
+		strlcpy(k->name, name, sizeof k->name);
+		busyBegin("kernel_new");
+		k->gpu = K.kernel_new(gMtl, &fn);
+		busyEnd();
+		op2_trace("K%u %s %s%s%.90s", k->serial, name, k->gpu ? "ok" : "FAILED", k->gpu ? "" : ": ",
+		          k->gpu ? "" : M.last_error());
+		if (!k->gpu) {
+			why = M.last_error();
+			free(k);
+			k = NULL;
+		}
+	}
+	if (!k) {
+		if (error)
+			*error = [NSError errorWithDomain:@"MTLComputePipelineErrorDomain" code:1 userInfo:@{
+				NSLocalizedDescriptionKey: [NSString stringWithFormat:@"OP2Metal: compute pipeline for %s: %s", name,
+				                            why ? why : "?"] }];
+		return nil;
+	}
+	id p = [[gComputePipelineClass alloc] init];
+	void **slot = stateOf(p);
+	if (!slot) {
+		kernelPipelineFree(k);
+		return nil;
+	}
+	*slot = k;
+	return p;
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewComputePipeline(__unused id self, __unused SEL _cmd, id function, NSError **error)
+{
+	return computePipelineMake(function, error);
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewComputePipelineReflection(__unused id self, __unused SEL _cmd, id function, __unused NSUInteger options,
+                                   id *reflection, NSError **error)
+{
+	if (reflection)
+		*reflection = nil;
+	return computePipelineMake(function, error);
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewComputePipelineDescriptor(__unused id self, __unused SEL _cmd, id descriptor, __unused NSUInteger options,
+                                   id *reflection, NSError **error)
+{
+	if (reflection)
+		*reflection = nil;
+	id fn = [descriptor respondsToSelector:@selector(computeFunction)] ? [descriptor computeFunction] : nil;
+	return computePipelineMake(fn, error);
+}
+
+static void
+deviceNewComputePipelineAsync(__unused id self, __unused SEL _cmd, id function, void (^handler)(id, NSError *))
+{
+	NSError *error = nil;
+	id p = computePipelineMake(function, &error);
+	if (handler)
+		handler(p, error);
+}
+
+static void
+deviceNewComputePipelineReflectionAsync(__unused id self, __unused SEL _cmd, id function,
+                                        __unused NSUInteger options, void (^handler)(id, id, NSError *))
+{
+	NSError *error = nil;
+	id p = computePipelineMake(function, &error);
+	if (handler)
+		handler(p, nil, error);
+}
+
+static NSUInteger
+computePipelineMaxThreads(id self, __unused SEL _cmd)
+{
+	struct op2_kernel *k = kernelOf(self);
+	return k && k->gpu ? K.kernel_max_threads(k->gpu) : 0;
+}
+
+static NSUInteger
+computePipelineExecutionWidth(__unused id self, __unused SEL _cmd)
+{
+	return 32;   /* an Adreno 430 wave: 32 fibers at full precision on A4xx */
+}
+
+static NSUInteger
+computePipelineStaticMemory(id self, __unused SEL _cmd)
+{
+	struct op2_kernel *k = kernelOf(self);
+	return k && k->gpu ? K.kernel_static_threadgroup_bytes(k->gpu) : 0;
+}
+
+static id
+computePipelineLabel(id self, __unused SEL _cmd)
+{
+	struct op2_kernel *k = kernelOf(self);
+	return k ? k->label : nil;
+}
+
+static BOOL
+computePipelineNo(__unused id self, __unused SEL _cmd)
+{
+	return NO;
+}
+
+/* the encoder: one at a time on the device's one Gallium context, like a render pass (gPassLock until endEncoding) */
+struct op2_cenc {
+	BOOL gpu;                 /* holds gPassLock; every call below is a no-op otherwise */
+	__unsafe_unretained id pipeline;
+	__unsafe_unretained id buf[OP2MTL_MAX_BUFFERS];
+	unsigned dispatches;
+};
+
+static void
+cencClose(struct op2_cenc *e)
+{
+	if (e && e->gpu) {
+		busyEnd();
+		e->gpu = NO;
+		pthread_mutex_unlock(&gPassLock);
+	}
+}
+
+static void
+cencFree(void *state)
+{
+	cencClose(state);
+	free(state);
+}
+
+static void
+computeEncoderDealloc(__unsafe_unretained id self, SEL _cmd)
+{
+	deallocWith(self, _cmd, gComputeEncoderClass, cencFree);
+}
+
+static struct op2_cenc *
+cencOf(id self)
+{
+	void **slot = stateOf(self);
+	struct op2_cenc *e = slot ? (struct op2_cenc *)*slot : NULL;
+	return e && e->gpu ? e : NULL;
+}
+
+static id
+commandBufferComputeEncoder(id self, __unused SEL _cmd)
+{
+	computeLookup();
+	if (gComputeEncoderClass == Nil || !gHaveCompute)
+		return nil;
+	id enc = [[gComputeEncoderClass alloc] init];
+	struct op2_cenc *e = calloc(1, sizeof *e);
+	void **slot = stateOf(enc);
+	if (!e || !slot) {
+		free(e);
+		return enc;
+	}
+	*slot = e;
+	int tries = 0;
+	while (pthread_mutex_trylock(&gPassLock) != 0) {
+		if (++tries > 100) {
+			static unsigned said;
+			if (said++ < 5)
+				op2_log(@"G compute skipped: another thread held the GPU pass lock for 100 ms");
+			gStat.skipped++;
+			return enc;
+		}
+		usleep(1000);
+	}
+	busyBegin("a compute pass");
+	e->gpu = YES;
+	void **cslot = stateOf(self);
+	struct op2_cmd_buf *cb = cslot ? (struct op2_cmd_buf *)*cslot : NULL;
+	if (cb)
+		cb->work = YES;
+	return enc;
+}
+
+static id
+commandBufferComputeEncoderType(id self, SEL _cmd, __unused NSUInteger dispatchType)
+{
+	return commandBufferComputeEncoder(self, _cmd);   /* concurrent or serial: one context, serial */
+}
+
+static id
+commandBufferComputeEncoderDescriptor(id self, SEL _cmd, __unused id descriptor)
+{
+	return commandBufferComputeEncoder(self, _cmd);
+}
+
+static void
+computeEndEncoding(id self, SEL _cmd)
+{
+	void **slot = stateOf(self);
+	cencClose(slot ? (struct op2_cenc *)*slot : NULL);
+	struct objc_super sup = { self, class_getSuperclass(gComputeEncoderClass) };
+	if (class_respondsToSelector(class_getSuperclass(gComputeEncoderClass), _cmd))
+		((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
+
+static void
+cencSetPipeline(id self, __unused SEL _cmd, id pipeline)
+{
+	struct op2_cenc *e = cencOf(self);
+	if (e)
+		e->pipeline = pipeline;
+}
+
+static void
+cencBind(struct op2_cenc *e, id buffer, NSUInteger offset, NSUInteger index)
+{
+	if (index >= OP2MTL_MAX_BUFFERS)
+		return;
+	e->buf[index] = buffer;
+	struct op2_buffer *b = buffer ? bufferOf(buffer) : NULL;
+	if (!b) {
+		M.set_buffer(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, NULL, 0);
+	} else if (b->gpu) {
+		M.set_buffer(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, b->gpu, offset);
+	} else if (offset < b->length) {
+		/* CPU memory: the kernel reads a copy, and what it writes there is lost */
+		static unsigned said;
+		if (said++ < 5)
+			op2_log(@"G compute buffer %lu is CPU memory: copied at bind", (unsigned long)index);
+		M.set_bytes(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, (const uint8_t *)b->bytes + offset, b->length - offset);
+	}
+}
+
+static void
+cencSetBuffer(id self, __unused SEL _cmd, id buffer, NSUInteger offset, NSUInteger index)
+{
+	struct op2_cenc *e = cencOf(self);
+	if (e)
+		cencBind(e, buffer, offset, index);
+}
+
+static void
+cencSetBuffers(id self, __unused SEL _cmd, const id __unsafe_unretained *buffers, const NSUInteger *offsets,
+               NSRange range)
+{
+	struct op2_cenc *e = cencOf(self);
+	for (NSUInteger i = 0; e && buffers && i < range.length; i++)
+		cencBind(e, buffers[i], offsets ? offsets[i] : 0, range.location + i);
+}
+
+static void
+cencSetBufferOffset(id self, __unused SEL _cmd, NSUInteger offset, NSUInteger index)
+{
+	struct op2_cenc *e = cencOf(self);
+	if (!e || index >= OP2MTL_MAX_BUFFERS)
+		return;
+	struct op2_buffer *b = e->buf[index] ? bufferOf(e->buf[index]) : NULL;
+	if (b && b->gpu)
+		M.set_buffer_offset(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, offset);
+	else if (b)
+		cencBind(e, e->buf[index], offset, index);
+}
+
+static void
+cencSetBytes(id self, __unused SEL _cmd, const void *bytes, NSUInteger length, NSUInteger index)
+{
+	struct op2_cenc *e = cencOf(self);
+	if (!e || index >= OP2MTL_MAX_BUFFERS)
+		return;
+	e->buf[index] = nil;
+	M.set_bytes(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, bytes, length);
+}
+
+static void
+cencSetTexture(id self, __unused SEL _cmd, id texture, NSUInteger index)
+{
+	if (!cencOf(self))
+		return;
+	struct op2_texture *t = texture ? textureOf(texture) : NULL;
+	if (t && t->src && t->srcUploaded != gFrameGen)
+		textureUploadSource(t);
+	if (t && t->yuv && t->iosurface)
+		textureUploadYUV(t);
+	if (t && !t->gpu)
+		op2_log(@"G compute texture %lu (fmt %lu) is not on the GPU: unbound", (unsigned long)index,
+		        (unsigned long)t->pixelFormat);
+	M.set_texture(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, t ? t->gpu : NULL);
+}
+
+static void
+cencSetTextures(id self, SEL _cmd, const id __unsafe_unretained *textures, NSRange range)
+{
+	for (NSUInteger i = 0; textures && i < range.length; i++)
+		cencSetTexture(self, _cmd, textures[i], range.location + i);
+}
+
+static void
+cencSetSampler(id self, __unused SEL _cmd, id sampler, NSUInteger index)
+{
+	if (cencOf(self))
+		M.set_sampler(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, samplerOf(sampler));
+}
+
+static void
+cencSetSamplers(id self, SEL _cmd, const id __unsafe_unretained *samplers, NSRange range)
+{
+	for (NSUInteger i = 0; samplers && i < range.length; i++)
+		cencSetSampler(self, _cmd, samplers[i], range.location + i);
+}
+
+static void
+cencDispatchGroups(id self, __unused SEL _cmd, MTLSize groups, MTLSize threads)
+{
+	struct op2_cenc *e = cencOf(self);
+	struct op2_kernel *k = e ? kernelOf(e->pipeline) : NULL;
+	if (!e)
+		return;
+	if (!k || !k->gpu) {
+		gStat.failed++;
+		return;
+	}
+	uint32_t g[3] = { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth };
+	uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
+	if (!K.dispatch(gMtl, k->gpu, g, t)) {
+		gStat.failed++;
+		static unsigned said;
+		if (said++ < 20)
+			op2_trace("K%u %s dispatch FAILED: %.90s", k->serial, k->name, M.last_error());
+		return;
+	}
+	e->dispatches++;
+}
+
+/* dispatchThreads: a grid that is not a multiple of the group: the A4xx has no partial groups, so the grid is
+ * rounded up to whole groups (said once a kernel; Metal kernels written for non-uniform groups do not check bounds) */
+static void
+cencDispatchThreads(id self, SEL _cmd, MTLSize grid, MTLSize threads)
+{
+	struct op2_cenc *e = cencOf(self);
+	if (!e || !threads.width || !threads.height || !threads.depth)
+		return;
+	MTLSize groups = MTLSizeMake((grid.width + threads.width - 1) / threads.width,
+	                             (grid.height + threads.height - 1) / threads.height,
+	                             (grid.depth + threads.depth - 1) / threads.depth);
+	if (grid.width % threads.width || grid.height % threads.height || grid.depth % threads.depth) {
+		struct op2_kernel *k = kernelOf(e->pipeline);
+		static unsigned said;
+		if (k && said++ < 10)
+			op2_trace("K%u %s: grid %lux%lux%lu not whole groups of %lux%lux%lu: rounded up", k->serial, k->name,
+			          (unsigned long)grid.width, (unsigned long)grid.height, (unsigned long)grid.depth,
+			          (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth);
+	}
+	cencDispatchGroups(self, _cmd, groups, threads);
+}
+
+static void
+cencNothing(__unused id self, __unused SEL _cmd)
+{
+}
+
+static void
+cencNothingQ(__unused id self, __unused SEL _cmd, __unused NSUInteger a)
+{
+}
+
+static void
+cencNothingIdQ(__unused id self, __unused SEL _cmd, __unused id a, __unused NSUInteger b)
+{
+}
+
+static void
+cencNothingQQ(__unused id self, __unused SEL _cmd, __unused NSUInteger a, __unused NSUInteger b)
+{
+}
+
+static void
+cencNothingPtrQQ(__unused id self, __unused SEL _cmd, __unused const void *a, __unused NSUInteger b,
+                 __unused NSUInteger c)
+{
+}
+
+static NSUInteger
+cencDispatchType(__unused id self, __unused SEL _cmd)
+{
+	return 0;   /* MTLDispatchTypeSerial */
+}
+
+/* no Metal compiler on this phone: an error, as on a device whose compiler service is gone (2026-12-08: SceneKit and
+ * SystemCheck crashed in MTLLibraryBuilder::newLibraryWithSource, NULL+0x30, from Apple's base implementation) */
+static NSError *
+noCompilerError(void)
+{
+	return [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:3 /* MTLLibraryErrorCompileFailure */ userInfo:@{
+		NSLocalizedDescriptionKey: @"OP2Metal: there is no Metal shader compiler on this device (precompiled "
+		                           @"libraries only)" }];
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewLibrarySource(__unused id self, __unused SEL _cmd, NSString *source, __unused id options, NSError **error)
+{
+	static unsigned said;
+	if (said++ < 10)
+		op2_trace("G newLibraryWithSource: (%lu chars) from %s: no compiler", (unsigned long)source.length, getprogname());
+	if (error)
+		*error = noCompilerError();
+	return nil;
+}
+
+static void
+deviceNewLibrarySourceAsync(id self, SEL _cmd, NSString *source, id options, void (^handler)(id, NSError *))
+{
+	NSError *error = nil;
+	id lib = deviceNewLibrarySource(self, _cmd, source, options, &error);
+	if (handler)
+		handler(lib, error);
+}
+
+/* Function stitching (MTLStitchedLibraryDescriptor: CoreImage and MPS glue precompiled functions into one) needs the
+ * compiler too; Apple's base -[_MTLDevice newLibraryWithStitchedDescriptor:destinationBinaryArchive:error:] crashed on
+ * our device in MTLLibraryBuilder::newLibraryWithDAG (SystemCheck, 2026-12-09, SIGSEGV twice): an error instead */
+OP2_RETURNS_RETAINED static id
+deviceNewLibraryStitched(__unused id self, __unused SEL _cmd, __unused id descriptor, NSError **error)
+{
+	static unsigned said;
+	if (said++ < 10)
+		op2_trace("G newLibraryWithStitchedDescriptor: from %s: no compiler", getprogname());
+	if (error)
+		*error = noCompilerError();
+	return nil;
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewLibraryStitchedArchive(id self, SEL _cmd, id descriptor, __unused id archive, NSError **error)
+{
+	return deviceNewLibraryStitched(self, _cmd, descriptor, error);
+}
+
+static void
+deviceNewLibraryStitchedAsync(id self, SEL _cmd, id descriptor, void (^handler)(id, NSError *))
+{
+	NSError *error = nil;
+	id lib = deviceNewLibraryStitched(self, _cmd, descriptor, &error);
+	if (handler)
+		handler(lib, error);
+}
+
+/* CoreImage asks a library for its external functions when it loads its precompiled kernels (2026-12-08: a NULL+0x48
+ * crash inside Apple's -[_MTLLibrary externFunctionNames], which reads state our libraries do not have) */
+static id
+libraryExternFunctionNames(__unused id self, __unused SEL _cmd)
+{
+	return @[];
+}
+
+static Class makeCustomClass(const char *name, const char *baseName, const char *protocolFamily, IMP deallocImp);
+
+static void
+installCompute(Class device)
+{
+	gComputePipelineClass = makeCustomClass("OP2MetalComputePipelineState", "_MTLComputePipelineState",
+	                                        "MTLComputePipelineState", (IMP)computePipelineDealloc);
+	if (gComputePipelineClass) {
+		Class C = gComputePipelineClass;
+		class_addMethod(C, sel_registerName("device"), (IMP)objectDevice, "@@:");
+		class_addMethod(C, sel_registerName("label"), (IMP)computePipelineLabel, "@@:");
+		class_addMethod(C, sel_registerName("maxTotalThreadsPerThreadgroup"), (IMP)computePipelineMaxThreads, "Q@:");
+		class_addMethod(C, sel_registerName("threadExecutionWidth"), (IMP)computePipelineExecutionWidth, "Q@:");
+		class_addMethod(C, sel_registerName("staticThreadgroupMemoryLength"), (IMP)computePipelineStaticMemory, "Q@:");
+		class_addMethod(C, sel_registerName("supportIndirectCommandBuffers"), (IMP)computePipelineNo, "B@:");
+		objc_registerClassPair(C);
+	}
+	gComputeEncoderClass = makeCustomClass("OP2MetalComputeEncoder", "_MTLCommandEncoder", "MTLComputeCommandEncoder",
+	                                       (IMP)computeEncoderDealloc);
+	if (gComputeEncoderClass) {
+		Class E = gComputeEncoderClass;
+		class_addMethod(E, sel_registerName("endEncoding"), (IMP)computeEndEncoding, "v@:");
+		class_addMethod(E, sel_registerName("setComputePipelineState:"), (IMP)cencSetPipeline, "v@:@");
+		class_addMethod(E, sel_registerName("setBuffer:offset:atIndex:"), (IMP)cencSetBuffer, "v@:@QQ");
+		class_addMethod(E, sel_registerName("setBuffers:offsets:withRange:"), (IMP)cencSetBuffers, "v@:r^@r^Q{_NSRange=QQ}");
+		class_addMethod(E, sel_registerName("setBufferOffset:atIndex:"), (IMP)cencSetBufferOffset, "v@:QQ");
+		class_addMethod(E, sel_registerName("setBytes:length:atIndex:"), (IMP)cencSetBytes, "v@:r^vQQ");
+		class_addMethod(E, sel_registerName("setTexture:atIndex:"), (IMP)cencSetTexture, "v@:@Q");
+		class_addMethod(E, sel_registerName("setTextures:withRange:"), (IMP)cencSetTextures, "v@:r^@{_NSRange=QQ}");
+		class_addMethod(E, sel_registerName("setSamplerState:atIndex:"), (IMP)cencSetSampler, "v@:@Q");
+		class_addMethod(E, sel_registerName("setSamplerStates:withRange:"), (IMP)cencSetSamplers, "v@:r^@{_NSRange=QQ}");
+		class_addMethod(E, sel_registerName("setThreadgroupMemoryLength:atIndex:"), (IMP)cencNothingQQ, "v@:QQ");
+		class_addMethod(E, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), (IMP)cencDispatchGroups,
+		                "v@:{?=QQQ}{?=QQQ}");
+		class_addMethod(E, sel_registerName("dispatchThreads:threadsPerThreadgroup:"), (IMP)cencDispatchThreads,
+		                "v@:{?=QQQ}{?=QQQ}");
+		class_addMethod(E, sel_registerName("dispatchType"), (IMP)cencDispatchType, "Q@:");
+		/* every launch is followed by a full barrier (op2mtl_dispatch), and resources are always resident */
+		class_addMethod(E, sel_registerName("memoryBarrierWithScope:"), (IMP)cencNothingQ, "v@:Q");
+		class_addMethod(E, sel_registerName("memoryBarrierWithResources:count:"), (IMP)cencNothingPtrQQ, "v@:r^@Q");
+		class_addMethod(E, sel_registerName("useResource:usage:"), (IMP)cencNothingIdQ, "v@:@Q");
+		class_addMethod(E, sel_registerName("useResources:count:usage:"), (IMP)cencNothingPtrQQ, "v@:r^@QQ");
+		class_addMethod(E, sel_registerName("useHeap:"), (IMP)cencNothingQ, "v@:@");
+		class_addMethod(E, sel_registerName("updateFence:"), (IMP)cencNothingQ, "v@:@");
+		class_addMethod(E, sel_registerName("waitForFence:"), (IMP)cencNothingQ, "v@:@");
+		class_addMethod(E, sel_registerName("pushDebugGroup:"), (IMP)cencNothingQ, "v@:@");
+		class_addMethod(E, sel_registerName("popDebugGroup"), (IMP)cencNothing, "v@:");
+		class_addMethod(E, sel_registerName("insertDebugSignpost:"), (IMP)cencNothingQ, "v@:@");
+		objc_registerClassPair(E);
+	}
+	if (gComputePipelineClass && gComputeEncoderClass) {
+		class_addMethod(device, sel_registerName("newComputePipelineStateWithFunction:error:"),
+		                (IMP)deviceNewComputePipeline, "@@:@^@");
+		class_addMethod(device, sel_registerName("newComputePipelineStateWithFunction:options:reflection:error:"),
+		                (IMP)deviceNewComputePipelineReflection, "@@:@Q^@^@");
+		class_addMethod(device, sel_registerName("newComputePipelineStateWithDescriptor:options:reflection:error:"),
+		                (IMP)deviceNewComputePipelineDescriptor, "@@:@Q^@^@");
+		class_addMethod(device, sel_registerName("newComputePipelineStateWithFunction:completionHandler:"),
+		                (IMP)deviceNewComputePipelineAsync, "v@:@@?");
+		class_addMethod(device, sel_registerName("newComputePipelineStateWithFunction:options:completionHandler:"),
+		                (IMP)deviceNewComputePipelineReflectionAsync, "v@:@Q@?");
+		if (gCommandBufferClass) {
+			class_addMethod(gCommandBufferClass, sel_registerName("computeCommandEncoder"),
+			                (IMP)commandBufferComputeEncoder, "@@:");
+			class_addMethod(gCommandBufferClass, sel_registerName("computeCommandEncoderWithDispatchType:"),
+			                (IMP)commandBufferComputeEncoderType, "@@:Q");
+			class_addMethod(gCommandBufferClass, sel_registerName("computeCommandEncoderWithDescriptor:"),
+			                (IMP)commandBufferComputeEncoderDescriptor, "@@:@");
+		}
+	}
+	class_addMethod(device, sel_registerName("newLibraryWithSource:options:error:"), (IMP)deviceNewLibrarySource,
+	                "@@:@@^@");
+	class_addMethod(device, sel_registerName("newLibraryWithSource:options:completionHandler:"),
+	                (IMP)deviceNewLibrarySourceAsync, "v@:@@@?");
+	class_addMethod(device, sel_registerName("newLibraryWithStitchedDescriptor:error:"), (IMP)deviceNewLibraryStitched,
+	                "@@:@^@");
+	class_addMethod(device, sel_registerName("newLibraryWithStitchedDescriptor:destinationBinaryArchive:error:"),
+	                (IMP)deviceNewLibraryStitchedArchive, "@@:@@^@");
+	class_addMethod(device, sel_registerName("newLibraryWithStitchedDescriptor:completionHandler:"),
+	                (IMP)deviceNewLibraryStitchedAsync, "v@:@@?");
+	if (gLibraryClass)
+		class_addMethod(gLibraryClass, sel_registerName("externFunctionNames"), (IMP)libraryExternFunctionNames, "@@:");
+}
+
 /* Descriptor Stubs */
 static const struct stubSpec {
 	const char *selector;
@@ -3053,7 +4095,6 @@ static const struct stubSpec {
 	const char *protocol;
 } gStubSpecs[] = {
 	{ "newDepthStencilStateWithDescriptor:", "OP2MetalDepthStencilState", "_MTLDepthStencilState", "MTLDepthStencilState" },
-	{ "newComputePipelineStateWithFunction:error:", "OP2MetalComputePipelineState", "_MTLComputePipelineState", "MTLComputePipelineState" },
 	{ "newEventWithOptions:", "OP2MetalEvent", "_MTLEvent", "MTLEvent" },
 	{ "newFence", "OP2MetalFence", "_MTLFence", "MTLFence" },
 };
@@ -3633,6 +4674,30 @@ registerOP2Metal(void)
 		    (IMP)blitCopyTexture, "v@:@QQ{MTLOrigin=QQQ}{MTLSize=QQQ}@QQ{MTLOrigin=QQQ}");
 		class_addMethod(gBlitEncoderClass, sel_registerName("copyFromTexture:toTexture:"), (IMP)blitCopyTextureWhole,
 		    "v@:@@");
+		class_addMethod(gBlitEncoderClass,
+		                sel_registerName("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:"
+		                                 "toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+		                (IMP)blitCopyBufferToTexture, "v@:@QQQ{MTLSize=QQQ}@QQ{MTLOrigin=QQQ}");
+		class_addMethod(gBlitEncoderClass,
+		                sel_registerName("copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:"
+		                                 "toTexture:destinationSlice:destinationLevel:destinationOrigin:options:"),
+		                (IMP)blitCopyBufferToTextureOptions, "v@:@QQQ{MTLSize=QQQ}@QQ{MTLOrigin=QQQ}Q");
+		class_addMethod(gBlitEncoderClass,
+		                sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:"
+		                                 "destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+		                (IMP)blitCopyTextureToBuffer, "v@:@QQ{MTLOrigin=QQQ}{MTLSize=QQQ}@QQQ");
+		class_addMethod(gBlitEncoderClass,
+		                sel_registerName("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:"
+		                                 "destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+		                (IMP)blitCopyTextureToBufferOptions, "v@:@QQ{MTLOrigin=QQQ}{MTLSize=QQQ}@QQQQ");
+		class_addMethod(gBlitEncoderClass, sel_registerName("generateMipmapsForTexture:"), (IMP)blitGenerateMipmaps,
+		                "v@:@");
+		class_addMethod(gBlitEncoderClass, sel_registerName("synchronizeResource:"), (IMP)blitNoop1, "v@:@");
+		class_addMethod(gBlitEncoderClass, sel_registerName("optimizeContentsForGPUAccess:"), (IMP)blitNoop1, "v@:@");
+		class_addMethod(gBlitEncoderClass, sel_registerName("optimizeContentsForCPUAccess:"), (IMP)blitNoop1, "v@:@");
+		class_addMethod(gBlitEncoderClass, sel_registerName("updateFence:"), (IMP)blitNoop1, "v@:@");
+		class_addMethod(gBlitEncoderClass, sel_registerName("waitForFence:"), (IMP)blitNoop1, "v@:@");
+		class_addMethod(gBlitEncoderClass, sel_registerName("synchronizeTexture:slice:level:"), (IMP)blitNoop3, "v@:@QQ");
 		class_addMethod(gBlitEncoderClass, sel_registerName("endEncoding"), (IMP)blitEndEncoding, "v@:");
 		objc_registerClassPair(gBlitEncoderClass);
 	}
@@ -3703,6 +4768,16 @@ registerOP2Metal(void)
 		                (IMP)textureReplaceSlice, "v@:{?={?=QQQ}{?=QQQ}}QQr^vQQ");
 		class_addMethod(gTextureClass, sel_registerName("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
 		                (IMP)textureGetBytes, "v@:^vQ{?={?=QQQ}{?=QQQ}}Q");
+		class_addMethod(gTextureClass,
+		                sel_registerName("getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:"),
+		                (IMP)textureGetBytesSlice, "v@:^vQQ{?={?=QQQ}{?=QQQ}}QQ");
+		class_addMethod(gTextureClass, sel_registerName("newTextureViewWithPixelFormat:"), (IMP)textureNewViewFormat,
+		                "@@:Q");
+		class_addMethod(gTextureClass, sel_registerName("parentTexture"), (IMP)textureParent, "@@:");
+		class_addMethod(gTextureClass, sel_registerName("parentRelativeLevel"), (IMP)textureParentLevel, "Q@:");
+		class_addMethod(gTextureClass, sel_registerName("parentRelativeSlice"), (IMP)textureParentSlice, "Q@:");
+		class_addMethod(gTextureClass, sel_registerName("newTextureViewWithPixelFormat:textureType:levels:slices:"),
+		                (IMP)textureNewView, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}");
 		objc_registerClassPair(gTextureClass);
 	}
 
@@ -3739,6 +4814,8 @@ registerOP2Metal(void)
 		class_addMethod(gLibraryClass, sel_registerName("functionNames"), (IMP)libraryFunctionNames, "@@:");
 		class_addMethod(gLibraryClass, sel_registerName("newFunctionWithName:"), (IMP)libraryNewFunction, "@@:@");
 		class_addMethod(gLibraryClass, sel_registerName("newFunctionWithName:constantValues:error:"), (IMP)libraryNewFunctionConstants, "@@:@@^@");
+		class_addMethod(gLibraryClass, sel_registerName("newFunctionWithDescriptor:error:"),
+		                (IMP)libraryNewFunctionDescriptor, "@@:@^@");
 		class_addMethod(gLibraryClass, sel_registerName("type"), (IMP)libraryType, "Q@:");
 		objc_registerClassPair(gLibraryClass);
 	}
@@ -3747,6 +4824,9 @@ registerOP2Metal(void)
 	gFunctionClass = makeCustomClass("OP2MetalFunction", "_MTLFunction", "MTLFunction", (IMP)functionDealloc);
 	if (gFunctionClass) {
 		class_addMethod(gFunctionClass, sel_registerName("name"), (IMP)functionName, "@@:");
+		class_addMethod(gFunctionClass,
+		                sel_registerName("newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:error:"),
+		                (IMP)functionNewSpecialized, "@@:@@@^@");
 		class_addMethod(gFunctionClass, sel_registerName("functionType"), (IMP)functionType, "Q@:");
 		objc_registerClassPair(gFunctionClass);
 	}
@@ -3778,6 +4858,9 @@ registerOP2Metal(void)
 			class_addMethod(device, sel_registerName("newTextureLayoutWithDescriptor:isHeapOrBufferBacked:"),
 			                (IMP)deviceNewTextureLayout, "@@:@B");
 	}
+
+	/* compute (2026-12-08): before the stubs, which no longer include the compute pipeline */
+	installCompute(device);
 
 	/* Descriptor Stubs */
 	for (unsigned i = 0; i < STUB_COUNT; i++) {

@@ -122,6 +122,32 @@ OP2MTL_API bool op2mtl_texture_read(op2mtl_texture *tex, uint32_t level, uint32_
 OP2MTL_API bool op2mtl_texture_copy(op2mtl_texture *src, uint32_t src_level, uint32_t src_x, uint32_t src_y,
                                     uint32_t w, uint32_t h, op2mtl_texture *dst, uint32_t dst_level, uint32_t dst_x,
                                     uint32_t dst_y);
+/* Blits and views (2026-12-09; extra symbols, OP2MTL_VERSION unchanged: OP2Metal looks them up with dlsym).
+ * Copies, fills and buffer <-> texture copies wait for earlier GPU work on the resources, then run on the CPU, so
+ * they land in encode order. Mipmaps are drawn on the GPU from the texture's (or view's) first level. A view shares
+ * the texture's memory from level `base` (`count` levels, mtl_format 0 = same format, same block size only). */
+OP2MTL_API bool op2mtl_buffer_copy(op2mtl_device *dev, op2mtl_buffer *src, size_t src_off, op2mtl_buffer *dst,
+                                   size_t dst_off, size_t size);
+OP2MTL_API bool op2mtl_buffer_fill(op2mtl_device *dev, op2mtl_buffer *buf, size_t off, size_t size, uint8_t value);
+OP2MTL_API bool op2mtl_buffer_read(op2mtl_device *dev, op2mtl_buffer *buf, size_t off, size_t size, void *out);
+OP2MTL_API bool op2mtl_buffer_to_texture(op2mtl_device *dev, op2mtl_buffer *buf, size_t off, size_t bytes_per_row,
+                                         op2mtl_texture *tex, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
+                                         uint32_t h);
+OP2MTL_API bool op2mtl_texture_to_buffer(op2mtl_device *dev, op2mtl_texture *tex, uint32_t level, uint32_t x,
+                                         uint32_t y, uint32_t w, uint32_t h, op2mtl_buffer *buf, size_t off,
+                                         size_t bytes_per_row);
+OP2MTL_API bool op2mtl_texture_generate_mipmaps(op2mtl_device *dev, op2mtl_texture *tex);
+OP2MTL_API op2mtl_texture *op2mtl_texture_view(op2mtl_texture *tex, uint32_t mtl_format, uint32_t base,
+                                               uint32_t count);
+/* Layers (2026-12-09): kind 0 2D (1 layer), 1 a 2D array, 2 a cube (6 layers: faces +X -X +Y -Y +Z -Z). Every per-level
+ * call above works on a texture's (view's) first layer; a view of one layer is how OP2Metal reaches the others, and a
+ * render pass into a view draws into its first level and layer. */
+OP2MTL_API op2mtl_texture *op2mtl_texture_new_layers(op2mtl_device *dev, uint32_t mtl_format, uint32_t width,
+                                                     uint32_t height, uint32_t mip_levels, uint32_t usage,
+                                                     uint32_t kind, uint32_t layers);
+OP2MTL_API op2mtl_texture *op2mtl_texture_view_layers(op2mtl_texture *tex, uint32_t mtl_format, uint32_t base,
+                                                      uint32_t count, uint32_t layer, uint32_t nlayers,
+                                                      uint32_t kind);
 OP2MTL_API void op2mtl_texture_free(op2mtl_texture *tex);
 
 struct op2mtl_sampler_desc {      /* MTLSamplerDescriptor */
@@ -160,6 +186,22 @@ OP2MTL_API bool op2mtl_draw_indexed(op2mtl_device *dev, uint32_t primitive, uint
                                     uint32_t index_type, op2mtl_buffer *index_buffer, size_t index_offset,
                                     uint32_t instance_count);
 OP2MTL_API void op2mtl_pass_end(op2mtl_device *dev);
+
+/* -- compute (2026-12-08) ------------------------------------------------------------------------------- *
+ * Extra symbols, not counted in OP2MTL_VERSION: OP2Metal looks them up one by one and offers no compute encoder
+ * when they are missing. Bindings go through op2mtl_set_buffer / set_bytes / set_texture / set_sampler with stage
+ * OP2MTL_STAGE_COMPUTE; a texture bound there is a sampled texture or a storage image, as the kernel declares it
+ * (a written one must have been made with MTLTextureUsageShaderWrite). */
+#define OP2MTL_STAGE_COMPUTE 2
+typedef struct op2mtl_kernel op2mtl_kernel;
+OP2MTL_API op2mtl_kernel *op2mtl_kernel_new(op2mtl_device *dev, const struct op2mtl_function *fn);
+OP2MTL_API void op2mtl_kernel_free(op2mtl_kernel *k);
+/* maxTotalThreadsPerThreadgroup; static threadgroup memory in bytes */
+OP2MTL_API unsigned op2mtl_kernel_max_threads(op2mtl_kernel *k);
+OP2MTL_API unsigned op2mtl_kernel_static_threadgroup_bytes(op2mtl_kernel *k);
+/* dispatchThreadgroups:threadsPerThreadgroup: (outside any render pass); groups and threads are x, y, z */
+OP2MTL_API bool op2mtl_dispatch(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3],
+                                const uint32_t threads[3]);
 
 /* -- submission --------------------------------------------------------------------------------------- */
 /* everything encoded so far goes to the GPU; returns a fence (0 = nothing to wait for) */
