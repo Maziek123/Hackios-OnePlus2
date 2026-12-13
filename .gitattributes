@@ -1,0 +1,3 @@
+# out/op2-hardware.adt is stored with /chosen "random-seed" zeroed (tools/adt-zero-seed.py; set the filter up once per
+# clone: git config filter.adtseed.clean "python3 tools/adt-zero-seed.py"; git config filter.adtseed.smudge cat)
+/out/op2-hardware.adt filter=adtseed -diff
