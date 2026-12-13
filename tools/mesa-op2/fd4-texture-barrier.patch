@@ -1,0 +1,153 @@
+--- a/src/gallium/drivers/freedreno/a4xx/fd4_context.c	2026-12-13 20:07:11
++++ b/src/gallium/drivers/freedreno/a4xx/fd4_context.c	2026-12-13 20:07:36
+@@ -41,6 +41,52 @@
+    free(fd4_ctx);
+ }
+ 
++/*
++ * OnePlus 2 (2026-12-13): Metal's framebuffer fetch reads the target in place after a texture barrier, and freedreno's
++ * barrier ends the batch: iOS 15's app switcher and App Library came to 52-80 GPU submissions a frame, each a batch,
++ * a submit and a signed kernel message on the render thread. Rendering is sysmem here (no GMEM), so the draws so far
++ * only have to finish and their caches to be written back; then the texture side is invalidated as fd4_emit_restore
++ * does at the start of a batch, and every state is emitted again, so the next draw sees what it saw in a new batch.
++ * A batch that already has op2_fd_barrier_draws draws still ends: the GPU works on it while the CPU goes on.
++ */
++static void
++fd4_texture_barrier(struct pipe_context *pctx, unsigned flags) in_dt
++{
++   struct fd_context *ctx = fd_context(pctx);
++
++   if (op2_fd_barrier_draws && FD_DBG(SYSMEM) &&
++       flags == PIPE_TEXTURE_BARRIER_FRAMEBUFFER) {
++      struct fd_batch *batch = fd_context_batch(ctx);
++      unsigned draws = batch->num_draws;
++
++      if (draws && draws < op2_fd_barrier_draws) {
++         struct fd_ringbuffer *ring = batch->draw;
++
++         fd_event_write(batch, ring, HLSQ_FLUSH);
++         fd_event_write(batch, ring, CACHE_FLUSH);
++         fd_wfi(batch, ring);
++
++         OUT_PKT0(ring, REG_A4XX_UCHE_INVALIDATE0, 2);
++         OUT_RING(ring, 0x00000000);
++         OUT_RING(ring, 0x00000012);
++
++         OUT_PKT3(ring, CP_INVALIDATE_STATE, 1);
++         OUT_RING(ring, 0x00001000);
++
++         fd_context_all_dirty(ctx);
++         op2_fd_stat.barrier_kept++;
++      }
++      fd_batch_reference(&batch, NULL);
++
++      /* nothing drawn in this batch: whatever another batch drew on the target is flushed when the draw is tracked */
++      if (draws < op2_fd_barrier_draws)
++         return;
++   }
++
++   op2_fd_stat.barrier_split++;
++   pctx->flush(pctx, NULL, 0);
++}
++
+ struct pipe_context *
+ fd4_context_create(struct pipe_screen *pscreen, void *priv,
+                    unsigned flags) in_dt
+@@ -75,6 +121,9 @@
+    pctx = fd_context_init(&fd4_ctx->base, pscreen, priv, flags);
+    if (!pctx)
+       return NULL;
++
++   /* after fd_context_init(), which sets the common one */
++   pctx->texture_barrier = fd4_texture_barrier;
+ 
+    fd_hw_query_init(pctx);
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_batch.c	2026-12-13 20:07:11
++++ b/src/gallium/drivers/freedreno/freedreno_batch.c	2026-12-13 20:07:36
+@@ -216,6 +216,8 @@
+ 
+    foreach_batch (dep, cache, batch->dependents_mask) {
+       assert(dep->ctx == batch->ctx);
++      if (!dep->flushed)
++         op2_fd_stat.dep_split++;
+       fd_batch_flush(dep);
+       fd_batch_reference(&dep, NULL);
+    }
+@@ -345,6 +347,7 @@
+ 
+    tc_assert_driver_thread(batch->ctx->tc);
+ 
++   op2_fd_stat.total++;
+    batch->needs_flush = false;
+ 
+    /* close out the draw cmds by making sure any active queries are
+@@ -536,6 +539,7 @@
+             return;
+          }
+ 
++         op2_fd_stat.write_split++;
+          flush_write_batch(rsc);
+       }
+ 
+@@ -587,6 +591,7 @@
+          return;
+       }
+ 
++      op2_fd_stat.read_split++;
+       flush_write_batch(rsc);
+    }
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_context.c	2026-12-13 20:07:11
++++ b/src/gallium/drivers/freedreno/freedreno_context.c	2026-12-13 20:07:36
+@@ -129,6 +129,9 @@
+                            !!(flags & PIPE_FLUSH_END_OF_FRAME));
+ }
+ 
++struct op2_fd_stat op2_fd_stat;
++unsigned op2_fd_barrier_draws = 0;
++
+ static void
+ fd_texture_barrier(struct pipe_context *pctx, unsigned flags) in_dt
+ {
+--- a/src/gallium/drivers/freedreno/freedreno_context.h	2026-12-13 20:07:11
++++ b/src/gallium/drivers/freedreno/freedreno_context.h	2026-12-13 20:07:36
+@@ -790,6 +790,22 @@
+ void fd_context_switch_to(struct fd_context *ctx,
+                           struct fd_batch *batch) assert_dt;
+ struct fd_batch *fd_context_batch(struct fd_context *ctx) assert_dt;
++
++/* OnePlus 2 (2026-12-13): why batches end, counted for op2mtl's report (freedreno_context.c). One context, and
++ * op2mtl's lock is held around every call into it: plain counters.
++ */
++struct op2_fd_stat {
++   unsigned total;         /* batches flushed */
++   unsigned barrier_kept;  /* texture barriers answered inside the batch (fd4_context.c) */
++   unsigned barrier_split; /* ... by ending it */
++   unsigned read_split;    /* a draw samples what a pending batch draws */
++   unsigned write_split;   /* a draw writes what a pending batch draws */
++   unsigned dep_split;     /* an earlier batch another one waits for */
++   unsigned cpu_split;     /* the CPU reads or writes a resource a pending batch uses */
++};
++extern struct op2_fd_stat op2_fd_stat;
++/* a batch with fewer draws than this answers a texture barrier with a cache flush; 0: every barrier ends the batch */
++extern unsigned op2_fd_barrier_draws;
+ struct fd_batch *fd_context_batch_locked(struct fd_context *ctx) assert_dt;
+ struct fd_batch *fd_context_batch_nondraw(struct fd_context *ctx) assert_dt;
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -672,11 +672,13 @@
+ flush_resource(struct fd_context *ctx, struct fd_resource *rsc,
+                unsigned usage) assert_dt
+ {
++   unsigned before = op2_fd_stat.total;
+    if (usage & PIPE_MAP_WRITE) {
+       fd_bc_flush_readers(ctx, rsc);
+    } else {
+       fd_bc_flush_writer(ctx, rsc);
+    }
++   op2_fd_stat.cpu_split += op2_fd_stat.total - before;
+ }
+ 
+ static void

@@ -72,6 +72,8 @@ for f in op2mtl.c op2mtl.h op2mtl_test.c; do
 	cmp -s "$ROOT/userland/op2mtl/$f" "$SRC/src/compiler/air/$f" || cp "$ROOT/userland/op2mtl/$f" "$SRC/src/compiler/air/$f"
 done
 
+bash "$ROOT/tools/mesa-cache-id.sh" "$SRC"
+
 # IOKit's user-client API: the iPhoneOS SDK has IOKit.tbd but no headers (tools/ios-iokit: the calls a user
 # client needs, as Apple's IOKitLib.h declares them)
 rm -rf iokit-include

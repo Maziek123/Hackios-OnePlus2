@@ -1,6 +1,6 @@
---- a/src/freedreno/ir3/ir3_disk_cache.c	2026-12-08 11:17:40
-+++ b/src/freedreno/ir3/ir3_disk_cache.c	2026-12-08 11:17:50
-@@ -8,6 +8,12 @@
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -8,6 +8,15 @@
  #include "ir3_compiler.h"
  #include "ir3_nir.h"
  
@@ -8,12 +8,15 @@
 +#include <dlfcn.h>
 +#include <mach-o/loader.h>
 +#include "util/mesa-sha1.h"
++#if __has_include("op2_cache_id.h")
++#include "op2_cache_id.h"   /* tools/mesa-cache-id.sh */
++#endif
 +#endif
 +
  #define debug 0
  
  /*
-@@ -34,8 +40,31 @@
+@@ -34,8 +43,37 @@
        return;
  
  #ifdef __APPLE__
@@ -24,6 +27,10 @@
 +    * translation cache uses it the same way), so a rebuilt library never reads another build's binaries. Without
 +    * an LC_UUID: no cache, as before.
 +    */
++#ifdef OP2_CACHE_ID
++   /* 2026-12-13: an id made from the compiler's sources, so a library rebuilt with other changes keeps its shaders */
++   static const uint8_t id[16] = OP2_CACHE_ID;
++#else
 +   Dl_info dl;
 +   const struct uuid_command *uc = NULL;
 +   if (dladdr((void *)ir3_disk_cache_init, &dl) && dl.dli_fbase) {
@@ -35,8 +42,10 @@
 +   }
 +   if (!uc)
 +      return;
++   const uint8_t *id = uc->uuid;
++#endif
 +   uint8_t id_sha1[20];
-+   _mesa_sha1_compute(uc->uuid, sizeof uc->uuid, id_sha1);
++   _mesa_sha1_compute(id, 16, id_sha1);
 +
 +   const char *renderer = fd_dev_name(compiler->dev_id);
 +   char timestamp[41];

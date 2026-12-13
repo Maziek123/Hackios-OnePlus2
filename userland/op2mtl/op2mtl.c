@@ -29,6 +29,7 @@
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/u_inlines.h"
+#include "freedreno/freedreno_context.h"   /* op2_fd_stat, op2_fd_barrier_draws (fd4-texture-barrier.patch) */
 #include "freedreno/ir3/ir3_gallium.h"   /* ir3_get_shader: what ir3 made of a fragment function (fb_read) */
 #include "util/u_sampler.h"
 #include "util/u_gen_mipmap.h"
@@ -49,6 +50,9 @@
 #include "util/mesa-sha1.h"
 
 #include "op2mtl.h"
+#if __has_include("freedreno/ir3/op2_cache_id.h")
+#include "freedreno/ir3/op2_cache_id.h"   /* tools/mesa-cache-id.sh */
+#endif
 
 /* -- errors and logging ------------------------------------------------------------------------------- */
 
@@ -706,6 +710,7 @@ solid_position(nir_shader *s, unsigned dl, unsigned comps)
  * scratch into a word array; indirect indices become bcsel ladders; vars_to_ssa and folding leave registers.
  * Host check (scratchpad scratchtest): both shaders end with scratch_size 0 and no scratch intrinsics.
  */
+/* CACHE-ID-BEGIN */
 /* nir_lower_scratch_to_var without its clean-up loop (lower_scratch runs a cheaper one, see there) */
 static nir_mem_access_size_align
 scratch_word_cb(UNUSED nir_intrinsic_op intrin, UNUSED uint8_t bytes, UNUSED uint8_t bit_size, UNUSED uint32_t align,
@@ -795,6 +800,8 @@ lower_scratch(nir_shader *s)
    return before;
 }
 
+/* CACHE-ID-END */
+
 /* whether a shader still touches scratch (fd4 would skip every draw with it) */
 static bool
 uses_scratch(nir_shader *s)
@@ -861,6 +868,10 @@ op2mtl_device_open(void)
    pthread_mutex_init(&dev->lock, NULL);
    dev->no_fbfetch = no_fbfetch;
    dev->fb_copy = getenv("OP2MTL_FBCOPY") != NULL;
+   /* framebuffer fetch: below this many draws the job goes on after a cache flush, 0 ends it every time as before
+    * (boot-arg op2barrier=N, OP2Metal.m). Not "never": a commit waits for the GPU, so the GPU should start early. */
+   op2_fd_barrier_draws = getenv("OP2MTL_BARRIER") ? (unsigned)atoi(getenv("OP2MTL_BARRIER")) : 32;
+   say("framebuffer fetch barrier: inside the job below %u draws", op2_fd_barrier_draws);
    dev->screen = fd_drm_screen_create_renderonly(fd, NULL, &config);
    if (!dev->screen)
       return fail("device: the msm device opened but gave no screen");
@@ -986,7 +997,9 @@ op2mtl_library_free(op2mtl_library *lib)
  * it is kept -- serialized with nir_serialize, beside the air_shader_info the rest of pipeline_new reads -- first in
  * memory (a vertex function is shared by many pipelines) and then on disk, where the next process and the next
  * boot find it. Only translate()'s output is kept: link_varyings, lower_fb_fetch and the rest still run per
- * pipeline. The key carries this dylib's LC_UUID, so a rebuilt front end never reads an old entry.
+ * pipeline. The key carries the id of the sources that make an entry (OP2_CACHE_ID; without it this dylib's LC_UUID),
+ * so a changed front end never reads an old entry. Code that changes what translate() returns belongs between
+ * CACHE-ID-BEGIN and CACHE-ID-END.
  * OP2MTL_NOCACHE turns it off. The first store of every process deserializes what it wrote and serializes it
  * again, and turns the cache off if the bytes differ.
  */
@@ -1010,6 +1023,12 @@ tcache_init(struct tcache *c)
    _mesa_sha1_init(&h);
    unsigned v[2] = { OP2MTL_VERSION, TCACHE_FORMAT };
    _mesa_sha1_update(&h, v, sizeof v);
+#ifdef OP2_CACHE_ID
+   /* 2026-12-13: an id made from the sources the cached NIR depends on (tools/mesa-cache-id.sh: the compiler and this
+    * file's CACHE-ID sections), so a dylib rebuilt with other changes keeps the shaders of the one before */
+   static const uint8_t id[16] = OP2_CACHE_ID;
+   _mesa_sha1_update(&h, id, sizeof id);
+#else
    /* the image's LC_UUID, which ld64 derives from the contents: tools/op2hfsw.py write puts a new dylib IN PLACE, so its
     * size, mtime and inode can all stay what they were while the code changes */
    Dl_info dl;
@@ -1027,6 +1046,7 @@ tcache_init(struct tcache *c)
       c->off = true;   /* no identity for the front end: an entry could outlive the code that made it */
       say("cache: off, no identity for this dylib");
    }
+#endif
    _mesa_sha1_final(&h, c->salt);
    if (!c->off) {
       int made = mkdir(TCACHE_DIR, 0777);
@@ -1070,6 +1090,7 @@ get_str(void *mem, struct blob_reader *r)
    return blob_read_uint8(r) ? ralloc_strdup(mem, blob_read_string(r)) : NULL;
 }
 
+/* CACHE-ID-BEGIN */
 /* a copy of an array with its pointers cleared: the bytes then depend only on the shader (the self-test compares them) */
 #define TCACHE_PUT_ARRAY(b, arr, count, clear)                                          \
    do {                                                                                 \
@@ -1156,6 +1177,8 @@ tcache_read(void *mem, const void *data, size_t size, const nir_shader_compiler_
    nir_shader *nir = nir_deserialize(mem, opts, &r);
    return r.overrun ? NULL : nir;
 }
+
+/* CACHE-ID-END */
 
 static void
 tcache_path(const unsigned char key[20], char *path, size_t n)
@@ -1406,6 +1429,7 @@ fc_index_by_name(UNUSED void *mem, const void *bitcode, size_t size, const char 
    return found;
 }
 
+/* CACHE-ID-BEGIN */
 static nir_shader *
 translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_shader_stage want,
           struct air_shader_info *info)
@@ -1480,6 +1504,8 @@ translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_sha
                   gl_shader_stage_name(want));
    return nir;   /* lowered by finalize_for_gallium once the stages are linked (link_varyings) */
 }
+
+/* CACHE-ID-END */
 
 /*
  * Fragment inputs take the slot of the vertex output with the same AIR link string (`user(locnN)'). The front end
@@ -3172,6 +3198,29 @@ op2mtl_dispatch(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3], 
 
 /* -- submission --------------------------------------------------------------------------------------- */
 
+/* dev->lock held, after a commit: every 5 s, how many GPU jobs (batches) the commits took and what ended them */
+static void
+jobs_report(op2mtl_device *dev)
+{
+   static double last;
+   static unsigned commits;
+   static struct op2_fd_stat was;
+   double now = now_ms();
+   commits++;
+   if (!last)
+      last = now;
+   if (now - last < 5000)
+      return;
+   struct op2_fd_stat s = op2_fd_stat;
+   if (s.total - was.total >= 50)
+      say("jobs %u/%u commits: fetch %u kept %u split, read %u write %u dep %u cpu %u", s.total - was.total, commits,
+          s.barrier_kept - was.barrier_kept, s.barrier_split - was.barrier_split, s.read_split - was.read_split,
+          s.write_split - was.write_split, s.dep_split - was.dep_split, s.cpu_split - was.cpu_split);
+   was = s;
+   last = now;
+   commits = 0;
+}
+
 OP2MTL_API uint64_t
 op2mtl_commit(op2mtl_device *dev)
 {
@@ -3186,6 +3235,7 @@ op2mtl_commit(op2mtl_device *dev)
       dev->fences[slot] = f;
       dev->fence_ids[slot] = id;
    }
+   jobs_report(dev);
    pthread_mutex_unlock(&dev->lock);
    return id;
 }

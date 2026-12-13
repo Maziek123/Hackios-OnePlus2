@@ -986,6 +986,22 @@ commandBufferEnqueue(id self, __unused SEL _cmd)
 	}
 }
 
+/*
+ * protectionOptions and its setter, on command buffers and textures (2026-12-13): not implemented, every call scanned
+ * the trace table and built an NSInvocation to answer 0 (OP2Metal's hottest code in backboardd). No protected content
+ * here: 0 (MTLProtectionOptionNone), and the setter does nothing, as the forwarder answered.
+ */
+static NSUInteger
+objectProtectionOptions(__unused id self, __unused SEL _cmd)
+{
+	return 0;
+}
+
+static void
+objectSetProtectionOptions(__unused id self, __unused SEL _cmd, __unused NSUInteger options)
+{
+}
+
 static void
 commandBufferWait(id self, __unused SEL _cmd)
 {
@@ -1155,6 +1171,7 @@ struct op2_texture {
 	NSUInteger srcLen, srcBpr;
 	void (^srcDealloc)(void *, NSUInteger);
 	uint64_t srcUploaded;    /* gFrameGen of the last copy */
+	uint64_t srcSample;      /* compressed source: sourceSample() at the last copy (0: never copied) */
 	/* 2026-11-17: Apple's two-plane YCbCr texture formats (500.., what CA asks for video, sampled as RGB by AGX's
 	 * own hardware) have no Adreno equivalent: the texture is BGRA on the GPU, filled from the surface's Y and
 	 * CbCr planes on the CPU whenever the surface changed (IOSurface seed) and the texture is bound */
@@ -1957,14 +1974,43 @@ deviceNewTexture(id self, __unused SEL _cmd, id descriptor)
 	return tex;
 }
 
-/* copy a bytes-no-copy texture's memory to its GPU texture */
+/* 256 words spread over a source's memory, hashed (never 0) */
+static uint64_t
+sourceSample(const void *src, NSUInteger len)
+{
+	uint64_t h = 14695981039346656037ull;
+	NSUInteger step = (len / 256) & ~(NSUInteger)7;
+	if (step < 8)
+		step = 8;
+	for (NSUInteger at = 0; at + 8 <= len; at += step) {
+		uint64_t w;
+		memcpy(&w, (const uint8_t *)src + at, 8);
+		h = (h ^ w) * 1099511628211ull;
+	}
+	return h ? h : 1;
+}
+
+/*
+ * Copy a bytes-no-copy texture's memory to its GPU texture. A compressed source (2026-12-13) is an image file, CA
+ * draws nothing into it: the wallpaper (2304x2304 ASTC, 5.3 MB) was copied again after every commit, 18 % of the
+ * render thread's time on the home screen. It is copied again only when a sample of its words changed.
+ */
 static void
 textureUploadSource(struct op2_texture *t)
 {
 	if (!t->gpu || !t->src)
 		return;
+	unsigned bw, bh, bb;
+	formatBlock(t->pixelFormat, &bw, &bh, &bb);
+	uint64_t sample = bw > 1 ? sourceSample(t->src, t->srcLen) : 0;
+	if (sample && sample == t->srcSample) {
+		t->srcUploaded = gFrameGen;
+		return;
+	}
 	if (!M.texture_replace(t->gpu, 0, 0, 0, (uint32_t)t->width, (uint32_t)t->height, t->src, t->srcBpr))
 		op2_log(@"G bytes texture upload: %s", M.last_error());
+	else
+		t->srcSample = sample;
 	t->srcUploaded = gFrameGen;
 }
 
@@ -4212,6 +4258,14 @@ shownToThisProcess(void)
 	int level = 1;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+		/* op2barrier=N (2026-12-13): draws a GPU job may have and still go on after a framebuffer-fetch barrier;
+		 * 0 ends the job at every barrier, as before */
+		const char *b = strstr(args, "op2barrier=");
+		if (b != NULL) {
+			char n[12];
+			snprintf(n, sizeof n, "%d", MAX(0, atoi(b + 11)));
+			setenv("OP2MTL_BARRIER", n, 1);
+		}
 		const char *at = strstr(args, "metal=");
 		if (at != NULL) {
 			/*
@@ -4661,6 +4715,8 @@ registerOP2Metal(void)
 		class_addMethod(gCommandBufferClass, sel_registerName("presentDrawable:"), (IMP)commandBufferPresentDrawable, "v@:@");
 		class_addMethod(gCommandBufferClass, sel_registerName("presentDrawable:atTime:"), (IMP)commandBufferPresentDrawableAtTime, "v@:@d");
 		class_addMethod(gCommandBufferClass, sel_registerName("presentDrawable:afterMinimumDuration:"), (IMP)commandBufferPresentDrawableAfterDuration, "v@:@d");
+		class_addMethod(gCommandBufferClass, sel_registerName("protectionOptions"), (IMP)objectProtectionOptions, "Q@:");
+		class_addMethod(gCommandBufferClass, sel_registerName("setProtectionOptions:"), (IMP)objectSetProtectionOptions, "v@:Q");
 		objc_registerClassPair(gCommandBufferClass);
 	}
 
@@ -4778,6 +4834,7 @@ registerOP2Metal(void)
 		class_addMethod(gTextureClass, sel_registerName("parentRelativeSlice"), (IMP)textureParentSlice, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("newTextureViewWithPixelFormat:textureType:levels:slices:"),
 		                (IMP)textureNewView, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}");
+		class_addMethod(gTextureClass, sel_registerName("protectionOptions"), (IMP)objectProtectionOptions, "Q@:");
 		objc_registerClassPair(gTextureClass);
 	}
 
