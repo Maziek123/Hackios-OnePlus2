@@ -119,10 +119,14 @@
 #define CP_MEM_WRITE                    0x3d
 #define CP_INDIRECT_BUFFER_PFD          0x37
 #define CP_INDIRECT_BUFFER_PFE          0x3f
+#define CP_REG_TO_MEM                   0x3e   /* [0] reg | (count - 1) << 18, [1] address (Mesa adreno_pm4.xml) */
+#define A4XX_RBBM_PERFCTR_PWR_0_LO      0x166
+#define A4XX_RBBM_PERFCTR_PWR_1_LO      0x168   /* KGSL: GPU busy cycles (RBBM_CTL 0x30 enables it) */
 #define CP_BOOTSTRAP_UCODE              0x6f
 #define CP_EVENT_WRITE                  0x46
 #define CP_WAIT_REG_MEM                 0x3c
 #define CACHE_FLUSH_TS                  4
+#define HLSQ_FLUSH                      7   /* vgt_event_type, A3XX-A4XX (Mesa adreno_pm4.xml) */
 
 /* RPM: GPU core clock is owned by the RPM on MSM8994 (clk2 id 1, KHz).
  * The RPM scales VDD_GFX itself from this vote (Linux never raises the corner). */
@@ -259,6 +263,18 @@ private:
 	uint32_t    fFenceMode;
 	uint32_t    fHangs;
 	uint32_t    fSubmits;
+
+	/* GPU load (2026-12-09, ported 2026-12-13 from rescue-20261212; boot-arg op2gpuload=0 off): each submission copies
+	 * the always-on counter (19.2 MHz) to the status page before and after its work (slot = fence & 255 at +2048:
+	 * start, end); loadCollect() sums the retired ones per client (0 backboardd, 1 others) and loadReport() logs an
+	 * OP2 GPU LOAD line every 5 s. */
+	uint32_t    fTsDone;            /* last fence whose times were collected */
+	uint64_t    fTsWinStart;        /* mach time the window began (0: not started) */
+	uint64_t    fTsBusy[2], fTsMax[2];   /* always-on ticks */
+	uint32_t    fTsCount[2], fTsSkipped;
+	uint32_t    fTsPwr0, fTsPwr1;   /* power counters at the window's start */
+	int         fTsBbPid, fTsOtherPid;
+	uint8_t     fTsTag[256];
 	uint32_t    fCoreMHz;
 
 	/* GPU SMMU (CB0, SID 0 = gfx3d_user) identity translation (IOVA = physical), 4 KB pages:
@@ -345,8 +361,10 @@ public:
 	virtual IOReturn newUserClient(task_t owningTask, void *securityID,
 	    UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 
-	bool submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence);
+	bool submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence, bool client = false);
 	bool recover(const char *why);
+	void loadCollect(void);
+	void loadReport(void);
 	bool waitForFence(uint32_t fence, uint32_t timeout_ms);
 	bool isFenceDone(uint32_t fence);
 	bool isHardwareReady(void) const { return fHardwareInitialized; }
@@ -366,6 +384,7 @@ struct op2_gpu_client_buffer {
 	uint64_t                  alloc_size;  /* size plus the guard band after it */
 	uint64_t                  pool_off, pool_len;   /* G5b: carved from the boot-time pool (pool_len 0: not) */
 	bool                      user_mapped;  /* G5c: mapped into the client (clientMemoryForType): may hold dirty lines */
+	bool                      wc;           /* allocated write-combined (gpu_wc): every mapping of it is, no dirty lines */
 };
 
 class OP2GPUUserClient : public IOUserClient {

@@ -117,6 +117,96 @@ OP2GPU::getInstance(void)
 	return gOP2GPUInstance;
 }
 
+/*
+ * 2026-12-13 (direct scan-out, docs/ARCTURUS-PORT.md): the panel must not read a surface the GPU is still drawing.
+ * CoreAnimation presents a frame right after committing the GPU work that draws it; with direct scan-out (no 35 ms CPU
+ * copy in between) present() pointed the panel at it at once, and the user saw a black band moving down the screen
+ * while animating (15:27 boot). gemSubmit notes, for every surface it names (a buffer that is not ours: an IOSurface's
+ * memory), the fence of that submission by physical range; op2_gpu_wait_surface() waits for it. No recovery from
+ * here: a stuck GPU is the submit path's business; this only gives up after timeout_ms.
+ */
+static uint64_t op2_gpu_ticks_to_us(uint64_t ticks);
+extern "C" volatile uint64_t op2_fb_scan_phys, op2_fb_scan_kick;   /* OP2Framebuffer.cpp: tearing diagnostic */
+#define OP2_GPU_SURF_FENCES 8
+static struct {
+	uint64_t phys, size;
+	uint32_t fence;
+} gSurfFence[OP2_GPU_SURF_FENCES];
+static uint32_t gSurfFenceNext;
+
+static void
+op2_gpu_note_surface_fence(uint64_t phys, uint64_t size, uint32_t fence)
+{
+	if (phys == 0 || size == 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < OP2_GPU_SURF_FENCES; i++) {
+		if (gSurfFence[i].phys == phys) {
+			gSurfFence[i].size = size;
+			__atomic_store_n(&gSurfFence[i].fence, fence, __ATOMIC_RELEASE);
+			return;
+		}
+	}
+	uint32_t i = gSurfFenceNext++ % OP2_GPU_SURF_FENCES;
+	__atomic_store_n(&gSurfFence[i].fence, 0, __ATOMIC_RELEASE);
+	gSurfFence[i].size = size;
+	gSurfFence[i].phys = phys;
+	__atomic_store_n(&gSurfFence[i].fence, fence, __ATOMIC_RELEASE);
+}
+
+extern "C" bool op2_gpu_wait_surface(uint64_t phys, uint32_t timeout_ms);
+extern "C" bool
+op2_gpu_wait_surface(uint64_t phys, uint32_t timeout_ms)
+{
+	static uint32_t sChecks, sWaits, sTimeouts;
+	static uint64_t sWaitUs, sMaxUs;
+	static int on = -1;
+	if (on < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2fb_gpuwait", &v, sizeof(v));
+		on = v != 0;
+	}
+	OP2GPU *gpu = OP2GPU::getInstance();
+	if (!on || gpu == NULL || phys == 0) {
+		return true;
+	}
+	uint32_t fence = 0;
+	for (uint32_t i = 0; i < OP2_GPU_SURF_FENCES; i++) {
+		if (gSurfFence[i].phys != 0 && phys >= gSurfFence[i].phys && phys < gSurfFence[i].phys + gSurfFence[i].size) {
+			fence = __atomic_load_n(&gSurfFence[i].fence, __ATOMIC_ACQUIRE);
+			break;
+		}
+	}
+	bool ok = true;
+	sChecks++;
+	if (fence != 0 && !gpu->isFenceDone(fence)) {
+		uint64_t t0 = mach_absolute_time(), until = 0;
+		nanoseconds_to_absolutetime((uint64_t)timeout_ms * NSEC_PER_MSEC, &until);
+		until += t0;
+		while (!gpu->isFenceDone(fence)) {
+			if (mach_absolute_time() >= until) {
+				ok = false;
+				sTimeouts++;
+				break;
+			}
+			IODelay(50);
+		}
+		uint64_t us = op2_gpu_ticks_to_us(mach_absolute_time() - t0);
+		sWaits++;
+		sWaitUs += us;
+		if (us > sMaxUs) {
+			sMaxUs = us;
+		}
+	}
+	if ((sChecks & 255) == 0) {
+		op2_gpu_log("OP2 FB GPUWAIT: 256 scan-outs: %u waited for the GPU (avg %llu us, max %llu us), %u gave up after "
+		    "%u ms\n", sWaits, sWaits ? sWaitUs / sWaits : 0, sMaxUs, sTimeouts, timeout_ms);
+		sWaits = sTimeouts = 0;
+		sWaitUs = sMaxUs = 0;
+	}
+	return ok;
+}
+
 extern "C" {
 vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 }
@@ -1293,31 +1383,144 @@ OP2GPU::probeFences(void)
 	op2_gpu_log("OP2 GPU: fence mode %s\n", fFenceMode == kOP2FenceMemWrite ? "memwrite" : "RPTR (no GPU memory writes!)");
 }
 
+static uint32_t op2_gpu_wc_alloc(void);
+
 bool
-OP2GPU::submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence)
+OP2GPU::submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence, bool client)
 {
 	if (!fRingBufferVirt || !fHardwareInitialized) return false;
+
+	/* GPU load: which client submits (the caller's process; kernel self-tests count as others) */
+	static int load_on = -1;
+	if (load_on < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2gpuload", &v, sizeof(v));
+		load_on = v != 0;
+	}
+	uint8_t tag = 1;
+	if (load_on) {
+		int pid = proc_selfpid();
+		if (pid == fTsBbPid && pid > 0) {
+			tag = 0;
+		} else if (pid != fTsOtherPid) {
+			char nm[32];
+			proc_name(pid, nm, sizeof(nm));
+			if (strcmp(nm, "backboardd") == 0) {
+				fTsBbPid = pid;
+				tag = 0;
+			} else {
+				fTsOtherPid = pid;
+			}
+		}
+	}
 
 	IOLockLock(fLock);
 	uint32_t fence = ++fFenceSeq;
 	if (fence == 0) fence = ++fFenceSeq;
+	bool ts = load_on && fStatusPagePhys != 0 && fFenceMode != kOP2FenceRptr;
+	uint32_t slot = (uint32_t)fStatusPagePhys + 2048 + (fence & 255) * 8;
 
-	uint32_t cmds[12];
+	uint32_t cmds[24];
 	uint32_t n = 0;
+	if (ts) {
+		cmds[n++] = cp_type3_packet(CP_REG_TO_MEM, 2);   /* start: always-on counter -> slot */
+		cmds[n++] = A4XX_RBBM_ALWAYSON_COUNTER_LO;
+		cmds[n++] = slot;
+	}
 	cmds[n++] = cp_type3_packet(CP_INDIRECT_BUFFER_PFE, 2);
 	cmds[n++] = (uint32_t)phys_addr;
 	cmds[n++] = words;
+	if (client && op2_gpu_wc_alloc() == 6) {   /* clients only: not the boot self-tests (3D pipe not set up) */
+		/* as Linux's adreno_submit for a3xx/a4xx: "Flush HLSQ lazy updates to make sure there is nothing pending for
+		 * indirect loads after the timestamp has passed" (2026-12-13: without the ~0.2 ms the cache clean took, the
+		 * GPU hung at about the 6th submission; docs/ARCTURUS-PORT.md) */
+		cmds[n++] = cp_type3_packet(CP_EVENT_WRITE, 1);
+		cmds[n++] = HLSQ_FLUSH;
+	}
 	cmds[n++] = cp_type3_packet(CP_WAIT_FOR_IDLE, 1);
 	cmds[n++] = 0x00000000;
+	if (ts) {
+		cmds[n++] = cp_type3_packet(CP_REG_TO_MEM, 2);   /* end, after the work went idle */
+		cmds[n++] = A4XX_RBBM_ALWAYSON_COUNTER_LO;
+		cmds[n++] = slot + 4;
+	}
 	n += emitFence(&cmds[n], fence);
 
 	bool ok = submitPacket(cmds, n);
 	if (ok) {
 		fSubmits++;
 		if (out_fence) *out_fence = fence;
+		if (ts) {
+			fTsTag[fence & 255] = tag;
+			loadReport();
+		}
 	}
 	IOLockUnlock(fLock);
 	return ok;
+}
+
+/* fLock held. Sum the GPU times of the fences retired since the last call. */
+void
+OP2GPU::loadCollect(void)
+{
+	uint32_t done = readFenceMem();
+	if ((int32_t)(done - fTsDone) <= 0) return;
+	volatile uint32_t *page = (volatile uint32_t *)fStatusPageVirt;
+	flushDcache((vm_offset_t)fStatusPageVirt + 2048, 2048);
+	uint32_t from = fTsDone + 1;
+	if ((int32_t)(done - fTsDone) > 200) {   /* slots of older fences may already be reused */
+		fTsSkipped += (done - fTsDone) - 200;
+		from = done - 199;
+	}
+	for (uint32_t f = from; (int32_t)(done - f) >= 0; f++) {
+		uint32_t st = page[512 + (f & 255) * 2], en = page[513 + (f & 255) * 2];
+		uint32_t dt = en - st;
+		if ((st == 0 && en == 0) || dt > 2U * 19200000U) {   /* never written, or stale: over 2 s */
+			fTsSkipped++;
+			continue;
+		}
+		uint8_t t = fTsTag[f & 255] ? 1 : 0;
+		fTsBusy[t] += dt;
+		fTsCount[t]++;
+		if (dt > fTsMax[t]) fTsMax[t] = dt;
+	}
+	fTsDone = done;
+}
+
+/* fLock held, after each timed submission: collect when needed, log every 5 s. */
+void
+OP2GPU::loadReport(void)
+{
+	uint64_t now = mach_absolute_time();
+	if (fTsWinStart == 0) {
+		fTsWinStart = now;
+		fTsDone = readFenceMem();
+		fTsPwr0 = readGPU(A4XX_RBBM_PERFCTR_PWR_0_LO);
+		fTsPwr1 = readGPU(A4XX_RBBM_PERFCTR_PWR_1_LO);
+		return;
+	}
+	uint64_t win_us = op2_gpu_ticks_to_us(now - fTsWinStart);
+	if ((int32_t)(fFenceSeq - fTsDone) < 128 && win_us < 5000000ULL) return;
+	loadCollect();
+	if (win_us < 5000000ULL) return;
+	uint32_t p0 = readGPU(A4XX_RBBM_PERFCTR_PWR_0_LO), p1 = readGPU(A4XX_RBBM_PERFCTR_PWR_1_LO);
+	uint64_t busy_us = ((fTsBusy[0] + fTsBusy[1]) * 10) / 192;
+	uint64_t bb_avg = fTsCount[0] ? (fTsBusy[0] * 10 / 192) / fTsCount[0] : 0;   /* us */
+	uint64_t ot_avg = fTsCount[1] ? (fTsBusy[1] * 10 / 192) / fTsCount[1] : 0;
+	uint64_t bb_max = fTsMax[0] * 10 / 192, ot_max = fTsMax[1] * 10 / 192;
+	uint32_t dp1 = p1 - fTsPwr1;
+	op2_gpu_log("OP2 GPU LOAD: %llu.%llu s: busy %llu%% (%llu ms); backboardd %u jobs avg %llu.%llu ms max %llu.%llu ms "
+	    "(%llu ms total); others %u jobs avg %llu.%llu ms max %llu.%llu ms; %u skipped; PWR0 +%u PWR1 +%u (~%llu MHz while "
+	    "busy)\n",
+	    win_us / 1000000ULL, (win_us / 100000ULL) % 10, busy_us * 100 / win_us, busy_us / 1000,
+	    fTsCount[0], bb_avg / 1000, (bb_avg / 100) % 10, bb_max / 1000, (bb_max / 100) % 10, (fTsBusy[0] * 10 / 192) / 1000,
+	    fTsCount[1], ot_avg / 1000, (ot_avg / 100) % 10, ot_max / 1000, (ot_max / 100) % 10, fTsSkipped,
+	    p0 - fTsPwr0, dp1, busy_us ? (uint64_t)dp1 / busy_us : 0);
+	fTsBusy[0] = fTsBusy[1] = fTsMax[0] = fTsMax[1] = 0;
+	fTsCount[0] = fTsCount[1] = fTsSkipped = 0;
+	fTsPwr0 = p0;
+	fTsPwr1 = p1;
+	fTsWinStart = now;
 }
 
 bool
@@ -1394,6 +1597,7 @@ OP2GPU::recover(const char *why)
 		((volatile uint32_t *)fStatusPageVirt)[0] = fFenceSeq;
 		flushDcache((vm_offset_t)fStatusPageVirt, 64);
 	}
+	fTsDone = fFenceSeq;   /* GPU load: the dropped fences never ran; their slots hold old times */
 	fHardwareInitialized = ok;
 	op2_gpu_log("OP2 GPU: recovery #%u after '%s': %s (fences retired up to %u)\n",
 	      fHangs, why, ok ? "GPU restarted" : "RESTART FAILED", fFenceSeq);
@@ -1677,13 +1881,94 @@ static struct { uint64_t off, len; } gPoolFree[OP2_GPU_POOL_EXTENTS];   /* sorte
 static unsigned gPoolNFree;
 static IOLock *gPoolLock;
 
+/*
+ * boot-arg gpu_wc (2026-12-13, docs/ARCTURUS-PORT.md step 1): 1 = the pool and gemNew's buffers are ALLOCATED
+ * write-combined (kIOMapWriteCombineCache in the IOBufferMemoryDescriptor's options, as HakiOS's BoardGPU.cpp does), so
+ * the mode is the memory's own (kIOMemoryBufferCacheMask) and every mapping of it, the kernel's and the client's,
+ * inherits it. Asking for it only when the client maps a buffer (clientMemoryForType) is ignored: the page-table check
+ * of the 14:34 boot found every mapping write-back (K:wb U:wb). Without it: as before.
+ * gpu_wc=1 made every mapping K:wc U:wc (14:41 boot) but IOSurfaces come from the pool too, and the CPU frame copy of the
+ * screen surface took 82 ms a present instead of 35 ms. So: 2 = only gemNew's own buffers outside the pool (under
+ * OP2_GPU_POOL_MIN, 2 MB) are write-combined, the pool stays cached; 3 = as 2, and gemSubmit no longer cleans those
+ * buffers (no mapping of them is cached, so they have no dirty lines; it was ~2 MB of dc civac a submission).
+ * gpu_wc=3 HUNG the GPU (14:55 boot) like gpu_clean=0, so what the clean does for the GPU is not writing lines back.
+ * Two tests, allocation as 2/3, the clean of the write-combined buffers skipped and replaced by: 4 = a clean of the same
+ * number of bytes of an unrelated cached scratch buffer (same time, same barriers, other addresses); 5 = a spin of the
+ * time that clean would take (calibrated on the scratch buffer at the first submission; no cache work, no barrier).
+ * Both ran (15:03, 15:08): a timing race. 6 = as 3, plus HLSQ_FLUSH in the ring after each command buffer
+ * (submitIndirectBuffer), which Linux emits for a3xx/a4xx and we did not.
+ */
+static uint32_t
+op2_gpu_wc_alloc(void)
+{
+	static uint32_t sWC = 0, sParsed = 0;
+	if (!sParsed) {
+		sParsed = 1;
+		PE_parse_boot_argn("gpu_wc", &sWC, sizeof(sWC));
+		op2_gpu_log("OP2 GPU WC: gpu_wc=%u (%s)\n", sWC,
+		    sWC == 1 ? "pool and buffers allocated write-combined" :
+		    sWC == 2 ? "buffers outside the pool allocated write-combined, pool cached; cleaned as before" :
+		    sWC == 3 ? "buffers outside the pool allocated write-combined and NOT cleaned at submit, pool cached" :
+		    sWC == 4 ? "as 3, but a scratch buffer of the same size is cleaned instead (test: time + barriers)" :
+		    sWC == 5 ? "as 3, but a spin of the clean's time instead (test: time only)" :
+		    sWC == 6 ? "as 3, and CP_EVENT_WRITE(HLSQ_FLUSH) after each command buffer, as Linux" :
+		    "buffers allocated cached, as before");
+	}
+	return sWC;
+}
+
+/* gpu_wc=4/5 (see op2_gpu_wc_alloc): a cached scratch buffer cleaned in place of the write-combined buffers, and the
+ * clean's speed measured on it (ns per MB, of lines already clean: what cleaning a write-combined buffer costs) */
+#define OP2_GPU_SCRATCH_BYTES (2u << 20)
+static uint8_t *gScratch;
+static uint64_t gScratchNsPerMB;
+
+static void
+op2_gpu_scratch_clean(uint64_t bytes)
+{
+	if (gScratch == NULL) {
+		gScratch = (uint8_t *)IOMallocData(OP2_GPU_SCRATCH_BYTES);
+		if (gScratch == NULL) {
+			return;
+		}
+		memset(gScratch, 0x5a, OP2_GPU_SCRATCH_BYTES);
+		flushDcache((vm_offset_t)gScratch, OP2_GPU_SCRATCH_BYTES);
+		uint64_t t0 = mach_absolute_time(), ns = 0;
+		for (int i = 0; i < 4; i++) {
+			flushDcache((vm_offset_t)gScratch, OP2_GPU_SCRATCH_BYTES);
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		gScratchNsPerMB = ns / (4 * (OP2_GPU_SCRATCH_BYTES >> 20));
+		op2_gpu_log("OP2 GPU WC: scratch clean %llu ns per MB\n", gScratchNsPerMB);
+	}
+	while (bytes != 0) {
+		uint64_t n = bytes < OP2_GPU_SCRATCH_BYTES ? bytes : OP2_GPU_SCRATCH_BYTES;
+		flushDcache((vm_offset_t)gScratch, (vm_size_t)n);
+		bytes -= n;
+	}
+}
+
+static void
+op2_gpu_spin_like_clean(uint64_t bytes)
+{
+	if (gScratch == NULL) {
+		op2_gpu_scratch_clean(0);   /* calibrates */
+	}
+	uint64_t ns = (bytes * gScratchNsPerMB) >> 20, until = 0;
+	nanoseconds_to_absolutetime(ns, &until);
+	until += mach_absolute_time();
+	while (mach_absolute_time() < until) {
+	}
+}
+
 static void
 op2_pool_init(uint32_t metal_level)
 {
 	gPoolBytes = metal_level >= 3 ? OP2_GPU_POOL_BYTES3 : OP2_GPU_POOL_BYTES;
 	gPoolLock = IOLockAlloc();
 	gPool = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous |
+	    (op2_gpu_wc_alloc() == 1 ? kIOMapWriteCombineCache : 0),
 	    (vm_size_t)gPoolBytes, 0x00000000FFFFF000ULL);
 	if (!gPool || !gPoolLock) {
 		op2_gpu_log("OP2 GPU POOL: no %llu MB contiguous below 4 GB at boot: large buffers allocate as before\n",
@@ -2372,7 +2657,8 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 		/* G5b: below 4 GB (the identity map's GPU addresses are 32-bit), physically contiguous */
 		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 			kernel_task,
-			kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+			kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous |
+			(op2_gpu_wc_alloc() ? ((req->flags & 1) ? kIOMapInhibitCache : kIOMapWriteCombineCache) : 0),
 			(vm_size_t)(aligned_size + OP2_GPU_GUARD),
 			0x00000000FFFFF000ULL);
 		if (bmd) {
@@ -2415,6 +2701,7 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 	fBuffers[slot].pool_off = pool_off;
 	fBuffers[slot].pool_len = pool_len;
 	fBuffers[slot].flags = req->flags;
+	fBuffers[slot].wc = op2_gpu_wc_alloc() != 0 && (pool_len == 0 || op2_gpu_wc_alloc() == 1);
 	fBuffers[slot].fence = 0;
 	fBuffers[slot].in_use = true;
 	fBufferCount++;
@@ -2548,6 +2835,130 @@ OP2GPUUserClient::gemCpuFini(uint32_t handle)
 	return kIOReturnSuccess;
 }
 
+#define OP2_GPU_WC_PROBES_SMALL  8        /* buffers under 2 MB probed per boot (2026-12-13 14:08: 24 of them, all clean) */
+#define OP2_GPU_WC_PROBES_POOL   16       /* pool buffers (2 MB or more, OP2_GPU_POOL_MIN) probed per boot */
+#define OP2_GPU_WC_WINDOW        (64u * 1024u)        /* compared and cleaned window by window */
+#define OP2_GPU_WC_PROBE_MAX     (1ULL << 20)          /* of a buffer, at most this much is probed (the rest cleaned;
+                                                        * 8 MB held the GPU lock 0.63 s on 2026-12-13 14:24) */
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
+extern "C" unsigned int op2_pmap_page_mappings(ppnum_t pn, uint64_t *out, unsigned int max);   /* osfmk/arm/pmap.c */
+
+/*
+ * The decisive half of the probe (2026-12-13, after the pool probe found no dirty lines and gpu_clean=0 still hung):
+ * the page-table entries of every CPU mapping of one page of the buffer, from the pmap's PV list. "U" is a user (the
+ * client's) mapping, "K" the kernel's; the attribute is the PTE's AttrIndx: wb (0, write-back = CACHED), wc (1,
+ * write-combined), wt (2), dev (3) ... A U:wb means the client writes through the cache, whatever the probe's reads saw.
+ */
+static void
+op2_gpu_pte_line(char *out, size_t size, uint64_t phys)
+{
+	static const char *const attr[8] = { "wb", "wc", "wt", "dev", "iwb", "posted", "postedR", "postedCR" };
+	uint64_t m[6];
+	unsigned int n = op2_pmap_page_mappings((ppnum_t)(phys >> PAGE_SHIFT), m, 6);
+	size_t len = (size_t)snprintf(out, size, "%u mapping%s", n, n == 1 ? "" : "s");
+	for (unsigned int i = 0; i < n && i < 6 && len < size; i++) {
+		len += (size_t)snprintf(out + len, size - len, " %c:%s@%llx", (m[i] >> 63) ? 'K' : 'U',
+		    attr[(m[i] >> 56) & 7], m[i] & 0x0000ffffffffffffULL);
+	}
+}
+
+/*
+ * Step 1a of docs/ARCTURUS-PORT.md: do the client's mappings of our buffers leave dirty cache lines? A client-mapped
+ * buffer is read through an uncached view of its memory (ml_io_map: device memory; pmap_enter takes the mode given for
+ * managed pages too) 64 KB at a time: the window is read, cleaned through the kernel's mapping as gemSubmit always did,
+ * and read again; a word that changed in memory was in a dirty cache line, which only a CACHED mapping leaves. Up to
+ * 8 MB of a buffer is probed, the rest cleaned as before. Only buffers whose last fence has passed are probed, so the GPU
+ * is not writing them meanwhile (a client thread writing one during the probe would also count). Two classes, each with
+ * its own budget and verdict: buffers under 2 MB (their own IOBufferMemoryDescriptor) and pool buffers (2 MB or more, an
+ * IOSubMemoryDescriptor of the boot-time pool, a kernel_task buffer). The 14:08 boot probed only the first class (all
+ * clean), and gpu_clean=0 then hung the GPU (14:14): the pool class is the suspect. Each buffer is probed once. The
+ * buffer is always cleaned in full, as before.
+ */
+static void
+op2_gpu_wc_probe(struct op2_gpu_client_buffer *b, uint32_t handle, uint32_t flags)
+{
+	static uint32_t sProbes[2], sDirtyBuffers[2], sDirtyWords[2], sWords[2];
+	static uint32_t sSeen[2][OP2_GPU_WC_PROBES_POOL];
+	static uint32_t *sBefore;
+	const uint32_t budget[2] = { OP2_GPU_WC_PROBES_SMALL, OP2_GPU_WC_PROBES_POOL };
+	const char *name[2] = { "under 2 MB", "pool" };
+	int k = b->pool_len ? 1 : 0;
+	uint64_t len = (b->size < OP2_GPU_WC_PROBE_MAX ? b->size : OP2_GPU_WC_PROBE_MAX) & ~3ULL;
+	vm_offset_t un = 0;
+	bool again = false;
+
+	for (uint32_t i = 0; i < sProbes[k]; i++) {
+		if (sSeen[k][i] == handle) {
+			again = true;
+		}
+	}
+	char ptes0[200] = "", ptes1[200] = "";
+	if (!again && sProbes[k] < budget[k] && len != 0 && b->phys_addr != 0) {
+		/* before ml_io_map, so that the probe's own uncached view is not among them */
+		op2_gpu_pte_line(ptes0, sizeof(ptes0), b->phys_addr);
+		op2_gpu_pte_line(ptes1, sizeof(ptes1), b->phys_addr + ((b->size / 2) & ~(uint64_t)PAGE_MASK));
+		if (sBefore == NULL) {
+			sBefore = (uint32_t *)IOMallocData(OP2_GPU_WC_WINDOW);
+		}
+		if (sBefore != NULL) {
+			un = ml_io_map((vm_offset_t)b->phys_addr, (vm_size_t)len);
+		}
+	}
+	if (un == 0) {
+		flushDcache((vm_offset_t)b->kernel_addr, (vm_size_t)b->size);
+		return;
+	}
+	uint32_t nz = 0, changed = 0, firstDirty = UINT32_MAX;
+	uint64_t at = mach_absolute_time();
+	for (uint64_t off = 0; off < len; off += OP2_GPU_WC_WINDOW) {
+		uint32_t n = (uint32_t)((len - off < OP2_GPU_WC_WINDOW ? len - off : OP2_GPU_WC_WINDOW) / 4);
+		volatile const uint32_t *u = (volatile const uint32_t *)(un + off);
+		for (uint32_t i = 0; i < n; i++) {
+			sBefore[i] = u[i];
+		}
+		flushDcache((vm_offset_t)b->kernel_addr + off, (vm_size_t)n * 4);   /* writes dirty lines back to memory */
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t w = u[i];
+			if (w != sBefore[i]) {
+				if (changed++ == 0) {
+					firstDirty = (uint32_t)(off + i * 4);
+				}
+			}
+			if (w != 0) {
+				nz++;
+			}
+		}
+	}
+	if (b->size > len) {
+		flushDcache((vm_offset_t)b->kernel_addr + len, (vm_size_t)(b->size - len));
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - at, &ns);
+	/* ml_io_map returned the page's address plus the offset into it (16 KB kernel pages; buffers are 4 KB aligned) */
+	vm_offset_t base = trunc_page(un);
+	ml_io_unmap(base, round_page((vm_size_t)len + (un - base)));
+	sSeen[k][sProbes[k]] = handle;
+	sProbes[k]++;
+	sWords[k] += (uint32_t)(len / 4);
+	sDirtyWords[k] += changed;
+	if (changed) {
+		sDirtyBuffers[k]++;
+	}
+	op2_gpu_log("OP2 GPU WC: %s probe %u: buffer %u flags 0x%x (%llu KB, %llu KB probed in %llu us), page cache attribute "
+	    "0x%x: %u words changed in memory when cleaned (dirty lines; first at +0x%x), %u non-zero\n", name[k], sProbes[k],
+	    handle, flags, b->size >> 10, len >> 10, ns / 1000, pmap_cache_attributes((ppnum_t)(b->phys_addr >> PAGE_SHIFT)),
+	    changed, changed ? firstDirty : 0, nz);
+	op2_gpu_log("OP2 GPU WC: %s probe %u PTEs: first page %s; middle page %s\n", name[k], sProbes[k], ptes0, ptes1);
+	if (sProbes[k] == budget[k]) {
+		op2_gpu_log("OP2 GPU WC: %s verdict after %u buffers: %u had dirty lines (%u of %u words) -> %s\n", name[k],
+		    sProbes[k], sDirtyBuffers[k], sDirtyWords[k], sWords[k], sDirtyBuffers[k] ?
+		    "these client mappings are CACHED: their clean at submit is needed" :
+		    "no dirty lines: these client mappings act write-combined");
+	}
+}
+
 IOReturn
 OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 {
@@ -2589,31 +3000,114 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 	 * is cleaned only if the client has mapped it (user_mapped, set in clientMemoryForType: a buffer only the GPU
 	 * fills was cleaned once by gemNew and holds no CPU lines); a surface is skipped under metal>=2 (a CPU writer's
 	 * lines are cleaned at IOSurface unlock, OP2Surface). gpu_clean=1: clean everything, as before. */
-	static uint32_t gpu_clean_all = 0, gpu_clean_parsed = 0, gpu_metal = 0;
-	static uint64_t sCleaned, sSkipped;
+	/* 2026-12-13 (docs/ARCTURUS-PORT.md step 1): HakiOS's driver cleans nothing of its own buffers at submit, because they
+	 * are write-combined from allocation. Ours are mapped into the client with kIOMapWriteCombineCache, but xnu applies
+	 * that through mach_make_memory_entry(MAP_MEM_ONLY), which IOMemoryDescriptor only asserts on: if it was refused,
+	 * the mapping is cached and the client leaves dirty lines (fable-18's hang). op2_gpu_wc_probe() measures it: the
+	 * first client-mapped buffers the GPU is done with (last fence passed; 8 under 2 MB, 16 from the pool) are read
+	 * through an uncached view before and after their clean; words that change were dirty lines, so the mapping is
+	 * cached. gpu_clean=0 skips the clean of owned buffers (HUNG the GPU on 2026-12-13 14:14, as fable-18); gpu_clean=1 cleans
+	 * every buffer, as before fable-30; no gpu_clean: as before. */
+	static int32_t gpu_clean = -1;
+	static uint32_t gpu_clean_parsed = 0, gpu_metal = 0;
+	static uint64_t sCleaned, sCleanedPool, sSkipped, sSkippedWC;
 	static uint32_t sSubmits;
 	if (!gpu_clean_parsed) {
 		gpu_clean_parsed = 1;
-		PE_parse_boot_argn("gpu_clean", &gpu_clean_all, sizeof(gpu_clean_all));
+		PE_parse_boot_argn("gpu_clean", &gpu_clean, sizeof(gpu_clean));
 		PE_parse_boot_argn("metal", &gpu_metal, sizeof(gpu_metal));
 		if (gpu_metal < 2)
-			gpu_clean_all = 1;   /* the surface rule needs the unlock clean, which is metal>=2 only */
+			gpu_clean = 1;   /* the surface rule needs the unlock clean, which is metal>=2 only */
+		op2_gpu_log("OP2 GPU WC: gpu_clean=%d (%s)\n", gpu_clean,
+		    gpu_clean == 1 ? "every buffer cleaned at submit" :
+		    gpu_clean == 0 ? "owned buffers NOT cleaned at submit (step 1b)" : "client-mapped owned buffers cleaned");
+	}
+	uint64_t step1At = mach_absolute_time(), wcBytes = 0;
+	/* tearing diagnostic (2026-12-13, log only): does this submission name the page the panel is transferring?
+	 * (OP2Framebuffer.cpp op2_fb_scan_phys/op2_fb_scan_kick; by ms since that page's kick, 4 ms buckets, 8 = 32+) */
+	static uint32_t sTdSurf, sTdHit[9];
+	{
+		uint64_t sp = op2_fb_scan_phys, sk = op2_fb_scan_kick;
+		bool surf = false, hit = false;
+		for (uint32_t i = 0; i < req->nr_bos && sp != 0; i++) {
+			struct op2_gpu_client_buffer *b = getBuffer(bos[i].handle);
+			if (b && !b->owned && b->phys_addr != 0) {
+				surf = true;
+				if (sp >= b->phys_addr && sp < b->phys_addr + b->size) {
+					hit = true;
+				}
+			}
+		}
+		if (surf) {
+			sTdSurf++;
+		}
+		if (hit && sk != 0) {
+			uint64_t ms = op2_gpu_ticks_to_us(step1At - sk) / 1000;
+			sTdHit[ms >= 32 ? 8 : ms / 4]++;
+		}
 	}
 	for (uint32_t i = 0; i < req->nr_bos; i++) {
 		struct op2_gpu_client_buffer *b = getBuffer(bos[i].handle);
 		if (b && b->kernel_addr) {
-			if (gpu_clean_all || (b->owned && b->user_mapped)) {
+			bool clean = gpu_clean == 1 || (gpu_clean != 0 && b->owned && b->user_mapped);
+			if (clean && b->wc && op2_gpu_wc_alloc() >= 3) {
+				clean = false;   /* write-combined everywhere: no dirty lines to clean */
+				sSkippedWC += b->size;
+				wcBytes += b->size;
+			}
+			/* probed only when the GPU is done with it (its last fence passed): then nothing but a dirty line can change
+			 * its memory between the two reads. (The first boot asked for read-only buffers: none came, freedreno's
+			 * msm backend names every buffer READ|WRITE.) */
+			bool probe = clean && b->owned && b->user_mapped && fOwner->isFenceDone(b->fence);
+			if (probe) {
+				op2_gpu_wc_probe(b, bos[i].handle, bos[i].flags);   /* cleans the buffer itself, between its two reads */
+			} else if (clean) {
 				flushDcache((vm_offset_t)b->kernel_addr, (vm_size_t)b->size);
+			}
+			if (clean) {
 				sCleaned += b->size;
+				if (b->pool_len) {
+					sCleanedPool += b->size;
+				}
 			} else {
 				sSkipped += b->size;
 			}
 		}
 	}
+	if (wcBytes != 0 && op2_gpu_wc_alloc() == 4) {
+		op2_gpu_scratch_clean(wcBytes);
+	} else if (wcBytes != 0 && op2_gpu_wc_alloc() == 5) {
+		op2_gpu_spin_like_clean(wcBytes);
+	}
+	{
+		static uint64_t sStep1Ns;
+		static uint32_t sEarly;
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - step1At, &ns);
+		sStep1Ns += ns;
+		if (sEarly < 24) {   /* the first submissions: the hangs came at about the 6th */
+			sEarly++;
+			op2_gpu_log("OP2 GPU WC: submission %u: %u buffers, step 1 took %llu us (%llu KB write-combined not cleaned)\n",
+			    sEarly, req->nr_bos, ns / 1000, wcBytes >> 10);
+		}
+		if (((sSubmits + 1) & 511) == 0) {
+			op2_gpu_log("OP2 GPU WC: 512 submissions: step 1 took %llu us on average\n", sStep1Ns / 512 / 1000);
+			sStep1Ns = 0;
+		}
+	}
+	if (((sSubmits + 1) & 511) == 0) {
+		op2_gpu_log("OP2 GPU TEARDIAG: 512 submissions: %u name a screen surface; naming the page being scanned out, by "
+		    "ms since its kick 0-3/4-7/8-11/12-15/16-19/20-23/24-27/28-31/32+: %u/%u/%u/%u/%u/%u/%u/%u/%u\n", sTdSurf,
+		    sTdHit[0], sTdHit[1], sTdHit[2], sTdHit[3], sTdHit[4], sTdHit[5], sTdHit[6], sTdHit[7], sTdHit[8]);
+		sTdSurf = 0;
+		for (int i = 0; i < 9; i++) {
+			sTdHit[i] = 0;
+		}
+	}
 	if ((++sSubmits & 511) == 0) {
-		op2_gpu_log("OP2 GPU: 512 submissions: cache cleaned over %llu KB, skipped %llu KB\n", sCleaned >> 10,
-		      sSkipped >> 10);
-		sCleaned = sSkipped = 0;
+		op2_gpu_log("OP2 GPU: 512 submissions: cache cleaned over %llu KB (%llu KB of it pool buffers), skipped %llu KB "
+		      "(%llu KB of it write-combined)\n", sCleaned >> 10, sCleanedPool >> 10, sSkipped >> 10, sSkippedWC >> 10);
+		sCleaned = sCleanedPool = sSkipped = sSkippedWC = 0;
 	}
 
 	/* 2. Process each command buffer and submit as indirect buffer */
@@ -2644,7 +3138,7 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		uint32_t ib_words = cmds[i].size / 4;
 		uint32_t fence = 0;
 
-		if (!fOwner->submitIndirectBuffer(ib_phys, ib_words, &fence)) {
+		if (!fOwner->submitIndirectBuffer(ib_phys, ib_words, &fence, true)) {
 			ret = kIOReturnTimeout;
 			break;
 		}
@@ -2656,6 +3150,9 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		for (uint32_t i = 0; i < req->nr_bos; i++) {
 			struct op2_gpu_client_buffer *ub = getBuffer(bos[i].handle);
 			if (ub) ub->fence = last_fence;
+			if (ub && !ub->owned) {
+				op2_gpu_note_surface_fence(ub->phys_addr, ub->size, last_fence);   /* scan-out waits on it */
+			}
 		}
 	}
 
@@ -2719,6 +3216,9 @@ OP2GPUUserClient::clientMemoryForType(UInt32 type,
 	b->user_mapped = true;   /* from now on its lines may be dirty: gemSubmit cleans it */
 	/* write-combined, as freedreno/hakios expect (no CPU cache maintenance in userland) */
 	*options = (b->flags & 1) ? kIOMapInhibitCache : kIOMapWriteCombineCache;
+	if (b->wc) {
+		*options = 0;   /* gpu_wc: the memory carries its mode (allocated write-combined); the mapping inherits it */
+	}
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
@@ -2945,6 +3445,7 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 		fBuffers[slot].size = buf_size;
 		fBuffers[slot].flags = 1; /* Framebuffer uncached mapping */
 		fBuffers[slot].owned = false;   /* the surface's memory: no guard band, never held */
+		fBuffers[slot].wc = false;
 		fBuffers[slot].alloc_size = buf_size;
 		fBuffers[slot].fence = 0;
 		fBuffers[slot].in_use = true;

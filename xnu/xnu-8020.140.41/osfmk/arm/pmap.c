@@ -10381,6 +10381,58 @@ pmap_cache_attributes(
 	return result;
 }
 
+/*
+ * OP2 (2026-12-13, docs/ARCTURUS-PORT.md step 1, log only): every CPU mapping of a managed physical page, from its PV
+ * list, as (bit 63: kernel pmap) | (AttrIndx << 56) | (VA & 48 bits). AttrIndx: CACHE_ATTRINDX_* (0 write-back,
+ * 1 write-combined, 3 device...). Returns how many mappings there are (more than max: only max written); 0 for a page
+ * the pmap does not manage. OP2GPU.cpp asks it whether the GPU client's mapping of a buffer is really write-combined.
+ */
+unsigned int op2_pmap_page_mappings(ppnum_t pn, uint64_t *out, unsigned int max);
+unsigned int
+op2_pmap_page_mappings(ppnum_t pn, uint64_t *out, unsigned int max)
+{
+	pmap_paddr_t pa = ptoa(pn);
+	unsigned int n = 0;
+
+	if (!pa_valid(pa)) {
+		return 0;
+	}
+	unsigned int pai = pa_index(pa);
+	pvh_lock(pai);
+	pv_entry_t **pv_h = pai_to_pvh(pai);
+	pt_entry_t *pte_p = PT_ENTRY_NULL;
+	pv_entry_t *pve_p = PV_ENTRY_NULL;
+	if (pvh_test_type(pv_h, PVH_TYPE_PTEP)) {
+		pte_p = pvh_ptep(pv_h);
+	} else if (pvh_test_type(pv_h, PVH_TYPE_PVEP)) {
+		pve_p = pvh_pve_list(pv_h);
+	}
+	while (pte_p != PT_ENTRY_NULL || pve_p != PV_ENTRY_NULL) {
+		int count = (pve_p != PV_ENTRY_NULL) ? PTE_PER_PVE : 1;
+		for (int i = 0; i < count; i++) {
+			pt_entry_t *p = (pve_p != PV_ENTRY_NULL) ? pve_get_ptep(pve_p, i) : pte_p;
+			if (p == PT_ENTRY_NULL) {
+				continue;
+			}
+			if (n < max && out != NULL) {
+				pt_entry_t pte = *p;
+				pmap_t pm = ptep_get_pmap(p);
+				out[n] = ((pm == kernel_pmap) ? (1ULL << 63) : 0) |
+				    ((uint64_t)((pte & ARM_PTE_ATTRINDXMASK) >> 2) << 56) |
+				    ((uint64_t)ptep_get_va(p) & 0x0000ffffffffffffULL);
+			}
+			n++;
+		}
+		if (pve_p != PV_ENTRY_NULL) {
+			pve_p = pve_next(pve_p);
+		} else {
+			pte_p = PT_ENTRY_NULL;
+		}
+	}
+	pvh_unlock(pai);
+	return n;
+}
+
 MARK_AS_PMAP_TEXT static void
 pmap_sync_wimg(ppnum_t pn, unsigned int wimg_bits_prev, unsigned int wimg_bits_new)
 {

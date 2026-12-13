@@ -233,12 +233,63 @@ op2_fb_dmg_copy(uintptr_t src, uint32_t srcBpr, uintptr_t dst, uint32_t dstBpr, 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 static uint64_t op2_fb_last_kick = 0;
+/*
+ * Tearing diagnostic (2026-12-13, log only; docs/ARCTURUS-PORT.md): with direct scan-out the panel reads the page it
+ * was pointed at from the kick until its transfer ends (next TE + ~12-14 ms, up to ~31 ms). op2_fb_scan_phys is that
+ * page (0 in copy mode), op2_fb_scan_kick when it was kicked; OP2GPU.cpp's gemSubmit counts submissions that name the
+ * page, by time since the kick.
+ */
+extern "C" {
+volatile uint64_t op2_fb_scan_phys, op2_fb_scan_kick;
+}
+static uint32_t op2_fb_td_presents, op2_fb_td_same, op2_fb_td_same_young;
+/*
+ * Timed release (2026-12-13, docs/ARCTURUS-PORT.md; boot-arg op2fb_release=0: released at the kick, as before): with
+ * direct scan-out a swap is not completed (its page not free for CoreAnimation) until the panel has read the page:
+ * op2_fb_scan_end, worked out at the kick from the ping-pong's line counter (next TE + 14 ms of transfer + 0.7 ms), or
+ * 31 ms when the counter is unusable. Bounded: the 2026-12-04 release at the NEXT present froze the welcome screen.
+ */
+static volatile uint64_t op2_fb_scan_end;
+static uint32_t op2_fb_rel_id;
+static bool op2_fb_rel_pending;
+static uint64_t op2_fb_rel_at;
+static uint32_t op2_fb_rel_n, op2_fb_rel_counter_ok;
+static uint64_t op2_fb_rel_us_sum;
+static bool
+op2_fb_release_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2fb_release", &v, sizeof(v));
+		on = v != 0;
+	}
+	return on != 0;
+}
+/* under the framebuffer's lock: a pending release whose time has come */
+static bool
+op2_fb_rel_due(uint32_t *completed)
+{
+	if (op2_fb_rel_pending && mach_absolute_time() >= op2_fb_rel_at) {
+		if ((int32_t)(op2_fb_rel_id - *completed) > 0) {
+			*completed = op2_fb_rel_id;
+		}
+		op2_fb_rel_pending = false;
+		return true;
+	}
+	return false;
+}
+static uint32_t op2_fb_td_poll[5], op2_fb_td_block[5], op2_fb_td_busy;   /* by fLastSwapEndID - want: 0,1,2,3+,<0 */
 static volatile bool op2_fb_ios_off = false;   /* iOS asked for display sleep and has not woken it (OP2I2C tap-to-wake) */
 static volatile uint64_t op2_fb_last_present_abs = 0;   /* mach_absolute_time of the last present (op2_respring) */
 static volatile uint32_t op2_fb_ui_frames = 0;
 static volatile int op2_fb_swap_pid = 0;          /* the render server submitting frames (backboardd) */
 static volatile uint32_t op2_fb_pid_frames = 0;    /* frames it submitted: a restarted backboardd starts at 0 */
 extern "C" int proc_selfpid(void);   /* presents since boot: "the UI is up" once it reaches OP2_UI_UP */
+/* 2026-12-13: the still lock screen draws only 6-20 frames by 120 s, so OP2_UI_UP is never reached before the first Home
+ * press; frames 1-4 come while SpringBoard starts. OP2Buttons takes the 6th frame plus 5 s as "the lock screen is up". */
+#define OP2_LOCK_UP 6
+static volatile uint64_t op2_fb_lock_abs = 0;   /* mach_absolute_time of frame OP2_LOCK_UP */
 #define OP2_UI_UP 150   /* boot: a few frames, then often 30-60 s without any while the lock screen loads (round 01:39) */
 static uint64_t op2_fb_kick_count = 0;
 static uint64_t op2_fb_present_count; /* moved up: vsyncFired timeline reads it */
@@ -263,6 +314,7 @@ static uint64_t op2_fb_swap_count;
 extern "C" void op2_psnap_ustack(const char *tag);
 extern uint64_t op2_surf_creates, op2_surf_create_fails;
 extern "C" bool op2_fb_direct_scanout(void);
+extern "C" bool op2_gpu_wait_surface(uint64_t phys, uint32_t timeout_ms);   /* OP2GPU.cpp */
 extern uint32_t op2_hk_level, op2_hk_changes;   /* OP2Buttons.cpp: the chin Home key */
 extern uint32_t op2_digi_posts, op2_digi_backboardd;   /* OP2Digitizer.cpp: touch events queued, backboardd connected */
 extern uint64_t op2_scaler_transforms, op2_scaler_fails;
@@ -349,6 +401,46 @@ op2_fb_xfer_probe(volatile uint32_t *ctl)
 	IOLog("%s\n", buf);
 }
 
+/*
+ * Kicks timed to the panel's TE (op2kick60; boot-arg op2kick60=0: the fixed 33.4 ms spacing as before). Ported
+ * 2026-12-13 from branch rescue-20261212 (2026-12-09 work), using op2_fb_scan_end below as the transfer's end. With
+ * the tear check on, a transfer starts at the panel's next TE and takes ~12.2 ms (measured by the XFER probe); the fixed
+ * spacing assumed the worst case (a whole refresh of waiting) every time, so the screen never passed 30 fps. Now the
+ * next kick may go once the transfer that the last kick started is over (op2_fb_scan_end: worked out at the kick from
+ * the ping-pong's line counter, next TE + 1710 lines ~14.1 ms; 31 ms when the counter is unusable). Up to one transfer
+ * per refresh, never a flip or START during a transfer. On 9 Dec it was only tried while CoreAnimation delivered 9-25
+ * fps (kicks 40-107 ms apart), so the 30 fps cap was never the limit there.
+ */
+static uint64_t op2_fb_k60_gap_sum, op2_fb_k60_gap_n;
+static bool
+op2_fb_k60_on_arg(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2kick60", &v, sizeof(v));
+		on = v != 0;
+	}
+	return on != 0;
+}
+static bool
+op2_fb_k60_on(void)
+{
+	return op2_fb_k60_on_arg() && op2_fb_te_on && op2_fb_pp0 != NULL;
+}
+/* Earliest mach time for the next kick; slack: the fixed spacing's allowance (presentPending 0, the kick 20000). */
+static uint64_t
+op2_fb_kick_earliest(uint64_t slack)
+{
+	if (op2_fb_last_kick == 0) {
+		return 0;
+	}
+	if (op2_fb_k60_on() && op2_fb_scan_end > op2_fb_last_kick) {
+		return op2_fb_scan_end;
+	}
+	return op2_fb_last_kick + op2_fb_kick_ticks - slack;
+}
+
 static void
 op2_fb_kick_panel(volatile uint32_t *ctl)
 {
@@ -356,22 +448,42 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
 		return;
 	}
 	uint64_t now = mach_absolute_time();
-	/* Spacing to ensure previous DSI transfer finished (60 Hz = ~16.6 ms = 320,000 ticks) */
-	if (op2_fb_last_kick != 0) {
-		uint64_t diff = now - op2_fb_last_kick;
-		uint64_t spacing = op2_fb_kick_ticks - 20000ULL;   /* 14.6 ms; 32.3 ms with the panel's TE (op2_fb_te_setup) */
-		if (diff < spacing) {
-			uint64_t wait_ticks = spacing - diff;
-			uint32_t us = (uint32_t)((wait_ticks * 10) / 192);
-			if (us > 34000) {
-				us = 34000;
-			}
-			if (us > 0) {
-				IODelay(us);
-			}
+	/* Wait for the previous transfer: fixed spacing (14.6 ms; 32.3 ms with TE), or op2kick60's transfer end */
+	uint64_t earliest = op2_fb_kick_earliest(20000ULL);
+	if (earliest > now) {
+		uint32_t us = (uint32_t)(((earliest - now) * 10) / 192);
+		if (us > 50000) {
+			us = 50000;
+		}
+		if (us > 0) {
+			IODelay(us);
 		}
 	}
-	op2_fb_last_kick = mach_absolute_time();
+	uint64_t kick_at = mach_absolute_time();
+	if (op2_fb_last_kick != 0 && kick_at - op2_fb_last_kick < 2 * 19200000ULL) {
+		op2_fb_k60_gap_sum += kick_at - op2_fb_last_kick;   /* KICK60 line: average spacing while frames flow */
+		op2_fb_k60_gap_n++;
+	}
+	op2_fb_last_kick = kick_at;
+	op2_fb_scan_kick = op2_fb_last_kick;
+	{
+		/* when the panel will have read this frame: INT_COUNT_VAL (+0x14) is reset to 1920 by each TE, 1932 lines a
+		 * refresh, 165 ticks of 19.2 MHz a line; the transfer starts at the next TE and takes ~12.2 ms (14 counted) */
+		uint64_t end = op2_fb_last_kick + 31ULL * 19200ULL;
+		if (op2_fb_te_on && op2_fb_pp0 != NULL) {
+			uint32_t line = op2_fb_pp0[0x14 / 4] & 0xffff;
+			if (line + 8 >= 1920 && line <= 1920 + 1932 + 64) {
+				uint32_t since = line > 1920 ? line - 1920 : 0;
+				uint32_t to_te = since < 1932 ? 1932 - since : 0;
+				if (to_te < 24) {
+					to_te += 1932;   /* too close to this TE to catch it: the next one */
+				}
+				end = op2_fb_last_kick + (uint64_t)(to_te + 1630 + 80) * 165ULL;
+				op2_fb_rel_counter_ok++;
+			}
+		}
+		op2_fb_scan_end = end;
+	}
 	op2_fb_kick_count++;
 
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -1094,7 +1206,8 @@ op2_fb_te_setup(volatile uint32_t *pp, volatile uint32_t *mmcc)
 	bool ok = restarts >= 3 && restarts <= 6;
 	IOLog("OP2 FB TE: GPIO10 cfg 0x%x -> 0x%x, vsync clk 0x%08x -> 0x%08x, %u clocks a line: %s\n", cfg10,
 	    tlmm[(0x1000 + 10 * 0x10) / 4], vclk, mmcc ? mmcc[0x2328 / 4] : 0, vclks_line,
-	    ok ? "TE at ~60 Hz, tear check ON, kicks 33.4 ms apart" : "no usable TE, tear check OFF again (as before)");
+	    ok ? (op2_fb_k60_on_arg() ? "TE at ~60 Hz, tear check ON, kicks timed to TE (op2kick60, see KICK60 lines)" :
+	    "TE at ~60 Hz, tear check ON, kicks 33.4 ms apart") : "no usable TE, tear check OFF again (as before)");
 	if (!ok) {
 		pp[0x00 / 4] = 0;
 		__asm__ volatile("dsb sy" ::: "memory");
@@ -1640,7 +1753,12 @@ op2_fb_nosleep_run(__unused thread_call_param_t a, __unused thread_call_param_t 
 	 */
 	static int sEarly = -1;
 	if (sEarly < 0) {
-		sEarly = 0;
+		/* 2026-12-13: held by default (as op2homeearly does the user's presses): on a slow boot (empty shader cache)
+		 * iOS slept the display at 127 s, before the lock screen showed, and nothing woke it. OP2Buttons sends the
+		 * press once the lock screen is up, at 150 s at the latest, and drops it into the user's own if there is one. */
+		int home = 1;
+		PE_parse_boot_argn("op2homeearly", &home, sizeof(home));
+		sEarly = home != 0;
 		PE_parse_boot_argn("op2wakeearly", &sEarly, sizeof(sEarly));
 	}
 	if (!sEarly && !op2_buttons_published()) {
@@ -1705,8 +1823,9 @@ AppleCLCD::presentPending(void)
 {
 	uint64_t now = mach_absolute_time();
 	bool early = false;
-	if (op2_fb_last_kick != 0 && (now - op2_fb_last_kick) < OP2_FB_MIN_KICK_TICKS) {
-		uint64_t wait_ticks = OP2_FB_MIN_KICK_TICKS - (now - op2_fb_last_kick);
+	uint64_t earliest = op2_fb_kick_earliest(0);   /* fixed spacing or op2kick60's transfer end */
+	if (earliest > now) {
+		uint64_t wait_ticks = earliest - now;
 		op2_fb_perf_deferred++;
 		if (fPresentNow != NULL) {
 			fPresentNow->setTimeoutUS((uint32_t)(wait_ticks * 10 / 192) + 50);
@@ -1770,7 +1889,21 @@ AppleCLCD::presentPending(void)
 	IOFreeData(rec, OP2_FB_SWAP_REC_SIZE);
 
 	IOLockLock(fLock);
-	if ((int32_t)(swapID - fCompletedSwapID) > 0) {
+	op2_fb_rel_due(&fCompletedSwapID);
+	bool scanned = op2_fb_release_on() && op2_fb_direct_scanout() && op2_fb_scan_kick >= t0 && op2_fb_scan_phys != 0;
+	if (scanned) {
+		/* direct scan-out: free only once the panel has read it (a pending older one is free now: this kick waited
+		 * for its transfer) */
+		if (op2_fb_rel_pending && (int32_t)(op2_fb_rel_id - fCompletedSwapID) > 0) {
+			fCompletedSwapID = op2_fb_rel_id;
+		}
+		op2_fb_rel_id = swapID;
+		op2_fb_rel_at = op2_fb_scan_end;
+		op2_fb_rel_pending = true;
+		op2_fb_rel_n++;
+		uint64_t nowr = mach_absolute_time();
+		op2_fb_rel_us_sum += op2_fb_rel_at > nowr ? (op2_fb_rel_at - nowr) * 10 / 192 : 0;
+	} else if ((int32_t)(swapID - fCompletedSwapID) > 0) {
 		fCompletedSwapID = swapID;
 	}
 	IOLockWakeup(fLock, &fCompletedSwapID, false);
@@ -1778,6 +1911,11 @@ AppleCLCD::presentPending(void)
 
 	op2_fb_last_present_abs = mach_absolute_time();
 	op2_fb_ui_frames++;
+	if (op2_fb_ui_frames == OP2_LOCK_UP) {
+		op2_fb_lock_abs = op2_fb_last_present_abs;
+		printf("OP2 FB: frame %u at %llu s: the lock screen is drawing\n", (unsigned)OP2_LOCK_UP,
+		    (unsigned long long)(op2_fb_last_present_abs / 19200000ULL));
+	}
 	op2_fb_perf_n++;
 	op2_fb_perf_sum_us += us;
 	if (us > op2_fb_perf_max_us) {
@@ -1815,6 +1953,13 @@ AppleCLCD::presentPending(void)
 			op2_fb_dmg_frames = op2_fb_dmg_copied = op2_fb_dmg_segs = op2_fb_dmg_none = op2_fb_dmg_full = 0;
 			op2_fb_dmg_us = 0;
 		}
+		if (op2_fb_k60_on()) {
+			uint64_t gap_us = op2_fb_k60_gap_n ? (op2_fb_k60_gap_sum / op2_fb_k60_gap_n) * 10 / 192 : 0;
+			IOLog("OP2 FB KICK60: spacing avg %llu.%llu ms over %llu kicks\n", gap_us / 1000, (gap_us % 1000) / 100,
+			    op2_fb_k60_gap_n);
+		}
+		op2_fb_k60_gap_sum = 0;
+		op2_fb_k60_gap_n = 0;
 		op2_fb_perf_sum_us = 0;
 		op2_fb_civac_us_sum = 0;
 		op2_fb_perf_max_us = 0;
@@ -2513,7 +2658,34 @@ AppleCLCD::present(const uint8_t *rec)
 		 * Phase 8 ZERO-COPY HARDWARE DIRECT SCANOUT:
 		 * Surface is physically contiguous in hardware DMA memory.
 		 * Point MDP5 hardware pipe directly to the surface's physical address.
+		 * 2026-12-13: not before the GPU has finished drawing it (op2_gpu_wait_surface, OP2GPU.cpp; boot-arg
+		 * op2fb_gpuwait=0 off): without the CPU copy the panel read half-drawn frames, a black band moving down.
 		 */
+		op2_gpu_wait_surface(direct_phys + s->offset, 40);
+		/* tearing diagnostic: the same page presented again (redrawn in place), and how soon after its kick */
+		op2_fb_td_presents++;
+		if (direct_phys == op2_fb_direct_cur) {
+			op2_fb_td_same++;
+			if (op2_fb_last_kick != 0 && (mach_absolute_time() - op2_fb_last_kick) * 10 / 192 < 31000) {
+				op2_fb_td_same_young++;
+			}
+		}
+		op2_fb_scan_phys = direct_phys;
+		if ((op2_fb_td_presents & 255) == 0) {
+			IOLog("OP2 FB TEARDIAG: 256 scan-outs: %u presented the page already on screen (%u within 31 ms of its kick); "
+			    "SwapWait polls by (last swap - asked) 0/1/2/3+/<0: %u/%u/%u/%u/%u, blocking %u/%u/%u/%u/%u, %u answered busy; "
+			    "%u released at transfer end, avg %llu us after the present (%u from the line counter)\n",
+			    op2_fb_td_same, op2_fb_td_same_young, op2_fb_td_poll[0], op2_fb_td_poll[1], op2_fb_td_poll[2],
+			    op2_fb_td_poll[3], op2_fb_td_poll[4], op2_fb_td_block[0], op2_fb_td_block[1], op2_fb_td_block[2],
+			    op2_fb_td_block[3], op2_fb_td_block[4], op2_fb_td_busy, op2_fb_rel_n,
+			    op2_fb_rel_n ? op2_fb_rel_us_sum / op2_fb_rel_n : 0, op2_fb_rel_counter_ok);
+			op2_fb_td_same = op2_fb_td_same_young = op2_fb_td_busy = 0;
+			op2_fb_rel_n = op2_fb_rel_counter_ok = 0;
+			op2_fb_rel_us_sum = 0;
+			for (int i = 0; i < 5; i++) {
+				op2_fb_td_poll[i] = op2_fb_td_block[i] = 0;
+			}
+		}
 		if (direct_phys != op2_fb_direct_cur) {
 			op2_fb_direct_cur = direct_phys;
 			fActivePipe[0x14 / 4] = (uint32_t)direct_phys;
@@ -2814,6 +2986,16 @@ bool
 op2_fb_ui_up(void)
 {
 	return op2_fb_ui_frames >= OP2_UI_UP;
+}
+
+/* 2026-12-13: the lock screen is up: frame OP2_LOCK_UP came at least 5 s ago (OP2Buttons' Home service) */
+extern "C" bool op2_fb_lock_up(void);
+
+bool
+op2_fb_lock_up(void)
+{
+	uint64_t at = op2_fb_lock_abs;
+	return at != 0 && mach_absolute_time() - at >= 5ULL * 19200000ULL;
 }
 
 extern "C" bool op2_fb_ios_asleep(void);
@@ -3172,7 +3354,21 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 		uint32_t w = (uint32_t)want;
 		bool poll = args->scalarInputCount >= 2 && (args->scalarInput[1] & 0x80000000ULL) != 0;
 		IOLockLock(fFB->fLock);
+		if (op2_fb_rel_due(&fFB->fCompletedSwapID)) {
+			IOLockWakeup(fFB->fLock, &fFB->fCompletedSwapID, false);
+		}
 		int32_t ahead = (int32_t)(fFB->fLastSwapEndID - w);
+		{
+			int b = ahead < 0 ? 4 : (ahead > 3 ? 3 : ahead);   /* tearing diagnostic: which swap CA asks about */
+			if (poll) {
+				op2_fb_td_poll[b]++;
+			} else {
+				op2_fb_td_block[b]++;
+			}
+			if (ahead >= 0 && ahead < 16 && (int32_t)(w - fFB->fCompletedSwapID) > 0) {
+				op2_fb_td_busy++;
+			}
+		}
 		if (ahead >= 0 && ahead < 16 && (int32_t)(w - fFB->fCompletedSwapID) > 0) {
 			/* 2026-12-04: answering busy here (with a one-frame-late release) froze the welcome screen: reverted */
 			if (poll) {
@@ -3182,10 +3378,17 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 				clock_interval_to_deadline(50, kMillisecondScale, &deadline);
 				op2_fb_swapwait_waits++;
 				while ((int32_t)(w - fFB->fCompletedSwapID) > 0) {
+					/* a timed release (op2_fb_rel_at) is nobody's wakeup: sleep no longer than to it */
+					uint64_t dl = (op2_fb_rel_pending && op2_fb_rel_at < deadline) ? op2_fb_rel_at : deadline;
 					if (IOLockSleepDeadline(fFB->fLock, &fFB->fCompletedSwapID,
-					    deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
-						op2_fb_swapwait_timeouts++;
-						break;
+					    dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
+						if (op2_fb_rel_due(&fFB->fCompletedSwapID)) {
+							continue;
+						}
+						if (mach_absolute_time() >= deadline) {
+							op2_fb_swapwait_timeouts++;
+							break;
+						}
 					}
 				}
 			}

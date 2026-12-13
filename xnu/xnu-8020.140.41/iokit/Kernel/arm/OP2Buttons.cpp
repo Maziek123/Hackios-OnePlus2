@@ -195,9 +195,34 @@ extern "C" void op2_ui_activity(int press);   /* OP2Framebuffer.cpp */
 /* A Home press (down + up) 3 s after the service was first published, once backboardd has connected to it */
 static thread_call_t op2_buttons_late_call;
 static uint32_t op2_buttons_late_usage = 0x40;   /* the held press: Home (0x40) or Power (0x30) */
+static volatile bool op2_buttons_late_wait = false;   /* a press is held: later ones are the same press (2026-12-13) */
 extern "C" bool op2_fb_ios_asleep(void);        /* OP2Framebuffer.cpp: iOS has the display asleep */
 extern "C" bool op2_fb_ui_up(void);             /* OP2Framebuffer.cpp: OP2_UI_UP frames presented since boot */
+extern "C" bool op2_fb_lock_up(void);           /* OP2Framebuffer.cpp: the lock screen has been up for 5 s */
 extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
+
+/*
+ * 2026-12-13: may the Home service be published now? OP2_UI_UP (150 frames) is out of reach on a still lock screen, so
+ * every boot waited for 150 s and dropped the presses before it. The lock screen being up is enough; presses before that
+ * are held. Boot-arg op2homeearly=0: as before.
+ */
+static bool
+op2_buttons_home_early(void)
+{
+	static int sOn = -1;
+	if (sOn < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2homeearly", &v, sizeof(v));
+		sOn = v != 0;
+	}
+	return sOn != 0;
+}
+
+static bool
+op2_buttons_ui_ready(void)
+{
+	return op2_fb_ui_up() || (op2_buttons_home_early() && op2_fb_lock_up());
+}
 
 static void
 op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_param_t b)
@@ -208,7 +233,7 @@ op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_para
 	uint32_t usage = op2_buttons_late_usage;
 	if (!gOP2Buttons->fPublished) {   /* a press queued before the UI was up: publish now, the press 3 s later */
 		uint64_t now_s = mach_absolute_time() / 19200000ULL;
-		bool ui = op2_fb_ui_up();
+		bool ui = op2_buttons_ui_ready();
 		if (!ui && now_s < 150) {
 			/* 2026-12-08: not yet; look again in 0.5 s (publishes when the UI draws, at 150 s at the latest) */
 			uint64_t deadline;
@@ -222,7 +247,9 @@ op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_para
 		    ui ? "the UI is drawing" : "150 s");
 		IOSleep(3000);
 	}
+	usage = op2_buttons_late_usage;   /* a Home press while this one was held wins over a wake press */
 	if (usage == 0x30 && !op2_fb_ios_asleep()) {
+		op2_buttons_late_wait = false;
 		IOLog("OP2 Buttons: held Power press dropped: iOS has the display on (a press now would lock it)\n");
 		return;
 	}
@@ -231,6 +258,7 @@ op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_para
 	gOP2Buttons->key(usage, 1);
 	IOSleep(80);
 	gOP2Buttons->key(usage, 0);
+	op2_buttons_late_wait = false;
 }
 
 static void op2_button_post(uint32_t usage, uint32_t down);
@@ -269,6 +297,19 @@ op2_button_post(uint32_t usage, uint32_t down)
 		IOLog("OP2 Buttons: key 0x%x %s dropped, no button service\n", usage, down ? "DOWN" : "UP");
 		return;
 	}
+	static volatile bool sSwallowed;   /* the last DOWN joined the held press: its UP goes nowhere either */
+	if (op2_buttons_late_wait) {
+		if (down && usage == 0x40) {
+			op2_buttons_late_usage = usage;
+		}
+		sSwallowed = down != 0;
+		return;
+	}
+	if (sSwallowed && !down) {
+		sSwallowed = false;
+		return;
+	}
+	sSwallowed = false;
 	if (!gOP2Buttons->fPublished) {
 		if (!down) {
 			return;   /* the press is replayed whole once backboardd has the service */
@@ -286,7 +327,7 @@ op2_button_post(uint32_t usage, uint32_t down)
 		 */
 		uint64_t now_s = mach_absolute_time() / 19200000ULL;
 		uint32_t delay_ms = 3000;
-		if (now_s < 150 && !op2_fb_ui_up()) {
+		if (now_s < 150 && !op2_buttons_ui_ready()) {
 			/*
 			 * 2026-12-08 (greyprobe): no Home press at all before the UI draws, to see whether the grey Hello needs
 			 * one. The last boot skipped the display-sleep press, but the user's touch at 143 s (tap-to-wake) was
@@ -294,7 +335,7 @@ op2_button_post(uint32_t usage, uint32_t down)
 			 */
 			static int sEarly = -1;
 			if (sEarly < 0) {
-				sEarly = 0;
+				sEarly = op2_buttons_home_early() ? 1 : 0;   /* 2026-12-13: held, not dropped */
 				PE_parse_boot_argn("op2wakeearly", &sEarly, sizeof(sEarly));
 			}
 			if (!sEarly) {
@@ -306,17 +347,13 @@ op2_button_post(uint32_t usage, uint32_t down)
 				}
 				return;
 			}
-			static bool sQueued;
-			if (sQueued) {
-				return;   /* one queued press is enough */
-			}
-			sQueued = true;
 			op2_buttons_late_usage = usage;
 			delay_ms = 500;   /* the handler publishes once the UI draws (150 s at the latest), presses 3 s later */
 			IOLog("OP2 Buttons: %s press at %llu s: held until the UI draws (150 s at the latest), sent 3 s after\n",
 			    usage == 0x30 ? "Power" : "Home", now_s);
 			op2_buttons_late_call = thread_call_allocate(op2_buttons_late_press, NULL);
 			if (op2_buttons_late_call != NULL) {
+				op2_buttons_late_wait = true;
 				uint64_t deadline;
 				clock_interval_to_deadline(delay_ms, kMillisecondScale, &deadline);
 				thread_call_enter_delayed(op2_buttons_late_call, deadline);
@@ -330,6 +367,7 @@ op2_button_post(uint32_t usage, uint32_t down)
 		    usage == 0x30 ? "Power" : "Home", now_s < 150 ? "the UI is drawing" : "after 150 s");
 		op2_buttons_late_call = thread_call_allocate(op2_buttons_late_press, NULL);
 		if (op2_buttons_late_call != NULL) {
+			op2_buttons_late_wait = true;
 			uint64_t deadline;
 			clock_interval_to_deadline(delay_ms, kMillisecondScale, &deadline);
 			thread_call_enter_delayed(op2_buttons_late_call, deadline);

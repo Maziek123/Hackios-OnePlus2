@@ -29,14 +29,21 @@ uint64_t op2_surf_creates, op2_surf_create_fails;   /* read by OP2Framebuffer.cp
  * carveout, read by the panel directly. Default 0, as on iOS 12: client surfaces in normal memory, each frame copied
  * into the framebuffer's own back buffer and flipped with the tear check, so the panel never reads a page
  * CoreAnimation may be drawing into (direct scanout tore).
+ * 2026-12-09: ON BY DEFAULT WHEN THE GPU DRAWS (metal>=2); op2fb_direct=0 turns it off, op2fb_direct=1 forces it on.
+ * With the GPU drawing and the tear check on, a present costs 0.05-0.5 ms instead of the 28-35 ms CPU copy, the
+ * screen held 28-29 fps (the 30 fps kick cap), backboardd drew 544 frames by 250 s against 422, 51 C peak, and the
+ * user saw no tearing (logs/usb-20261209-165028.log). The old ~8 fps (CoreAnimation waiting for pages) did not
+ * return: 1 SwapWait wait, 0 timeouts. Software rendering keeps the copy (CPU drawing into write-combined memory).
+ * (Ported 2026-12-13 from branch rescue-20261212, where the 9 Dec work was saved after another agent's reset.)
  */
+static bool op2_gpu_renders(void);
 extern "C" bool op2_fb_direct_scanout(void);
 extern "C" bool
 op2_fb_direct_scanout(void)
 {
 	static int v = -1;
 	if (v < 0) {
-		int a = 0;
+		int a = op2_gpu_renders() ? 1 : 0;   /* 2026-12-09: default on with the GPU (above) */
 		PE_parse_boot_argn("op2fb_direct", &a, sizeof(a));
 		v = (a == 1);
 	}
