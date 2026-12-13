@@ -150,7 +150,16 @@ holds unreplayed transactions after a deadline reset (op2hfsw replays them first
 
 ---
 
-## 6. Results table (all boots of 2026-12-05; software rendering unless noted)
+## 6. Results tables (one per day, 2026-12-05 to 2026-12-13)
+
+One row per boot. Times are when the boot started; each row was read from that boot's console log (the USB log when it
+is complete, else the TWRP copy). "What changed" is the image's snapshot note in out/snapshots; "same image again" is
+a repeat boot of the row above. Frames are the TL line's `presents` counter at minutes 2, 3 and 4 (it counts up through
+the boot); "–" = that minute was not reached or not in the log. Best fps is the highest FB PERF window of 40+ frames.
+Crash columns count OP2 CRASH lines (widgets: any process with "Widget" in its name). CPU: cores and clock (1536 MHz
+= the boost step, on by default until 2026-12-09 16:50; 768 MHz = boost off).
+
+### 5 December (43 boots)
 
 | Boot | What changed | CPU | Frames min 2 / 3 / 4 | Best fps | mediaserverd | Widgets | SpringBoard | Peak °C |
 |---|---|---|---|---|---|---|---|---|
@@ -177,6 +186,7 @@ holds unreplayed transactions after a deadline reset (op2hfsw replays them first
 | 17:22 | + GPU kernel driver | 2 cores | 305 / 1887 / – | 26.4 | 0 | 0 | 0 | 57 |
 | 17:29 | + GPU start-up log replay | 2 cores | 308 / 995 / – | 11.5 (sleep cycle in min 2–3) | 0 | 0 | 0 | 59 |
 | 17:50 | **metal=2** (first GPU userland boot) | 2 cores | 0 / 0 / 0 (backboardd crashes ×28 in Metal) | 0 | – | – | – | – |
+| 20:06 | metal=2, pipeline library answered with nil | 2 cores, 1536 MHz | 0 / 0 / 0 | – | 12 | 0 | 0 | 61 |
 | 20:20 | metal=2 + no pipeline library | 2 cores | 3 / 6 / 13 (GPU; 28/100 pipelines) | – | – | – | 0 crashes | 61 |
 | 20:56 | + op2mtl: unused attributes skipped, XR/BGR5A1 formats | 2 cores | 3 / 6 / 6 (GPU; 43/43 pipelines) | – | – | – | 0 crashes | 60 |
 | 21:05 | same, 600 s | 2 cores | 3 / 5 / 5, then **kernel panic at 295 s: iOS system sleep** (IOCPU.cpp:270) | – | – | – | 0 crashes | 62 |
@@ -184,10 +194,141 @@ holds unreplayed transactions after a deadline reset (op2hfsw replays them first
 | 21:30 | + OP2Metal inherited-method trace | 2 cores | 3 / 6 / 12 (one thread at full CPU) | – | – | – | 0 crashes | 63 |
 | 21:36 | + periodic stack samples | 2 cores | 3 / 6 / 13 (t6 = Mesa shader compiler until ~210 s; 327 commits at 250 s) | – | – | – | 0 crashes | 64 |
 | 21:48 | same, 600 s | 2 cores | 3 / 5 / 12, **min 5: 1743, min 6: 2256** (GPU ~29 fps, 16 draws/frame, 0.3 ms GPU), then no new frames; screen kept the Apple logo + bar (presented surfaces read as empty) | ~29 (GPU) | – | – | 0 crashes | 65 |
+| 21:52 | metal=2, empty-frame check fixed (cache invalidate) | 2 cores, 1536 MHz | 3 / 4 / 6 | 56.6* | 0 | 0 | 0 | 65 |
+| 22:05 | metal=2, copyFromTexture on the GPU | 2 cores, 1536 MHz | 3 / 4 / 13 | – | 0 | 0 | 0 | 67 |
+| 22:19 | metal=2, dense empty-frame check | 2 cores, 1536 MHz | 3 / 4 / 7 | – | 0 | 0 | 0 | 68 |
+| 22:31 | same image again | 2 cores, 1536 MHz | 3 / 5 / 12 | – | 0 | 0 | 0 | 69 |
+| 22:41 | same image again | 2 cores, 1536 MHz | 3 / 4 / 15 | 60.8* | 0 | 0 | 0 | 68 |
+| 22:53 | same image again | 2 cores, 1536 MHz | 3 / 4 / 10 | – | 0 | 0 | 0 | 69 |
+| 23:04 | same image again | 2 cores, 1536 MHz | 3 / 4 / 11 | 56.0* | 0 | 0 | 0 | 68 |
+| 23:14 | metal=2, every buffer cleaned at submit | 2 cores, 1536 MHz | 3 / 4 / 10 | 22.1 | 0 | 0 | 0 | 67 |
+| 23:26 | metal=2, 4-pixel readback after 24 passes | 2 cores, 1536 MHz | 3 / 4 / 11 | 55.7* | 0 | 0 | 0 | 66 |
+| 23:32 | metal=2 + whole-frame draw trace | 2 cores, 1536 MHz | 3 / 4 / 8 | – | 0 | 0 | 0 | 68 |
+| 23:39 | same image again | 2 cores, 1536 MHz | 3 / 4 / 8 | – | 0 | 0 | 0 | 67 |
+| 23:48 | metal=2, function constants by name | 2 cores, 1536 MHz | – / 7 / 12 | 54.2* | 0 | 0 | 0 | 67 |
 
 \* the boot progress screen (simple to draw), not the welcome screen. From 20:20 on the frame columns are the TL line's
 `presents` counter as logged (it counts up through the boot: 2256 at min 6 = ~1730 frames in min 5). Frames are `presents`; the panel's own update
 rate (kicks) on the welcome screen is ~19–22/s.
+Rows from 20:06 (missing before) and from 21:52 on were added on 2026-12-13 from the logs, in the same way.
+
+### 6 December (4 boots)
+
+| Boot | What changed | CPU | Frames min 2 / 3 / 4 | Best fps | mediaserverd | Widgets | SpringBoard | Peak °C |
+|---|---|---|---|---|---|---|---|---|
+| 15:28 | metal=2 test, 180 s (image not recorded) | 2 cores, 1536 MHz | 3 / – / – | – | 0 | 0 | 0 | 56 |
+| 21:03 | metal=2, display pass texture logging | 2 cores, 1536 MHz | 1098 / 1893 / – | 25.3 | 0 | 0 | 0 | 58 |
+| 21:20 | same image again | 2 cores, 1536 MHz | 181 / 1716 / 2218 | 31.9 | 0 | 0 | 0 | 59 |
+| 21:59 | same image again | 2 cores, 1536 MHz | 353 / 353 / 353 | 24.0 | 0 | 0 | 0 | 57 |
+
+### 7 December (13 boots)
+
+| Boot | What changed | CPU | Frames min 2 / 3 / 4 | Best fps | mediaserverd | Widgets | SpringBoard | Peak °C |
+|---|---|---|---|---|---|---|---|---|
+| 18:01 | 2 h image: did not start (8 KB log) |  | – | – | – | – | – | – |
+| 18:05 | 2 h image: did not start (8 KB log) |  | – | – | – | – | – | – |
+| 19:53 | same image again | 2 cores, 1536 MHz | 263 / 1050 / – | 23.3 | 0 | 0 | 2 | 56 |
+| 21:22 | metal=3 redo, rebuilt kernel | 2 cores, 1536 MHz | 3 / 4 / 12 | – | 0 | 0 | 0 | 63 |
+| 21:36 | metal=3 without framebuffer fetch | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 63 |
+| 21:43 | metal=3, all fragments magenta (test) | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 64 |
+| 21:49 | magenta + full viewport (test) | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 64 |
+| 21:56 | magenta + attachment log (test) | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 64 |
+| 22:05 | magenta + position from attribute 0 (test) | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 64 |
+| 22:12 | magenta + position by name (test) | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 64 |
+| 22:18 | magenta + position from vertex id (test) | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 65 |
+| 22:37 | metal=3, scratch -> registers (draws land) | 2 cores, 1536 MHz | 3 / 4 / – | – | 0 | 0 | 0 | 62 |
+| 22:53 | metal=3, + attachment 1/2 fetch | 2 cores, 1536 MHz | 4 / 7 / 7 | – | 0 | 0 | 0 | 64 |
+
+### 8 December (45 boots)
+
+| Boot | What changed | CPU | Frames min 2 / 3 / 4 | Best fps | mediaserverd | Widgets | SpringBoard | Peak °C |
+|---|---|---|---|---|---|---|---|---|
+| 08:41 | metal=3, AIR global initialisers | 2 cores, 1536 MHz | 4 / 7 / 7 | – | 0 | 0 | 0 | 58 |
+| 09:28 | metal=3, faster shader lowering | 2 cores, 1536 MHz | 4 / 12 / – | 26.0 | 0 | 0 | 0 | 56 |
+| 09:40 | same image again | 2 cores, 1536 MHz | 17 / 1723 / – | 32.1 | 0 | 0 | 0 | 56 |
+| 09:57 | logd heat fix, Home key record, sw damage copy | 2 cores, 1536 MHz | 8 / 353 / – | 30.5 | 0 | 0 | 1 | 56 |
+| 10:04 | + work-interval privilege | 2 cores, 1536 MHz | 15 / 679 / – | 23.0 | 0 | 2 | 0 | 57 |
+| 10:13 | 3 cores | 3 cores, 1536 MHz | 8 / 1081 / – | 28.8 | 0 | 0 | 0 | 68 |
+| 10:36 | Home service published when the UI draws | 3 cores, 1536 MHz | 8 / 1953 / – | 30.7 | 0 | 1 | 0 | 67 |
+| 11:09 | capacitive keys as Home | 3 cores, 1536 MHz | 8 / 78 / – | 19.3 | 0 | 0 | 0 | 63 |
+| 11:16 | capkeys + failure details | 3 cores, 1536 MHz | 8 / 1824 / – | 26.0 | 0 | 0 | 0 | 69 |
+| 11:22 | ir3 disk shader cache | 3 cores, 1536 MHz | 4 / 1817 / – | 30.7 | 0 | 0 | 0 | 70 |
+| 11:31 | cache stores lowered NIR | 3 cores, 1536 MHz | 51 / 173 / – | 11.0 | 0 | 0 | 0 | 68 |
+| 11:37 | same image again | 3 cores, 1536 MHz | 8 / 616 / – | 22.4 | 0 | 0 | 0 | 70 |
+| 11:55 | direct scan-out + transfer probe | 3 cores, 1536 MHz | 12 / 1298 / – | 29.4 | 0 | 0 | 0 | 69 |
+| 12:02 | no early display-sleep Home press | 3 cores, 1536 MHz | 8 / 1109 / – | 30.4 | 0 | 1 | 0 | 71 |
+| 12:13 | colour probe (grey Hello) | 3 cores, 1536 MHz | 217 / 217 / – | 14.5 | 0 | 1 | 0 | 68 |
+| 12:29 | same image again | 3 cores, 1536 MHz | 88 / 88 / – | – | 0 | 0 | 0 | 69 |
+| 12:37 | same image again | 3 cores, 1536 MHz | 365 / 983 / – | 27.0 | 0 | 0 | 0 | 70 |
+| 12:46 | same image again | 3 cores, 1536 MHz | 6 / 6 / – | 25.4 | 0 | 0 | 0 | 71 |
+| 12:54 | same image again | 3 cores, 1536 MHz | 33 / 33 / – | 17.7 | 0 | 1 | 0 | 71 |
+| 13:07 | same image again | 3 cores, 1536 MHz | 104 / 104 / – | – | 0 | 0 | 0 | 71 |
+| 13:15 | keep-awake taps, Reduce Transparency off | 3 cores, 1536 MHz | 183 / 183 / – | 22.7 | 0 | 1 | 0 | 71 |
+| 13:25 | metal=0 reference (CPU drawing) | 3 cores, 1536 MHz | 32 / 199 / – | 21.3 | 0 | 0 | 0 | 70 |
+| 14:51 | iPhone 6s Plus product node | 3 cores, 1536 MHz | 3 / 3 / – | – | 0 | 0 | 11 | 69 |
+| 15:02 | product node without GPU family | 3 cores, 1536 MHz | 3 / 3 / – | – | 0 | 0 | 10 | 70 |
+| 15:10 | product node: UI quality only | 3 cores, 1536 MHz | 8 / 615 / – | 23.1 | 0 | 0 | 0 | 71 |
+| 15:18 | UI quality + GPU family | 3 cores, 1536 MHz | 328 / 328 / – | 25.4 | 0 | 0 | 0 | 71 |
+| 15:40 | H.264+HEVC decoder inserted | 3 cores, 1536 MHz | 82 / 82 / – | – | 0 | 0 | 0 | 71 |
+| 15:48 | same image again | 3 cores, 1536 MHz | 278 / 278 / – | 24.0 | 0 | 0 | 0 | 71 |
+| 15:58 | decoder lines in the kept log | 3 cores, 1536 MHz | 102 / 774 / – | 25.8 | 0 | 0 | 0 | 71 |
+| 16:06 | same image again | 3 cores, 1536 MHz | 6 / 155 / – | 19.7 | 0 | 2 | 0 | 71 |
+| 16:28 | same image again | 3 cores, 1536 MHz | 3 / 3 / – | – | 0 | 6 | 0 | 71 |
+| 16:38 | wallpaper decode probe | 3 cores, 1536 MHz | 3 / 3 / 8 | – | 0 | 5 | 0 | 72 |
+| 16:55 | HEIC self-test in SpringBoard | 3 cores, 1536 MHz | 3 / 3 / – | – | 0 | 3 | 0 | 71 |
+| 17:14 | mediaserverd exit logging | 3 cores, 1536 MHz | 6 / 6 / – | – | 0 | 4 | 0 | 71 |
+| 17:24 | VideoToolbox call trace | 3 cores, 1536 MHz | 11 / 11 / – | – | 0 | 3 | 0 | 72 |
+| 17:33 | VideoToolbox trace, 600 s | 3 cores, 1536 MHz | – / – / – | 22.3 | 0 | 0 | 0 | 72 |
+| 17:48 | HEIC tile decoder | 3 cores, 1536 MHz | 4 / 7 / 7 | – | 0 | 7 | 0 | 73 |
+| 18:11 | self-test only on request, USB console | 3 cores, 1536 MHz | 7 / 7 / 7 | – | 0 | 3 | 0 | 72 |
+| 19:40 | same image again | 3 cores, 1536 MHz | 7 / 7 / 7 | – | 0 | 3 | 0 | 72 |
+| 19:51 | same image again | 3 cores, 1536 MHz | 90 / 93 / 787 | 30.6 | 0 | 1 | 0 | 72 |
+| 20:21 | same image again | 3 cores, 1536 MHz | 3 / 3 / 350 | 27.3 | 0 | 4 | 0 | 72 |
+| 20:35 | background daemons refused (@bg) | 3 cores, 1536 MHz | 431 / 885 / 2315 | 24.5 | 0 | 0 | 0 | 73 |
+| 20:52 | @bg list split | 3 cores, 1536 MHz | 202 / 202 / 1580 | 21.8 | 0 | 0 | 0 | 72 |
+| 21:49 | same image again | 3 cores, 1536 MHz | 8 / 149 / 567 | 29.6 | 0 | 0 | 0 | 73 |
+| 22:36 | same image again | 3 cores, 1536 MHz | 8 / 253 / – | 10.0 | 0 | 0 | 0 | 72 |
+
+### 9 December (26 boots)
+
+| Boot | What changed | CPU | Frames min 2 / 3 / 4 | Best fps | mediaserverd | Widgets | SpringBoard | Peak °C |
+|---|---|---|---|---|---|---|---|---|
+| 04:15 | same image again | 3 cores, 1536 MHz | 8 / 8 / 8 | – | 0 | 0 | 0 | 69 |
+| 04:23 | Metal compute, blits, views (System Check) | 3 cores, 1536 MHz | 11 / – / – | – | 0 | 0 | 0 | 70 |
+| 04:27 | same image again | 3 cores, 1536 MHz | – / 11 / 45 | – | 0 | 0 | 0 | 71 |
+| 04:32 | same image again | 3 cores, 1536 MHz | 10 / 147 / 1529 | 29.7 | 0 | 0 | 0 | 71 |
+| 04:45 | same image again | 3 cores, 1536 MHz | 8 / 88 / 190 | 9.5 | 0 | 0 | 0 | 71 |
+| 05:06 | same image again | 3 cores, 1536 MHz | 6 / 62 / 138 | 28.9 | 0 | 0 | 0 | 71 |
+| 05:22 | same image again | 3 cores, 1536 MHz | 10 / 29 / 280 | – | 0 | 0 | 0 | 71 |
+| 05:35 | 4 cores | 4 cores, 1536 MHz | 8 / 145 / 489 | 19.7 | 0 | 0 | 0 | 76 |
+| 05:46 | boost off | 3 cores, 768 MHz | 8 / 8 / 8 | – | 0 | 0 | 0 | 54 |
+| 05:53 | same image again | 3 cores, 768 MHz | – / – / 439 | 23.6 | 0 | 0 | 0 | 54 |
+| 16:50 | direct scan-out with the GPU, 4 cores, boost off | 4 cores, 768 MHz | 12 / 362 / 1260 | 29.1 | 0 | 0 | 0 | 51 |
+| 17:05 | kicks timed to TE | 4 cores, 768 MHz | 9 / 95 / 1931 | 30.2 | 0 | 4 | 0 | 53 |
+| 17:12 | kick timing fixed | 4 cores, 768 MHz | 9 / 9 / 9 | 24.8 | 0 | 0 | 0 | 56 |
+| 17:24 | GPU load statistics | 4 cores, 768 MHz | 10 / 10 / 238 | 17.3 | 0 | 0 | 0 | 56 |
+| 17:35 | backboardd profiler | 4 cores, 768 MHz | 10 / 312 / 573 | 10.7 | 0 | 1 | 0 | 56 |
+| 18:13 | backboardd profiler v2 | 4 cores, 768 MHz | 12 / 809 / 835 | 31.6 | 0 | 0 | 0 | 55 |
+| 18:22 | dirty clean attempt (hung) | 4 cores, 768 MHz | 0 / 0 / 3 | – | 0 | 0 | 0 | 56 |
+| 18:29 | write-combined GPU memory | 4 cores, 768 MHz | 0 / 0 / 0 | – | 0 | 0 | 0 | 58 |
+| 18:42 | dirty-page GPU clean | 4 cores, 768 MHz | 9 / – / – | – | 0 | 0 | 0 | 58 |
+| 20:32 | IOSurface port fix + 5 calls | 4 cores, 768 MHz | 9 / 437 / 639 | 55.8* | 0 | 0 | 0 | 56 |
+| 20:41 | detach mode refused | 4 cores, 768 MHz | 9 / 280 / 3404 | 55.0* | 0 | 0 | 0 | 58 |
+| 20:53 | port fix only | 4 cores, 768 MHz | 8 / 70 / 398 | 30.7 | 0 | 0 | 0 | 58 |
+| 20:58 | dirty clean + FF_WIRED | 4 cores, 768 MHz | 10 / 195 / 779 | 10.1 | 0 | 0 | 0 | 59 |
+| 21:05 | backboardd profiler v2 again (no touch) | 4 cores, 768 MHz | 6 / 6 / 6 | – | 0 | 0 | 0 | 60 |
+| 21:14 | dirty-page GPU clean again | 4 cores, 768 MHz | 11 / 69 / 320 | 11.0 | 0 | 0 | 0 | 59 |
+| 21:22 | dirty-page GPU clean + Reduce Transparency | 4 cores, 768 MHz | 7 / 246 / 759 | 57.1* | 0 | 0 | 0 | 61 |
+
+### 13 December (2 boots)
+
+| Boot | What changed | CPU | Frames min 2 / 3 / 4 | Best fps | mediaserverd | Widgets | SpringBoard | Peak °C |
+|---|---|---|---|---|---|---|---|---|
+| 13:19 | 8 Dec kernel rebuilt, boost off | 3 cores, 768 MHz | 6 / 275 / – | 26.9 | 0 | 0 | 0 | 50 |
+| 13:31 | same image again, 900 s | 3 cores, 768 MHz | running now |  |  |  |  |  |
+
+\* in the later tables: a high frame rate that does not mean speed: a still screen redrawn (5 December evening,
+the boot progress screen), or one buffer drawn while shown (9 December 20:32 and 20:41), or the power-off screen (21:22).
 
 ---
 
