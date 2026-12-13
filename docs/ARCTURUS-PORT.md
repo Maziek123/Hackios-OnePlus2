@@ -227,6 +227,47 @@ Each step is one change per boot, behind a boot-arg where possible, so one kerne
   between the Home press and SystemCheck, 25.9 s in all, up to 1.6 s each (CA's functions translated and compiled while
   it waits). They belong to the new op2mtl's empty cache and were not in Effects (0 compiled there). To confirm on the
   next boot: "translated" should stay near 0.
+  **Hardware SHA-256 (2026-12-13, booted 19:55: snapshot sha2hw):** libkern/crypto/corecrypto_sha2.c uses
+  AccelerateCrypto_SHA256_compress for SHA256_Init/Update/Final (Mach message signing, code-signature pages) after
+  comparing it with the C code at the first use; "OP2 SHA2:" logs both times. Boot-arg op2sha2=0: the C code. The PRNG
+  keeps the C code.
+  **Result (19:55 boot, logs/usb-20261213-195550.log, daily-20261213-200018.log):** 64 blocks take 346 ticks instead of
+  3163 (9.1 times faster), same digest. NO measurable gain in frame rate: Effects 47.5 fps over 20 windows (48.3 before),
+  kernel time of the render thread 5.6 s per 30 s as before. Kept: it is correct and cheaper.
+  **Home screen lag, corrected:** it is only partly new shaders. The first 128 cache lookups translated 0, but each
+  pipeline still takes 120-150 ms on the render thread even from the disk cache (about 20 around the first Home press),
+  and a variant not seen before still takes 1.5 s. The other cost is the wallpaper: the 5.3 MB 2304x2304 ASTC bytes
+  texture is copied again after every GPU commit (memmove <- util_copy_box: 18 % of the thread's user samples in the
+  home window, line 4567). 
+  **App switcher, App Library and opening apps are slow because of the number of GPU jobs a frame** (the user's report,
+  2026-12-13, matched to the 12-16 fps stretch at line 7852 on): 52-80 jobs a frame there, 11 in Effects, 1-2 on a still
+  home screen. The jobs are tiny (0.2 ms each, GPU 10-24 % busy), so the cost is the CPU's: the render thread is at 86-98 %
+  of a core. Each job is a batch split off in Mesa. Which splits (framebuffer-fetch barriers, separate clears, reads of a
+  target just drawn) is not counted yet; op2mtl.c flushes the whole context at every barrier (texture_barrier ->
+  fd_context_flush). hakios-alioth met the same in its compositor: fd-flush-why.patch, fd-reopen-sysmem.patch.
+  A new op2mtl.dylib should keep the shader caches when its compiler did not change: their key is LC_UUID today.
+  **tracedFor is still hot** (58 of 3634 user samples): protectionOptions / setProtectionOptions: on OP2Metal's textures
+  and command buffers are not implemented, so every call scans the whole trace table and builds an NSInvocation.
+  Next (userland, OP2Metal.m only, so the shader cache stays): no re-upload of compressed bytes textures (image files,
+  never written by CA), and real protectionOptions methods.
+  **Fewer GPU jobs (2026-12-13, on the phone since 20:21: out/deploy-20261213-fdjobs):** the cause is confirmed by a stack of the 19:42 boot
+  (fd_context_flush <- bind_for_draw: the framebuffer-fetch barrier). `tools/mesa-op2/fd4-texture-barrier.patch`: below 32
+  draws the batch goes on after HLSQ_FLUSH + CACHE_FLUSH + WFI + UCHE invalidate, with every state emitted again; with 32
+  or more it ends as before, so the GPU still starts early (a commit waits for it). Boot-arg `op2barrier=N`, 0 = every
+  barrier ends the job. op2mtl logs every 5 s "jobs N/M commits: fetch a kept b split, read c write d dep e cpu f".
+  Also: the wallpaper is copied again only when a 256-word sample of it changed; protectionOptions and its setter are real
+  methods; both shader caches are keyed by the compiler's sources (tools/mesa-cache-id.sh), no longer by LC_UUID.
+  `tools/mesa-op2/cache-id-known.txt` gives this build the id of the one on the phone (same compiler), so its shaders stay.
+  Seen, not done: a pipeline from the cache still parses the whole AIR module for its function constants
+  (air_module_function_constants, before the cache lookup): part of the 120-150 ms each still takes.
+  **Result (20:21 boot, kernel sha2hw, logs/usb-20261213-202151.log, daily-20261213-202619.log):** the user: "smooth asf".
+  Effects 52.1 fps (frames / time, 22 windows, median 55.5) against 45.2 (17 windows, median 47.4) in the 19:55 boot;
+  10.5 jobs a frame against 12.3. The last stretch (line 7730 on; which screens is not in the log) 33.1 fps with 26 jobs a
+  frame; the 19:55 boot's slow stretch had 14.5 fps with 51. Lock screen drawn at 87 s (94, 100, 96 s before). 0 shaders
+  translated in the first 96 lookups: the caches went on. 0 failed or skipped draws, no new fence timeouts, 57 C.
+  The render thread is still at 90 % of a core in Effects (20.5 s user + 6.3 s kernel in 30 s).
+  The "jobs" lines came out once only (start: 33 fetch barriers kept, 0 split, read 29, write 34, cpu 57): op2_trace stops
+  after 700 distinct lines a process and backboardd had used them. What ends the remaining jobs is therefore not known.
 - **Step 1b (boot-arg):** `gpu_clean=0` skips the clean of owned buffers; compare kernel time per submission, GPU faults,
   the FB COLOR probe (no corruption) and fps with the same image without it.
 - The gain shows fully only without the 34 ms CPU frame copy, so with direct scan-out (9 Dec work, rescue branch).
