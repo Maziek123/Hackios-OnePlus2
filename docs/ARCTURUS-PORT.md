@@ -29,7 +29,9 @@ It is now the record of the GPU speed work of 13 December 2026.
 **What limits it now:** one CPU thread. backboardd draws the whole screen on a single thread, and that thread is busy
 about 90 % of the time in Effects. The GPU is only about half busy.
 
-**Newest build:** `out/deploy-20261213-fcmemo`. No results yet.
+**There is also a ceiling at 57 fps.** It is in our own kernel: see [The 57 fps ceiling](#the-57-fps-ceiling).
+
+**On the phone:** `OP2Metal` from `out/deploy-20261214-depth`, `op2mtl.dylib` from `out/deploy-20261214-constalign`.
 
 ---
 
@@ -84,11 +86,125 @@ about 90 % of the time in Effects. The GPU is only about half busy.
 - It has not been confirmed as gone or still there since.
 - See [Black band](#black-band) for what was tried.
 
-### What causes the remaining GPU jobs
+### The 57 fps ceiling
 
-- Effects still needs about 10 jobs a frame. The slowest stretch needs 26.
-- The counters printed only once on the 20:21 boot, because backboardd had used up its 700 log lines.
-- The fcmemo build fixes the counters.
+- No boot has passed 57.5 fps, even on simple screens.
+- iOS starts a frame when our kernel sends a "new refresh" tick. The ticks came 17.4 ms apart instead of 16.7 ms.
+- Fixed on the 20:45 boot (snapshot `tick60`): the ticks are 16.67 ms apart, measured.
+- **But Effects got slower.** The same scenes took 18.6 ms a frame instead of 17.7 ms.
+- Likely reason: some frames need a little more than 16.7 ms. They miss a tick and wait for the next one. The slower ticks
+  left just enough time.
+- So each frame must get shorter first. Part of it is the render thread waiting for the GPU after each frame: 2 to 3 ms.
+- So it is off by default again. `op2tick60=1` turns it on.
+
+### Remote control over the cable (2026-12-14)
+
+- Kernel boot argument `op2remote=1` (off by default), code in `bsd/dev/op2_usb.c`.
+- On the Mac: `python3 tools/op2remote.py record LOG SECONDS` in place of the `cat` recorder, then
+  `python3 tools/op2remote.py send 'tap 540 960; wait 2; shot'`.
+- Commands: `tap X Y [MS]`, `swipe X1 Y1 X2 Y2 [MS]`, `home`, `shot`, `ping`. Pixels of the 1080x1920 panel.
+- Screenshots go to `logs/shots/`. A shot during an animation can mix two frames.
+- Every command is logged as `OP2 REMOTE`, so its input is never mistaken for a finger.
+
+**Build trap:** putting an older source file back with `cp -p` keeps its old date, so `make` does not compile it again.
+The 17:16 kernel kept the port calls that way. Always `touch` a file after putting it back.
+
+## Missing wallpaper previews
+
+There were two causes.
+
+1. **No memory for the preview. Fixed** (`poolfall` kernel, 23:40 boot).
+   - Each preview needs 1.8 MB in one unbroken block. After a few minutes there is none left, and the kernel refused.
+   - Now such buffers come from the memory we reserve for the GPU. 0 refused, was 17.
+   - The pink colours in iOS went away after the user set a wallpaper that works.
+2. **HEIC pictures are never decoded. One cause fixed, one open.**
+   - Most still wallpapers are HEIC files. Their tiles stay empty.
+   - The decoder is fine. The test in Settings (`userland/op2video/op2heictest.c`, 00:07 boot) got error -6662 from CMPhoto.
+   - The cause is `OP2Surface.cpp`. A picture kept in two planes has one record per plane. iOS 15 reads the first at
+     byte 0x60, and they are 0x78 bytes apart. We still wrote them in iOS 12's places: 0x50 and 0x6c.
+   - So iOS read the row length as the width, and refused the picture before it asked the decoder.
+   - The `planes` kernel (00:26 boot) fixes that. Error -6662 is gone, but now it is -12780, still before the decoder.
+   - Cause of -12780 (00:47 boot, logged call chain): `IOSurfaceCreateMachPort` gives no port, so the empty picture
+     cannot be sent to mediaserverd. Our kernel used iOS 12's call numbers 33/34; iOS 15 uses 34/35.
+   - This was tried on 9 December and taken out again, because the screen flickered. With the port calls working,
+     backboardd could open the panel's own surface 1, and our framebuffer ignores that one.
+   - `ports2` kernel (01:03 boot): 34/35 work and surface 1 is still refused. Calls 27 and 43 must stay refused too.
+   - Side effect: CoreAnimation now gets ports for app surfaces, and backboardd sends them to the panel as 3 separate
+     layers (`mask 0x7`, no GPU jobs). Our framebuffer shows one layer and copies it with the CPU: 35 ms, 28 fps.
+     Without a port CoreAnimation falls back to surface numbers and the GPU draws as usual.
+   - **The preview tiles in Stills load with the port calls** (17:16 boot, seen on a screenshot).
+   - Ports for every caller except CoreAnimation (`portsnoca` kernel, 17:39 boot) is the wrong way: the game's screen is
+     black. backboardd does not draw the game with the GPU either way (about 20 jobs in 5 s). Without ports only its empty
+     bottom layer arrives. The "55 fps" of the 00:47 boot was that black layer too.
+   - So: `op2caport=1` (ports for all). Open: show an app's surface without the 35 ms CPU copy.
+3. **A full-size wallpaper.** "Loading..." is fixed on the phone (17:55 boot, `libop2video-vtcpu-slot.dylib`): the
+   preview opens after about 20 s. It was plain dark red. Fixed (`scaler` kernel, 18:10 boot):
+   - iOS puts each 512x512 tile of the picture in place with the hardware scaler. Ours (`OP2Scaler.cpp`) ignored the
+     area asked for and stretched every tile over the whole picture. The last tile, 32x32 pixels of dark red, stayed.
+   - It now uses both areas, and refuses flips and areas outside a surface. Test on the Mac: `tools/scaler-test.sh`.
+   - Then the picture came in strips: in the place of tile 13 were parts of tiles 15, 14 and 13 (matched on the Mac).
+     Apple's own software decoder (VCPHEVC, in mediaserverd) makes the tiles. Our decoder is never asked for one.
+   - iOS wrote the next tiles over the surface it was still converting. It reuses a surface when `IOSurfaceIsInUse` says
+     no, and that reads byte 0x14 of the surface's state page. Our kernel never wrote it, so the answer was always no.
+   - **Fixed** (`usecount` kernel, 18:22 boot: four tile surfaces, whole picture). The count is written there. It goes down when a process lets go or
+     exits. `op2usecount=0` turns it off. Watch for: apps that stop drawing because a surface stays "in use".
+   - **The iOS 15 wallpaper is set for both screens**, with "Set Both" in Settings. iOS saved one picture for both
+     (`LockBackground.cpbitmap`). SpringBoard needed about 2 minutes of CPU time for it. It looks stuck meanwhile.
+   - The purple dock and the dark labels went away when it was set, and came back at the next start (18:43 boot).
+     iOS loads the wallpaper's colours from `Library/Caches/com.apple.springboard/WallpaperColorBoxesCache`. Both
+     files there hold magenta (`ff00ff`). Deleting them did not help (19:01 boot): iOS made the same values again.
+   - Open cause: at start, iOS reads its saved ASTC copy of the wallpaper (`MappedImageCache/Wallpaper`). The GPU shows
+     that file correctly; the colours computed from it on the CPU are magenta. `libate` returns magenta for bad blocks.
+   - Way round: `tools/colorboxes.py` computes the colours on the Mac from the original picture. On the phone since the
+     19:15 boot (`out/deploy-20261214-colorboxes`): white text, normal dock, readable App Library. Only good for this
+     wallpaper (1880, light and dark).
+   - The file names contain `/`: use `out/drafts/op2hfsw-slash.py`, with `|` for `/`.
+   - Old files: `kernel-backup/colorboxes-20261214`.
+   - The two previews in Settings > Wallpaper are still grey. That is something else: open.
+   - iOS converts the colours with a GPU compute job (`VTMTSComputeFunction`, in Settings and SpringBoard).
+   - The shader compiler does not get through that program: over 24 s in `ir3_ra` (17:39 boot). That is the "Loading...".
+   - Fix: iOS's own preference `com.apple.coremedia` `allowMetalTransferSession` = the string `false` converts on the CPU.
+     `libop2video` sets it. File `/private/var/tmp/op2vtgpu`: take it out again.
+   - `out/deploy-20261214-surfimg` imports rows of 1088 bytes. Its "writable" mark does not help this program yet.
+
+### SpriteKit games
+
+Flappy Bird (`out/flappybird`) is on the phone.
+
+1. **Crash at the first frame. Fixed** (`out/deploy-20261213-reflection`).
+   - SpriteKit makes its GPU programs with a call our driver did not have. It needs the names of each program's inputs.
+2. **Only a grey screen. Fixed** (`out/deploy-20261214-smallreads`, 00:26 boot).
+   - The game ran and drew, 7200 draws without an error, but every sprite was transparent.
+   - SpriteKit keeps each vertex colour as four bytes. Our driver read only whole 32-bit values there, so the colour was 0.
+3. **Colours at full strength: white or pure cyan. Fixed** (`out/deploy-20261214-no8bit`, 00:47 boot).
+   - The day sky came out white and the night sky pure cyan.
+   - Likely cause: the compiler widens 8-bit values in a way made for newer Adrenos. Now vertex shaders use 32 bits only.
+4. **Upside down, touches right. Fixed** (17:55 boot: upright on the screen).
+   - SpriteKit asks the texture `isFramebufferOnly` to know if it draws to the screen, and flips if not.
+   - Our driver did not answer that, so it was always no. Now it gives the value CoreAnimation set.
+5. **Standing still for 2 to 3 s, twice in 90 s** (user, 18:22 boot). Fix built, not on the phone yet
+   (`out/deploy-20261214-capoff`).
+   - Our debug capture read the frame back and wrote it to storage inside the commit. It did so every 40 s, in every app.
+   - It is off now. An empty file `/private/var/tmp/op2capture` turns it on.
+6. **A red X in place of the medal.** Our packaging: the game asks for `silver-medal` in its main folder, the other medals
+   come from `textures/`. `build.sh` now copies it. Not on the phone yet.
+   - 18:43 boot: both files are on the phone.
+   - 19:01 boot, `nodetach` (`out/snapshots/20261214-185229-nodetach`): the game runs at 47 to 58 fps, was 27.
+     Hottest 59 °C. The kernel tells CoreAnimation that the display
+     takes no app layers (`IOMFBMaxSrcPixels`), so the GPU draws games and the 35 ms copy goes. Off: `op2fb_nodetach=0`.
+   - Drafts, not applied, in `out/drafts`: `fastcopy`, `glitch` (show a copied frame before taking the next),
+     `mdpsmmu-probe` (can the panel read app memory), `greyprev` (log line for the grey previews).
+7. **Visual glitches while playing** (user, 18:22 boot). Open, not understood.
+   - `usecount` is the newest kernel change. `op2usecount=0` turns it off for a comparison.
+   - A frame takes 35 ms to copy. Only about 95 of 121 frames reach the panel (KICK60 against FB PERF), so motion jerks.
+- Depth and stencil buffers (pixel format 260): on the phone since the 19:30 boot (`out/deploy-20261214-depth`), and they
+  work. Off: `op2depth=0`. SpriteKit and widgets (`chronod`, RenderBox) ask for them. Flappy Bird not tried with them yet.
+- **Black widgets. Fixed** (19:46 boot, `out/deploy-20261214-constalign`: the Calendar widget draws).
+  - The GPU rounds the address of a constant block down to a multiple of 16, and RenderBox uses offsets of 36 and 72.
+    It read depth 1.0 (0.5 on screen) where 3.0 (0.75) was meant.
+  - `tools/mesa-op2/fd4-const-align.patch` sends such a block inside the command stream.
+  - The Maps widget shows only its background colour. Not known yet if it just misses a network.
+- `assetsd` crashes at start: it is refused access to the photos (`requires TCCPhotosService access`).
 
 ### Not measured yet
 
@@ -113,6 +229,7 @@ about 90 % of the time in Effects. The GPU is only about half busy.
 | `op2sha2=0` | SHA-256 in plain C again | on |
 | `op2homeearly=0` | Home button only from 150 s, as before | on |
 | `op2wakeearly=0` | Do not hold the early wake press | on |
+| `op2tick60=1` | Frame ticks from a fixed clock, 16.67 ms apart | off |
 | `op2kick60=0` | Frames 33.4 ms apart, as before | on |
 | `op2fb_release=0` | A page counts as free as soon as it is shown | on |
 | `op2gpuload=0` | No GPU load lines in the log | on |
@@ -128,7 +245,10 @@ Each folder holds the two files for the phone. To go back, write the files of an
 | `out/deploy-20261209-layers` | The driver of 9 December | 28–34 fps |
 | `out/deploy-20261213-cpufix` | Less CPU work per draw | 44–50 fps |
 | `out/deploy-20261213-fdjobs` | Fewer GPU jobs | 52 fps |
-| `out/deploy-20261213-fcmemo` | Saved shaders load faster, counters fixed | no results yet |
+| `out/deploy-20261213-fcmemo` | Saved shaders load faster, counters fixed | Saved shaders mostly 1–13 ms, was 125–145 ms |
+| `out/deploy-20261214-capoff` | Debug capture off | No more stops of 2 to 3 s expected, not confirmed by a player |
+| `out/deploy-20261214-depth` | Depth and stencil buffers | They work |
+| `out/deploy-20261214-constalign` | Constant blocks at any offset. `op2mtl.dylib` only | Widgets draw |
 
 | File | Goes to |
 |---|---|
@@ -281,6 +401,14 @@ list its settings. The `fcmemo` build reads it once for each shader function.
 - **Wake-up:** on the 19:07 boot, iOS turned the display off at 127 s and nothing woke it. The wake press is now kept
   until the Home button service is ready.
 
+### What the remaining GPU jobs are
+
+Measured on the 20:37 boot, in Effects:
+
+- 10 jobs a frame: 9 drawing passes that iOS asks for, and 1 to finish the frame.
+- About 22 read-backs a frame, and none of them ends a job any more.
+- So there is nothing left to gain from read-backs.
+
 ---
 
 ## 7. Ideas from other projects
@@ -355,6 +483,19 @@ The logs are `logs/usb-20261213-<time>.log`. They are not in the repository.
 | 19:42 | Early wake-up, `cpufix` driver | 48 fps average |
 | 19:55 | Hardware SHA-256 | About 47 fps, no gain |
 | 20:21 | `fdjobs` driver | 52 fps average |
+| 20:37 | `fcmemo` driver | Mostly 55–57 fps, but a lighter Effects scene than before |
+| 20:45 | Ticks from a fixed clock | Ticks exact, but Effects about 54 fps, was 56 |
+| 23:34 | `poolfall` kernel, Flappy Bird added | No lock screen in 240 s: iOS was rebuilding its app list (`lsd` 61 s of CPU) |
+| 23:40 | The same, 480 s | Lock screen at 112 s. No refused previews. Flappy Bird crashes at its first frame |
+| 00:07 | The same, with `reflection` and the HEIC test | Lock screen at 81 s. HEIC error -6662. Flappy Bird runs, grey screen. GPU check: one hang (`scenekit.gles2.snapshot`) |
+| 00:26 | `planes` kernel, `smallreads` driver | Lock screen at 83 s. HEIC error is now -12780. Flappy Bird draws, colours at full strength |
+| 00:47 | Same kernel, `no8bit` driver | Flappy Bird's colours right. Cause of -12780 found. Max 60 °C |
+| 01:03 | `ports2` kernel | No flicker seen in the log, but Flappy Bird at 28 fps: direct layers. Max 61 °C |
+| 17:16 | `remote` kernel (it still had the `ports2` surface code, see below) | Remote control works. Stills tiles load. Flappy Bird 28 fps |
+| 17:39 | `portsnoca` kernel, `surfimg` drivers | Lock screen at 97 s. Game upright in its buffer, but the screen is black. Wallpaper: compiler stuck |
+| 17:55 | `caport` (same kernel, `op2caport=1`), colour conversion on the CPU | UI at 92 s. Stills: 9 of 9 tiles. Wallpaper preview opens, plain dark red. Flappy Bird upright on the screen, 27 fps. Max 55 C |
+| 18:10 | `scaler` kernel | UI at 89 s. Wallpaper preview has the real colours, in strips. Not set. Flappy Bird upright, 27 fps. Max 58 C |
+| 18:22 | `usecount` kernel | UI at 89 s. iOS 15 wallpaper whole and set. The user saw glitches, two short freezes and a red X in the game. Flappy Bird 27 fps. Max 57 C |
 
 The averages use slightly different parts of each Effects run, so differences of 1–3 fps mean little. That is why the
 19:55 boot is "about 47" here and 45 in the comparison with 20:21.

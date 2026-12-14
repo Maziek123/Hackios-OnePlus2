@@ -1,6 +1,6 @@
 # iOS 15 port: milestones, based on Veerhooda's iOS 12 order (2026-12-01)
 
-The iOS 12 port went through these steps (docs/OP2_KERNEL_CHANGES.md and docs/milestone-*.md on `main`). Same order
+The iOS 12 port went through these steps (docs/OP2_KERNEL_CHANGES.md, and the milestone reports on `main` and `oldios15`). Same order
 here, with exit criteria that cannot be met by a scripted user (docs/AUDIT-2026-11-11.md: earlier "verified" claims
 were partly driven by one, so only the ORDER is reused, not the old "verified" statements).
 Target: xnu-8020.140.41 (iOS 15.4 era) + an iOS 15 root for iPhone 6s Plus (N66, A9, ARMv8.0 arm64 slice, no PAC).

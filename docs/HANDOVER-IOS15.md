@@ -1,21 +1,30 @@
-# Handover: iOS 15 on the OnePlus 2 (branch `ios15`), state 2026-12-05 evening
+# Handover: iOS 15 on the OnePlus 2
 
-Everything a person or an agent needs to pick this up: what works, how a round works, every tool, the rules, the
-measured results, what failed and why, and what is next. Short README: [../README.md](../README.md). Plans:
-[IOS15-PLAN.md](IOS15-PLAN.md), [IOS15-MILESTONES.md](IOS15-MILESTONES.md), [IOS15-I9-PLAN.md](IOS15-I9-PLAN.md).
-The older iOS 12 handover, [HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md), was written by an earlier agent
-and has some wrong claims; section 11 here lists what from it still holds.
+State of 14 December 2026, branch `ios15`. For a person or an agent who picks this up.
+
+| Read | For |
+|---|---|
+| This file | State, rules, test rounds, tools, results of every boot, lessons, next steps |
+| [ARCTURUS-PORT.md](ARCTURUS-PORT.md) | Speed, graphics problems and their fixes, the boot settings, the driver builds |
+| [SETUP.md](SETUP.md) | Building and installing from nothing |
+
+The branch `oldios15` holds this branch as it was before the clean-up of 14 December 2026.
 
 ---
 
-## 1. One-paragraph state
+## 1. State
 
-iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on a OnePlus 2 through xnu-8020.140.41. It boots to Setup
-Assistant's welcome screen in under 2 minutes on a freshly flashed userdata (2026-12-05), 2 A53 cores at 1536 MHz
-with a 70 °C thermal cap, touch works, CoreAnimation draws in software at 1080×1920 at ~20–26 fps. The Adreno 430
-kernel driver is ported and passes its self-tests (G0 fences, hang recovery, G1 blits). The first `metal=2` boot
-loads OP2Metal and Mesa (`op2mtl`) in backboardd, but iOS 15's Metal framework crashes inside
-`MTLPipelineDescriptions` on our device object: that is the current work item (section 8).
+iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock screen after about 90 s.
+
+| Area | State |
+|---|---|
+| Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps |
+| Games | Flappy Bird at 47 to 58 fps. Whether its glitches and freezes are gone has not been checked by a player yet |
+| Input | Touch, Home strip at the bottom centre, and remote control over USB |
+| CPU | 3 of the 4 small cores at 768 MHz. Peaks of 50 to 60 °C |
+| Wallpapers | HEIC wallpapers open and can be set |
+| Widgets | The Calendar widget draws since the 19:46 boot. Maps shows only its background |
+| Missing | Wi-Fi, Bluetooth, mobile network, sound, camera, clock chip. iOS starts at 13 November 2026 |
 
 ---
 
@@ -30,13 +39,13 @@ loads OP2Metal and Mesa (`op2mtl`) in backboardd, but iOS 15's Metal framework c
   * The recovery cookie (BCB) armed before every boot (boot-daily.sh does it) so every reset lands in TWRP.
     Exception allowed: RAM-booting a TWRP image for the OnePlus 2 (`fastboot boot <twrp>.img`) to get back to TWRP
     and re-arm the cookie.
-  * Every image has `op2_deadline` (default 300 s; 30 min for long runs when asked). The hardware watchdog strands
+  * Every image has `op2_deadline` (300 s by default, 480 s when a boot needs more). The hardware watchdog strands
     the phone; the software deadline is the way out.
   * No CPU voltage beyond the stock values in `op2_cpu_boost` (APC0 1.145 V TURBO). Above 70 °C the CPU must stay
     below 800 MHz (the thermal thread does it).
   * Back up a kernel file before editing it (`kernel-backup/<change>/pre/`). Keep driver behaviour and hardware
     values as on iOS 12 unless there is a reason; new hardware writes need the user's OK.
-  * Kernel-only fixes are preferred; userdata writes are small and in place (`tools/op2hfsw.py`, `tools/op2hfs.py`),
+  * Kernel-only fixes are preferred; userdata writes are small and in place (`tools/op2hfsw.py`),
     never bulk rewrites (eMMC wear).
   * Commit only when the user says so, in groups with descriptive messages; push only on "push". Check for private
     data (serials, emails, Wi-Fi names, MACs, home paths) before pushing.
@@ -47,35 +56,50 @@ loads OP2Metal and Mesa (`op2mtl`) in backboardd, but iOS 15's Metal framework c
 
 ## 3. A test round
 
+The phone is in TWRP. Boot settings are chosen with `setup.sh`:
+
 ```bash
-bash tools/build-ios15.sh MSM8994                       # kernel (check rc and logs/build-ios15-msm8994.log)
-set -o pipefail
-KFLAGS="-v debug=0x8 serial=3 startup_debug=1" CPUS=2 DEADLINE=300 \
-EXTRA="rd=emmcroot0 emmcroot=userdata emmcrw=1 rootrw=1 op2psnap1=180 op2psnap=60 op2dispsize=1 op2vsync_us=16667 op2noexec=callservicesd,corespeechd" \
-  bash tools/build-ios15-i2.sh --no-xnu                 # boot image out/xnu-boot.img
-bash tools/snapshot.sh <label> "what changed"           # out/snapshots/<time>-<label>/
-SERIAL=<serial> bash tools/boot-daily.sh                # phone in TWRP: BCB cookie + fastboot boot
-# wait for the deadline: the phone comes back to TWRP (adb devices shows "recovery")
-SERIAL=<serial> bash tools/pull-log.sh                  # logs/daily-<time>.log
+./setup.sh --full-build --no-boot --yes --cpus 3 --deadline 480 --no-xfer --metal 3 --no-startup-debug \
+  --psnap default --psnap1 default --extra "gpu_wc=6 op2remote=1 op2caport=1"
 ```
 
-The baseline above is the best stable setup ("reverted-to-kprof"): full 1080p, copy path, double buffering,
-kprintf spam off (KFLAGS), kernel profiler on.
+That is the setup in use on 14 December. Leave out `--full-build` when the kernel source did not change. Then:
 
-Gotchas, all hit at least once:
-* **Check the image build's exit code.** `build-ios15-i2.sh` refuses a cmdline of 250 bytes or more and leaves the
-  old image in place; booting then tests the previous kernel. Verify the boot-args inside the image
-  (`strings out/xnu-boot.img | grep -- "-v debug="`) and that the image is newer than the kernel.
-* `pull-log.sh` defaults to an old serial: always pass `SERIAL=`.
-* adb sometimes loses the phone (`adb devices` empty while the USB device is there): `adb kill-server; adb start-server`.
-  If the Mac sees no USB device at all after a forced reset, replug the cable. **Do not reboot TWRP to fix it:
-  that wipes the ramoops log** of the boot you wanted.
-* The log is the ramoops console, ~260 KB: early-boot lines are gone by the end of a 5-minute run. Drivers that log
-  at start-up need a replay (OP2GPU prints its start-up log again at 150 s: `OP2 GPU REPLAY:`). There are no
-  kept-log record zones on iOS 15.
-* `IOLog`/`printf` with interrupts disabled panics xnu-8020 ("Console I/O from interrupt-disabled context"); use
-  `kprintf` there (secondary-CPU start, idle paths).
-* A manual power-button reset sometimes loses the log too.
+```bash
+bash tools/snapshot.sh <label> "what changed"
+SERIAL=<serial> bash tools/boot-daily.sh
+# after the time limit the phone is back in TWRP:
+SERIAL=<serial> bash tools/pull-log.sh
+```
+
+**Watch and control it while it runs.** Start this on the Mac about 40 s after the boot command:
+
+```bash
+python3 tools/op2remote.py record logs/usb.log 620
+```
+
+From a second window: `python3 tools/op2remote.py send 'home; wait 4; shot'`.
+
+- The screen is ready when the log says `late Home press (backboardd`, after about 93 s.
+- Only one program can read the USB port. Stop the recorder before using `screen`.
+- Lines with `REPLAY` are old start-up lines printed again.
+
+**Replace a file on the phone** (phone in TWRP). Always replay first, and read back what was written:
+
+```bash
+python3 tools/op2hfsw.py --adb <serial> replay
+python3 tools/op2hfsw.py --adb <serial> write /usr/local/lib/op2mtl.dylib 0 <file>
+```
+
+### Traps
+
+- **One kernel change per boot.** When a boot gets worse, go back to the last good image first.
+- **The command line must stay under 250 bytes.** The build refuses more and leaves the old image in place.
+- **`cp -p` keeps old dates**, so `make` skips a file that was put back. `touch` it.
+- **A new driver build starts with an empty shader cache** and is slow in its first boot. Judge speed on the second.
+- **Do not reboot TWRP** before the log is saved: that wipes it. When adb loses the phone: `adb kill-server`, `adb start-server`.
+- **The log in memory holds about 260 KB.** Early lines are gone after some minutes; the USB log has them.
+- **`IOLog` and `printf` with interrupts off panic xnu-8020.** Use `kprintf` there.
 
 ### Reading a log
 
@@ -101,18 +125,30 @@ Gotchas, all hit at least once:
 
 | Tool | What it does |
 |---|---|
-| `tools/build-ios15.sh MSM8994` | builds xnu-8020 (needs Xcode 13.4.1 and its iPhoneOS 15.5 SDK; the path is set in the build scripts / `tools/env.sh`) |
-| `tools/build-ios15-i2.sh --no-xnu` | boot image; env `CPUS=`, `DEADLINE=`, `EXTRA=`, `KFLAGS=` |
-| `tools/boot-daily.sh` / `tools/pull-log.sh` | boot from TWRP / save the log (pass `SERIAL=`) |
-| `tools/snapshot.sh <label> "text"` | saves boot image, kernel, cmdline, NOTE.txt, source.patch, new-files.tar.gz to `out/snapshots/` (gitignored, ~30 MB each) |
-| `tools/mkop2root15.py` (sudo) | builds `out/ios15-userdata.dmg` from Apple's iOS 15.6 IPSW for the iPhone 6s Plus (`iPhone_5.5_15.6_19G71_Restore.ipsw`; give its path as the first argument) (owners, tweaks, silent audio, Accessibility prefs, GPU slots) |
-| `tools/op2hfsw.py` | adds folders/files to the phone's HFSX volume in place (journal replay as xnu, catalog insert with splits, bitmap, both volume headers, block backups, `undo`); `--image` for copies, `--adb` for the phone, `--dry-run`. Tested on image copies only so far |
-| `tools/op2hfs.py` | reads/overwrites same-size files in place; **its catalog block is hard-coded for the iOS 12 volume (23601)**. For the iOS 15 volume set `CAT_START` to the catalog fork's first block from the volume header (`op2hfsw.py info` prints the volume; the header is at byte 1024: catalog fork at +0x110, first extent at +0x120), or teach it to read the header as op2hfsw does. Its per-block writes are slow: for a contiguous file write the extent with one `dd` (section 8) |
-| `tools/mkadt.py` | the device tree (includes `mac-address-wifi0/bluetooth0` in /chosen, which iOS 15's migration needs) |
-| `tools/mesa-ios15.sh` | Mesa 25.0.7 + hakios's AIR front end + our patches for iOS 15 → `out/mesa-ios15/out/op2mtl.dylib` (needs `reference/hakios-xnu-kernel` and `tools/mesa-host.sh`'s venv) |
-| `userland/OP2Metal/build-ios15.sh` | OP2Metal.bundle for iOS 15 → `out/op2metal-ios15/` |
-| `tools/camgrab/grab.sh` | the phone's screen through an iPhone camera app on the Mac (below) |
-| `tools/dsc15/` | iOS 15 shared-cache readers: address → image/function, disassembly ([tools/dsc15/README.md](../tools/dsc15/README.md)) |
+| `setup.sh` | Choose boot settings, build the image, boot it. `--help` lists everything |
+| `tools/boot-daily.sh`, `tools/pull-log.sh` | Boot from TWRP, save the log |
+| `tools/snapshot.sh` | Keeps the tested image with its source changes |
+| `tools/op2remote.py` | Log, taps, swipes, Home and screenshots over USB (boot setting `op2remote=1`) |
+| `tools/op2watch.py` | Watches the live log and names problems |
+| `tools/op2hfsw.py` | Reads and writes files on the phone's iOS volume, with backups and `undo` |
+| `tools/build-ios15.sh`, `tools/build-ios15-i2.sh` | The kernel, the boot image. `setup.sh` calls both |
+| `tools/mesa-ios15.sh` | `op2mtl.dylib`: Mesa with our patches from `tools/mesa-op2/` |
+| `userland/OP2Metal/build-ios15.sh` | The Metal driver bundle |
+| `userland/op2video/build.sh` | The video and HEIC decoder |
+| `tools/mkop2root15.py` | Makes the iOS volume from Apple's IPSW |
+| `tools/mkadt.py` | The device tree XNU gets |
+| `tools/colorboxes.py` | Computes a wallpaper's colours on the Mac, see ARCTURUS-PORT.md |
+| `tools/op2cap-pull.sh` | Fetches captured GPU frames |
+| `tools/scaler-test.sh` | Tests the picture scaler on the Mac |
+| `tools/op2applist.py`, `tools/op2hfsgrow.py` | Lists installed apps; makes the iOS volume larger. **The second has never been run on the phone** |
+| `tools/dsc15/` | Reads iOS 15's shared library cache ([README](../tools/dsc15/README.md)) |
+| `tools/prof/` | Turns profiler lines into function names |
+| `tools/camgrab/` | Films the screen with an iPhone, see below |
+
+**iOS 12 only. Do not run these on this branch:** `tools/round.sh`, `tools/rootfs-journal.sh` (it would overwrite iOS 15),
+`tools/build-daily.sh`, `tools/build-xnu.sh`, `tools/mkop2root.py`, `tools/rootfs_*.py`.
+
+`tools/round.sh` must stay in the folder all the same: `tools/env.sh` finds the repository by it.
 
 ### Camera (camgrab)
 
@@ -136,16 +172,16 @@ Gotchas, all hit at least once:
 |---|---|---|
 | Display | `iokit/Kernel/arm/OP2Framebuffer.cpp`, `OP2Surface.cpp/.h`, `OP2Scaler.cpp` | iOS 15 swap record (792 bytes, id at 0x50), vsync with interval, `op2dispsize=1` (1080×1920), SwapCancel/SwapWait, copy path + double buffering, TE tear check, WLED backlight (`op2bl`), display-sleep answered with a Home press (`op2nosleep`), per-minute TL line |
 | Input | `OP2I2C.cpp`, `OP2Digitizer.cpp`, `OP2Buttons.cpp` | touch works; Home service (published from 150 s; earlier presses held); virtual Home strip; chin key polled but its line stays latched |
-| CPU | `OP2Framebuffer.cpp` (thermal, boost, governor), `bsd/dev/op2_rpm.c`, `osfmk/arm64/start.s`, `osfmk/arm/arm_init.c`, `pexpert/arm/pe_identify_machine.c`, `OP2CPU.cpp` | 2 cores (`cpus=2`), 1536 MHz busy / 768 idle, thermal cap 70 °C, cutoff 90 °C |
+| CPU | `OP2Framebuffer.cpp` (thermal, boost, governor), `bsd/dev/op2_rpm.c`, `osfmk/arm64/start.s`, `osfmk/arm/arm_init.c`, `pexpert/arm/pe_identify_machine.c`, `OP2CPU.cpp` | Up to 4 cores (`cpus=`), 768 MHz; the 1536 MHz step is off by default; thermal cap 70 °C, cutoff 90 °C |
 | Storage | `bsd/dev/op2_emmc.c`, `bsd/op2_hfs/` | journaled HFS+, Apple owners kept; writes are single-block PIO (a profiler hot spot) |
 | iOS compatibility | `bsd/kern/op2_amfi.c` (sandbox call 4), `osfmk/kern/work_interval.c`, `osfmk/ipc/ipc_kmsg.c` | widget containers, CA_CLIENT work interval soft-fail, mediaserverd 'aiav' rewrite |
-| GPU | `iokit/Kernel/arm/OP2GPU.cpp`, `op2_a430_fw.h` | G0 + G1 pass; `metal>=1` publishes the accelerator naming OP2Metal |
+| GPU | `iokit/Kernel/arm/OP2GPU.cpp`, `op2_a430_fw.h` | Draws the whole UI and apps with `metal=3` |
 | Diagnostics | `osfmk/kern/op2_psnap.c`, `op2_prof.c`, `bsd/kern/op2_sectrace.c`, `iokit/Kernel/IOUserClient.cpp` (`op2iolog`), `bsd/kern/kern_exec.c` (`op2noexec`) | see section 3 |
 
 Userdata (flashed 2026-12-05 from `tools/mkop2root15.py`): Accessibility prefs (AssistiveTouch off, Reduce
 Transparency on), `OP2NullAudio.driver`, VirtualAudio parked in `HAL.op2-off`, GPU slots:
 `/System/Library/Extensions/OP2Metal.bundle/OP2Metal` (2 MiB) and `/usr/local/lib/op2mtl.dylib` (24 MiB), each one
-contiguous extent; resolve where they are with op2hfs/op2hfsw on your volume. The volume is journaled and usually
+contiguous extent; `op2hfsw.py` writes into them. The volume is journaled and usually
 holds unreplayed transactions after a deadline reset (op2hfsw replays them first; plain data overwrites are safe).
 
 ---
@@ -338,6 +374,8 @@ the boot progress screen), or one buffer drawn while shown (9 December 20:32 and
 
 ## 7. What was learned (do not repeat)
 
+From the first days, when the CPU drew the screen. What the GPU work taught is in [ARCTURUS-PORT.md](ARCTURUS-PORT.md).
+
 * **The UI's frame rate is limited by software drawing:** one CoreAnimation render thread in backboardd uses a full
   A53 core (~40 ms per 1080×1920 frame), plus ~18–24 ms per present for the 8 MB copy into the write-combined panel
   buffer (memory write bandwidth ~480 MB/s). More cores do not help that thread. 60 fps needs the GPU.
@@ -364,66 +402,32 @@ the boot progress screen), or one buffer drawn while shown (9 December 20:32 and
   in the per-CPU paths.
 * The Iriun camera's exposure only rises; the TWRP brightness setting does not survive the bootloader; the kernel
   WLED write is unverified (string 0 read 0).
+* **Read what iOS asks before guessing.** Most missing features were one unanswered or wrongly numbered call. iOS 15 changed
+  numbers and layouts against iOS 12: swap record 792 bytes with its id at 0x50, `IOSurfaceCreateMachPort` 34/35 (was 33/34),
+  plane records at 0x60 and 0x78 bytes apart.
+* **The display copy needs `AppleM2ScalerCSCDriver`.** Without it CoreAnimation drew each frame and threw it away.
+* **`op2noexec=mediaserverd` or `CommCenter` blocks SpringBoard's main thread.** Never refuse those two.
+* **Apple's xnu-8020 release has holes** (headers, PPL and counter code, exports). Our fixes are in their own commits. No
+  `corecrypto.kext` either: SHA-256 and random numbers use xnu's own code, the other ciphers are guarded, not working.
 
 ---
 
-## 8. Next steps, in order
+## 8. Next steps
 
-1. **GPU userland on iOS 15 (current).** `metal=2`: backboardd loads
-   OP2Metal, creates `OP2MetalDevice`, makes a command queue, then crashes 28 times. The faulting frame is in Apple's
-   Metal: `allocate_shared<MTLPipelineDescriptions>(device)` (Metal+0x82d68), called by
-   `MTLPipelineLibraryBuilder::newLibraryWithFile` (Metal+0x29ae8) from `CA::OGL::new_metal_context`
-   (QuartzCore+0x1dcbf4). (OP2Metal+0xb3f0 in its report is its own crash handler.) iOS 15's Metal reads our device as
-   an Apple `_MTLDevice` (C++ / ivar layout, pipeline-library support) that iOS 12's never did. Next: disassemble
-   Metal+0x82d3c onwards (`tools/dsc15`) to see which field or selector it uses, then give OP2MetalDevice what it
-   needs (or make it a real `_MTLDevice` subclass), rebuild (`userland/OP2Metal/build-ios15.sh`), write it into its
-   slot (one `dd`, as below) and boot `metal=2` again.
-   *Writing a slot fast:* resolve the file's extent (op2hfs with your volume's catalog start), check it is one extent of the
-   expected size, pad the new file to whole 4 KiB blocks, `adb push`, `dd of=/dev/block/bootdevice/by-name/userdata
-   bs=4096 seek=<start> conv=notrunc`, then read the blocks back and compare sha256. The file size stays the same, so
-   no metadata changes.
-   **Update 2026-12-05 20:20:** fixed. OP2Metal now answers `newPipelineLibraryWithFilePath:error:` with nil
-   (QuartzCore then builds its pipelines itself). Result (`metal=2`, log daily-20261205-202017): no backboardd
-   crash, "GPU rendering through op2mtl (FD430)", but only 28 of 100 pipelines build and 0–13 frames a minute
-   reach the panel (not yet at the welcome screen). Failures, all in `userland/op2mtl/op2mtl.c`:
-   * 54× `attribute N out of range`: the index is fine (< 16), so the AIR front end's `driver_location` is
-     ≥ PIPE_MAX_ATTRIBS for some attributes of iOS 15's shaders (`downsample_blur_vert_lph`, `std_vert0_lph`;
-     e.g. attributes 0 and 3 only). Check what the front end sets for iOS 15's AIR (newer metallib).
-   * 18× colour formats 550, 551, 554 and 4× texture format 43 missing from `pixel_format()`: find what these
-     iOS 15 MTLPixelFormat values are (Metal headers of the 15.5 SDK) and map them (XR formats → 8-bit BGRA
-     storage is an acceptable first step).
-   * Blit `copyFromTexture:…` and `generateMipmapsForTexture:` are unimplemented in OP2Metal.
-   op2mtl.c is built into op2mtl.dylib by `tools/mesa-ios15.sh`; write it into its 24 MiB slot as above.
-   **Update 2026-12-05 21:55 (later boots, table rows 20:56–21:48).** Those op2mtl failures are fixed (unused
-   attributes have `driver_location == ~0u` and are now skipped; formats 43 and 550–555 mapped, XR → 8-bit BGRA): all
-   43 pipelines build, no backboardd crash. Then:
-   * **iOS system sleep** at ~295 s panicked the kernel (`IOCPU.cpp:270 cpu_number() == master_cpu`, sleep ran on
-     CPU 1). Fixed in the kernel as on `main`: `IOPMrootDomain.cpp` refuses system sleep on MSM8994
-     (`gSleepDisabledFlag = 1`; boot-arg `syssleep=1` restores it). 300 s boots never reached that point.
-   * **Shader compiling takes ~4 minutes** (Mesa's ir3 compile queue, `create_initial_variants_async`, one thread at
-     full CPU until ~210 s; found with OP2Metal's periodic stack samples, symbolized with `nm` on
-     `out/mesa-ios15/build/src/gallium/drivers/freedreno/op2mtl.dylib`). After that the GPU renders at ~29 fps
-     (1743 presents in min 5, 16 draws/frame, 0.3 ms GPU per commit). Next: Mesa's shader disk cache (off:
-     `-Dshader-cache=disabled` in `tools/mesa-ios15.sh`, and our patch returns early in `ir3_disk_cache_init` on
-     Apple because there is no build id; the dylib's LC_UUID can stand in).
-   * **GPU frames were read as empty** and the screen kept the Apple logo and bar: `op2_fb_sample_nz_fast` (the
-     per-present "anything drawn?" check in OP2Framebuffer.cpp) read the surface through the cached mapping before
-     the copy's clean+invalidate, so it saw stale zeros and "preserved" the boot splash. Fixed: it cleans+invalidates
-     each sampled line first when `metal>=2`. **First boot with this fix: 21:52, result pending at the time of
-     writing.**
-   * No inherited Apple command-buffer method is called (OP2Metal's inherited-method trace: only device capability
-     queries), so nothing hidden in Apple's base classes holds frames back.
-   * Frames stopped after min 6 in the 21:48 boot (counter flat at 2256): check after the fix above; it may be the
-     display-sleep Home press or the empty-frame path.
-   The code for all of this is in `todo/` (not yet committed, see `todo/README.md`).
-2. **GPU core clock reads 0 MHz** (`measureCoreMHz`): the RBBM perf counter is probably not enabled; fix before
-   quoting GPU performance.
-3. **Display-sleep answer without the Home press side effect** (grey welcome screen, freeze after the 2nd press):
-   keep iOS from requesting sleep, or find an input that only wakes.
-4. **Panel timing for 60 Hz:** kick on the MDP's "transfer done" (ping-pong done) instead of a fixed 33.4 ms; then
-   triple buffering becomes safe.
-5. **eMMC multi-block writes** (CMD25, DMA) to take logd's cost out of the kernel.
-6. 4 cores (`cpus=4`, untested on iOS 15), the chin key (needs the TrustZone side), Wi-Fi/Bluetooth/RTC from `main`.
+The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.md).
+
+1. **Maps widget.** Empty, with only its background colour. Find out if it only misses a network and a location.
+2. **Flappy Bird.** Have a person play a few rounds: glitches, freezes, the red X in place of the medal.
+3. **App Library.** Black background instead of a blurred one, and a reddish strip at the bottom. Check first whether the
+   black is simply iOS's "Reduce Transparency" setting, which our install turns on.
+4. **Wallpaper colours.** iOS computes magenta from its saved copy of the wallpaper. `tools/colorboxes.py` is a way round for
+   one wallpaper only. The two previews in Settings are grey, which is a separate problem.
+5. **`assetsd` crashes at start**: it is refused access to the photos.
+6. **Steady 60 fps.** One backboardd thread limits it. See "The 57 fps ceiling".
+7. **`VTMTSComputeFunction`** keeps the shader compiler busy for over 24 s. Switched off through a preference for now.
+8. **Storage writes** go one block at a time. Multi-block writes would save kernel time.
+9. **From `main`:** Wi-Fi, the clock chip, Bluetooth. [IOS15-DRIVERS.md](IOS15-DRIVERS.md) lists what each needs.
+10. **The phone's Home key.** Its line stays latched; only TrustZone can clear it.
 
 ---
 
@@ -436,22 +440,17 @@ Rename a folder with `-BAD` when that change made things worse. To go back to on
 `fastboot boot <folder>/xnu-boot.img` (or copy it to `out/xnu-boot.img` and use boot-daily.sh); to rebuild one, apply
 its `source.patch` to the commit named in `NOTE.txt` and unpack `new-files.tar.gz`.
 
-The boots in section 6 map to these states: kprintf spam off (best stable software run), kernel profiler (the state
-the source was reverted to after the low-resolution and triple-buffer experiments), GPU driver with log replay (G0/G1
-pass), first `metal=2`. The bad ones were the Power-button wake and triple buffering.
-
 ---
 
 ## 10. Repository and branches
 
-* `ios15` (this branch): pushed to GitHub, including OP2GPU's log replay, `tools/mesa-ios15.sh`, `tools/dsc15/` and
-  this handover. The GPU and sleep work of the evening of 2026-12-05 is not committed yet: it is in `todo/` (changed
-  files, a patch against the last commit and the kernel-backup copies).
-* `main`: the iOS 12 port; README tidied 2026-12-05 (Wi-Fi in `docs/WIFI.md`, Bluetooth/RTC in
-  `docs/BLUETOOTH-AND-RTC.md`).
-* Not in git: `logs/` (logs, camera recordings and frames), `out/` build output, snapshots and userdata images,
-  `reference/` (the hakios checkout, see the README's credits), Apple's IPSW and a TWRP image (get your own).
-* `.gitignore` covers snapshots, userdata image copies, test images, camera binaries and `.DS_Store`.
+| Branch | What it is |
+|---|---|
+| `ios15` | This port |
+| `oldios15` | `ios15` before the clean-up: old plans, milestone reports, iOS 12 scripts |
+| `main` | The iOS 12 port, with Wi-Fi (its `WIFI.md`) and the clock (its `BLUETOOTH-AND-RTC.md`) |
+
+Not in git: `logs/`, `reference/` (the hakios checkout), `backup/`, Wi-Fi firmware, most of `out/`, and Apple's files.
 
 ---
 
@@ -485,5 +484,5 @@ lists its wrong and outdated claims. These parts still apply to iOS 15:
   limits on daemons.
 
 Not to take from it: the SpringBoard and shared-cache binary patches, the 1242×2208 display path and downsampler,
-`metal=0` as the goal, the iOS 12 build commands (`build-xnu.sh`, `mkop2root.py`, `run-phase8.py`) and its
+`metal=0` as the goal, the iOS 12 build commands (`build-xnu.sh`, `mkop2root.py`) and its
 "verified" figures.

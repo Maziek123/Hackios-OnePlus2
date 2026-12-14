@@ -1,21 +1,37 @@
-# Docs index
+# Documents
 
-Start here, in this order. Everything is written so you can follow it without
-already knowing the project; dated milestone files are history (kept as-is),
-everything else describes the current tree.
+## Start here
 
 | Read | Why |
 |---|---|
-| `docs/SETUP.md` | Replicate the project: host requirements, where every file lives, build order, the boot loop, per-stage checks |
-| `CLAUDE.md` (repo root) | Safety rules + current state in one page |
-| `docs/NEXT-PLAN.md` | What to work on next, in priority order |
-| `docs/USB-CONSOLE-PLAN.md` | USB serial → shell → Ethernet → SSH: design, findings, what works |
-| `docs/GPU-PLAN.md` | GPU bring-up (Metal on Adreno 430): history and next steps |
-| `docs/HOW-IT-BOOTS.md` | How the phone goes from TWRP to SpringBoard |
-| `docs/RESTORE.md` | How to recover the phone to a known state |
-| `docs/FOUNDATION-BENCH.md` | Measured performance baseline (CPU, memory, storage) |
-| `docs/PEER-FINDINGS.md` | What sibling iOS-on-Android projects learned |
-| `docs/FABLE-REVIEW.md` | The GPU deep-review (long; only if you work on the GPU) |
-| `docs/OP2_KERNEL_CHANGES.md` | What we changed in XNU and why |
-| `docs/milestone-*.md` | Dated verification records, oldest first (history, not guides) |
+| [HANDOVER-IOS15.md](HANDOVER-IOS15.md) | The current state, the rules, every tool, and what is next |
+| [SETUP.md](SETUP.md) | Build and boot it yourself |
+| [ARCTURUS-PORT.md](ARCTURUS-PORT.md) | The speed work, the graphics problems and their fixes, and the settings to turn each one off |
 
+## For one subject
+
+| Read | Why |
+|---|---|
+| [IOS15-MILESTONES.md](IOS15-MILESTONES.md) | The order of the port, and what is still to come |
+| [IOS15-DRIVERS.md](IOS15-DRIVERS.md) | What can be carried over from the iOS 12 port (Wi-Fi, clock) |
+| [HOW-IT-BOOTS.md](HOW-IT-BOOTS.md) | From Qualcomm's bootloader to XNU. Written for iOS 12; the shim is the same |
+| [USB-CONSOLE-PLAN.md](USB-CONSOLE-PLAN.md) | The USB console. iOS 15 has stage 1, the live log |
+| [RESTORE.md](RESTORE.md) | Put Android back |
+| [CREDITS.md](CREDITS.md) | Whose work this builds on |
+
+## From the iOS 12 port
+
+They still explain code that is used here. Their status, commands and some tool names are out of date: the tools they name
+that are missing from `tools/` are on the branches `main` and `oldios15`.
+
+| Read | Why |
+|---|---|
+| [HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md) | Hardware and memory map. Read the note at its top first |
+| [AUDIT-2026-11-11.md](AUDIT-2026-11-11.md) | Which of its claims were wrong |
+| [GPU-PLAN.md](GPU-PLAN.md), [FABLE-REVIEW.md](FABLE-REVIEW.md) | How the GPU driver came about. Comments in the code point here |
+| [OP2_KERNEL_CHANGES.md](OP2_KERNEL_CHANGES.md), [HACKS.md](HACKS.md) | Changes to the iOS 12 kernel and why |
+| [FOUNDATION-BENCH.md](FOUNDATION-BENCH.md) | CPU, memory and storage speed, measured |
+| [PEER-FINDINGS.md](PEER-FINDINGS.md) | What other iOS-on-Android projects learned |
+| [hardware-xnu-boot-verification.md](hardware-xnu-boot-verification.md) | The first XNU boot on this phone |
+
+The milestone reports and finished plans were removed on 14 December 2026. They are on the branch `oldios15`.

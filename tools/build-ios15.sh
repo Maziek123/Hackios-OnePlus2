@@ -10,7 +10,7 @@
 #   WERROR=1                    warnings are errors (default off: Apple's own code warns)
 # Output: logs/build-ios15-<machine>.log (logs/ is gitignored; the tracked build.log is not touched),
 #   kernel in xnu/xnu-8020.140.41/BUILD/obj/<CONFIG>_ARM64_<MACHINE>/mach.<config>.<machine>.
-# Toolchain (docs/IOS15-PLAN.md, A2): everything from Xcode 13.4.1, the generation Apple built 8020 with (Apple
+# Toolchain: everything from Xcode 13.4.1, the generation Apple built 8020 with (Apple
 # clang 13.1.6 has __builtin_xnu_type_*; its iig/mig match 8020's IORPC/MIG); SDK files from Xcode 10.3
 # (iPhoneOS 12.4 for the kernel, which is built -nostdinc; MacOSX 10.14 for host tools). SDKROOT=iphoneos
 # SDKVERSION=15.0 makes 8020 build an iOS kernel (XNU_TARGET_OS_IOS); a macOS SDKROOT builds its macOS kernel.
