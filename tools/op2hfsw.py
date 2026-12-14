@@ -58,7 +58,33 @@ def hfs_now():
 # ---------------------------------------------------------------------------------------------------------------
 # devices: byte-addressed reads; writes staged per 4 KiB block, applied by flush()
 # ---------------------------------------------------------------------------------------------------------------
+RUN = 1024      # blocks in one read (4 MiB). On the phone every read is an adb command of its own (~40 ms), so one per
+                # block made an 8 MB file take five minutes (2026-12-14)
+
+
+def runs(blocks):
+    """sorted block numbers as (first, count), contiguous and at most RUN long"""
+    out = []
+    for b in blocks:
+        if out and b == out[-1][0] + out[-1][1] and out[-1][1] < RUN:
+            out[-1][1] += 1
+        else:
+            out.append([b, 1])
+    return out
+
+
 class Dev:
+    def raw_blocks(self, blocks):
+        """(block, its bytes on the device) for sorted block numbers, read in runs"""
+        for first, n in runs(blocks):
+            data = self._raw_read(first, n)
+            for i in range(n):
+                yield first + i, data[i * BS:(i + 1) * BS]
+
+    def prefetch(self, blocks):
+        for b, d in self.raw_blocks(sorted(b for b in set(blocks) if b not in self.staged and b not in self.cache)):
+            self.cache[b] = d
+
     def __init__(self, backup_dir, dry):
         self.staged = {}        # block -> bytes (4096)
         self.order = {}         # block -> phase (0 data, 1 bitmap, 2 catalog, 3 journal replay, 4 headers)
@@ -109,8 +135,7 @@ class Dev:
             return
         os.makedirs(self.backup_dir, exist_ok=True)
         manifest = open(os.path.join(self.backup_dir, 'manifest.txt'), 'a')
-        for b in blocks:   # originals first, all of them, before any write
-            orig = self._raw_read(b, 1)
+        for b, orig in self.raw_blocks(blocks):   # originals first, all of them, before any write
             p = os.path.join(self.backup_dir, '%010d.blk' % b)
             if not os.path.exists(p):
                 open(p, 'wb').write(orig)
@@ -126,8 +151,8 @@ class Dev:
                 if b is not None:
                     run.append(b)
         self._sync()
-        for b in blocks:   # read back
-            if self._raw_read(b, 1) != self.staged[b]:
+        for b, now in self.raw_blocks(blocks):   # read back
+            if now != self.staged[b]:
                 die('read-back mismatch at block %d (backup in %s)' % (b, self.backup_dir))
             self.cache[b] = self.staged[b]
         print('op2hfsw: %s: written and read back (%d blocks); originals in %s' % (label, len(blocks), self.backup_dir))
@@ -768,6 +793,8 @@ class Volume:
         end = size if length is None else min(size, off + length)
         out = bytearray()
         pos = off
+        if pos < end:
+            self.dev.prefetch(self._fblock(exts, fb) for fb in range(pos // BS, (end + BS - 1) // BS))
         while pos < end:
             fb, o = divmod(pos, BS)
             n = min(BS - o, end - pos)
@@ -784,6 +811,8 @@ class Volume:
             die('%d bytes at %d do not fit in the file\'s %d block(s) (%d bytes)'
                 % (len(data), off, tblocks, tblocks * BS))
         pos = 0
+        if data:
+            self.dev.prefetch(self._fblock(exts, fb) for fb in range(off // BS, (off + len(data) + BS - 1) // BS))
         while pos < len(data):
             fb, o = divmod(off + pos, BS)
             n = min(BS - o, len(data) - pos)
