@@ -1873,7 +1873,7 @@ static IOLock *gHeldLock;
 static uint64_t gPoolBytes = OP2_GPU_POOL_BYTES;
 #define OP2_GPU_POOL_MIN     (2ULL << 20)
 #define OP2_GPU_POOL_GRANULE (64ULL << 10)
-#define OP2_GPU_POOL_EXTENTS 128
+#define OP2_GPU_POOL_EXTENTS 512      /* 128 until 2026-12-13: smaller buffers come from it too now (gemNew) */
 static IOBufferMemoryDescriptor *gPool;
 static uint8_t *gPoolKaddr;
 static uint64_t gPoolPhys;
@@ -2639,7 +2639,15 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 	IOMemoryDescriptor *desc = NULL;
 	void *kaddr = NULL;
 	uint64_t phys = 0, pool_off = 0, pool_len = 0;
-	if (gPool && aligned_size >= OP2_GPU_POOL_MIN) {
+	/*
+	 * 2026-12-13: buffers under OP2_GPU_POOL_MIN come from the pool too once memory has no block for them. The Stills
+	 * wallpaper previews are 1.8 MB each: after a few minutes none was to be had below 4 GB, 17 were refused (empty
+	 * tiles in Settings) with 440 MB of the pool free, each after several searches of all memory. So the pool is the
+	 * fallback, and from then on buffers of the smallest refused size or more go straight to it.
+	 */
+	static uint64_t sNoContig = OP2_GPU_POOL_MIN;   /* the smallest size refused so far (a race only costs a search) */
+	for (int pass = 0; pass < 2 && !desc; pass++) {
+	if (gPool && (pass == 1 || aligned_size >= sNoContig)) {
 		uint64_t len = (aligned_size + OP2_GPU_GUARD + OP2_GPU_POOL_GRANULE - 1) & ~(OP2_GPU_POOL_GRANULE - 1);
 		if (op2_pool_alloc(len, &pool_off)) {
 			desc = IOSubMemoryDescriptor::withSubRange(gPool, (IOByteCount)pool_off, (IOByteCount)len,
@@ -2653,7 +2661,7 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 			}
 		}
 	}
-	if (!desc) {
+	if (!desc && pass == 0) {
 		/* G5b: below 4 GB (the identity map's GPU addresses are 32-bit), physically contiguous */
 		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 			kernel_task,
@@ -2665,7 +2673,12 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 			desc = bmd;
 			kaddr = bmd->getBytesNoCopy();
 			phys = (uint64_t)bmd->getPhysicalAddress();
+		} else if (aligned_size < sNoContig && aligned_size >= (256ULL << 10)) {   /* not for small ones: 64 KB granules */
+			sNoContig = aligned_size;
+			op2_gpu_log("OP2 GPU POOL: no contiguous memory for %llu bytes: the pool from now on for this size and up\n",
+			      aligned_size);
 		}
+	}
 	}
 	if (!desc) {
 		IOLockUnlock(fLock);

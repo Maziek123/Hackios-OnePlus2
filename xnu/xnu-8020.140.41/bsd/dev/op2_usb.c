@@ -185,10 +185,12 @@ ring_put(int c)
 	ring_buf[h & (RING - 1)] = (char)c;
 }
 
+static volatile int remote_dump;   /* a screenshot is being sent: the kernel log pauses, or its bytes land inside it */
+
 static void
 op2_usb_putc(int c)   /* the console hook */
 {
-	if (!shell_open && shell_pid <= 0)
+	if (!shell_open && shell_pid <= 0 && !remote_dump)
 		ring_put(c);
 }
 
@@ -218,11 +220,177 @@ static int tty_termios_set;
 static struct winsize tty_winsize = { 24, 80, 0, 0 };
 static int tty_fg_logged;            /* one live fg line per open */
 
+/*
+ * Remote control over the cable (2026-12-14; boot-arg op2remote=1, default 0 = off). While no shell has the terminal,
+ * lines from the Mac that start with "@op2 " are commands (tools/op2remote.py sends them):
+ *   tap X Y [MS]   swipe X1 Y1 X2 Y2 [MS]   home   shot [DIV]   ping        panel pixels, 1080x1920
+ * They go through the same calls as the touch controller and the Home key (OP2I2C.cpp), and each is logged as
+ * "OP2 REMOTE: ...", so a log always shows which input was not a finger. The USB thread only queues them: a tap takes
+ * time, and a screenshot needs that thread to send it.
+ */
+extern void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw);
+extern void op2_home_button_post(uint32_t down);
+extern int op2_fb_shot_begin(uint32_t *id, uint32_t *w, uint32_t *h);    /* OP2Framebuffer.cpp: the surface on screen */
+extern void op2_fb_shot_row(uint32_t y, uint32_t div, uint16_t *out, uint32_t n);
+extern void op2_fb_shot_end(void);
+
+#define REMOTE_CMDS 16u
+static int remote_on;
+static char remote_q[REMOTE_CMDS][80];
+static volatile uint32_t remote_head, remote_tail;
+
+static void
+remote_byte(uint8_t c)   /* USB thread */
+{
+	static char line[80];
+	static uint32_t len;
+	if (c == '\r' || c == '\n') {
+		if (len > 5 && len < sizeof(line) && strncmp(line, "@op2 ", 5) == 0 &&
+		    remote_head - remote_tail < REMOTE_CMDS) {
+			line[len] = 0;
+			strlcpy(remote_q[remote_head % REMOTE_CMDS], line + 5, sizeof(remote_q[0]));
+			__asm__ volatile("dmb ish" ::: "memory");
+			remote_head++;
+		}
+		len = 0;
+	} else if (len < sizeof(line) - 1) {
+		line[len++] = (char)c;
+	} else {
+		len = sizeof(line);   /* too long: dropped at its end */
+	}
+}
+
+static void
+remote_touch(uint32_t down, uint32_t x, uint32_t y)
+{
+	op2_digitizer_post(down, x * 65536u / 1080u, y * 65536u / 1920u, down ? 30 : 0);
+}
+
+/* One screenshot: "@S id w h", then a line per row, "@R y sum base64(RGB565)" or "@R y =" (as the row above), "@E". */
+static void
+remote_shot(uint32_t div)
+{
+	static uint16_t row[2][540];
+	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	char h[64];
+	uint32_t id = 0, w = 0, ht = 0;
+	if (op2_fb_shot_begin(&id, &w, &ht) != 0) {
+		printf("OP2 REMOTE: shot: nothing on screen\n");
+		return;
+	}
+	if (div < 2 || div > 8)
+		div = 2;
+	w = w / div > 540 ? 540 : w / div;
+	ht /= div;
+	printf("OP2 REMOTE: shot of surface %u, %ux%u\n", id, w, ht);
+	remote_dump = 1;
+	IOSleep(2);   /* a printf in progress on another CPU ends */
+	snprintf(h, sizeof(h), "\n@S %u %u %u\n", id, w, ht);
+	ring_puts(h);
+	for (uint32_t y = 0; y < ht && usb_configured; y++) {
+		uint16_t *r = row[y & 1];
+		for (int i = 0; ring_head - ring_tail > RING - 4096 && i < 500 && usb_configured; i++)
+			IOSleep(1);
+		op2_fb_shot_row(y, div, r, w);
+		if (y > 0 && memcmp(r, row[!(y & 1)], w * 2) == 0) {
+			snprintf(h, sizeof(h), "@R %u =\n", y);
+			ring_puts(h);
+			continue;
+		}
+		const uint8_t *b = (const uint8_t *)r;
+		uint32_t sum = 0, n = w * 2;
+		for (uint32_t i = 0; i < n; i++)
+			sum = sum * 31 + b[i];
+		snprintf(h, sizeof(h), "@R %u %08x ", y, sum);
+		ring_puts(h);
+		for (uint32_t i = 0; i < n; i += 3) {
+			uint32_t v = (uint32_t)b[i] << 16 | (i + 1 < n ? (uint32_t)b[i + 1] << 8 : 0) |
+			    (i + 2 < n ? b[i + 2] : 0);
+			ring_put(b64[v >> 18]);
+			ring_put(b64[(v >> 12) & 63]);
+			ring_put(i + 1 < n ? b64[(v >> 6) & 63] : '=');
+			ring_put(i + 2 < n ? b64[v & 63] : '=');
+		}
+		ring_put('\n');
+	}
+	ring_puts("@E\n");
+	remote_dump = 0;
+	op2_fb_shot_end();
+}
+
+static uint32_t
+remote_arg(const char **p, uint32_t max, uint32_t dflt)
+{
+	uint32_t v = 0;
+	int digits = 0;
+	while (**p == ' ')
+		(*p)++;
+	for (; **p >= '0' && **p <= '9'; (*p)++, digits++)
+		v = v > 100000 ? v : v * 10 + (uint32_t)(**p - '0');
+	return digits == 0 ? dflt : v > max ? max : v;
+}
+
+static void
+remote_run(const char *c)
+{
+	if (strncmp(c, "tap ", 4) == 0) {
+		const char *p = c + 4;
+		uint32_t x = remote_arg(&p, 1079, 540), y = remote_arg(&p, 1919, 960), ms = remote_arg(&p, 5000, 80);
+		printf("OP2 REMOTE: tap %u,%u for %u ms\n", x, y, ms);
+		remote_touch(1, x, y);
+		IOSleep(ms);
+		remote_touch(0, x, y);
+	} else if (strncmp(c, "swipe ", 6) == 0) {
+		const char *p = c + 6;
+		int x1 = (int)remote_arg(&p, 1079, 540), y1 = (int)remote_arg(&p, 1919, 1400);
+		int x2 = (int)remote_arg(&p, 1079, 540), y2 = (int)remote_arg(&p, 1919, 600);
+		int steps = (int)remote_arg(&p, 5000, 300) / 16;
+		printf("OP2 REMOTE: swipe %d,%d to %d,%d in %d steps\n", x1, y1, x2, y2, steps);
+		if (steps < 2)
+			steps = 2;
+		for (int i = 0; i <= steps; i++) {
+			remote_touch(1, (uint32_t)(x1 + (x2 - x1) * i / steps), (uint32_t)(y1 + (y2 - y1) * i / steps));
+			IOSleep(16);
+		}
+		remote_touch(0, (uint32_t)x2, (uint32_t)y2);
+	} else if (strncmp(c, "home", 4) == 0) {
+		printf("OP2 REMOTE: Home\n");
+		op2_home_button_post(1);
+		IOSleep(80);
+		op2_home_button_post(0);
+	} else if (strncmp(c, "shot", 4) == 0) {
+		const char *p = c + 4;
+		remote_shot(remote_arg(&p, 8, 2));
+	} else if (strncmp(c, "ping", 4) == 0) {
+		printf("OP2 REMOTE: pong\n");
+	} else {
+		printf("OP2 REMOTE: unknown command\n");
+	}
+}
+
+__attribute__((noreturn)) static void
+remote_thread(__unused void *param, __unused wait_result_t wr)
+{
+	for (;;) {
+		while (remote_tail != remote_head) {
+			char c[80];
+			__asm__ volatile("dmb ish" ::: "memory");
+			strlcpy(c, remote_q[remote_tail % REMOTE_CMDS], sizeof(c));
+			remote_tail++;
+			remote_run(c);
+		}
+		IOSleep(20);
+	}
+}
+
 static void
 in_byte(uint8_t c)
 {
-	if (!shell_open && shell_pid <= 0)
+	if (!shell_open && shell_pid <= 0) {
+		if (remote_on)
+			remote_byte(c);
 		return;
+	}
 	if (c == '\r' || c == '\n') {
 		ring_puts("\r\n");
 		for (uint32_t i = 0; i < line_len; i++)
@@ -1341,6 +1509,11 @@ op2_usb_start(void)
 	thread_t th;
 	if (kernel_thread_start(op2_usb_thread, NULL, &th) == KERN_SUCCESS)
 		thread_deallocate(th);
+	PE_parse_boot_argn("op2remote", &remote_on, sizeof(remote_on));
+	if (remote_on && kernel_thread_start(remote_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+		printf("OP2 REMOTE: on: taps, Home and screenshots over the cable\n");
+	}
 }
 
 /*

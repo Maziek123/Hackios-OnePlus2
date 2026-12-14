@@ -23,6 +23,7 @@
  */
 #include "OP2Surface.h"
 extern "C" void op2_psnap_ustack(const char *tag);
+extern "C" int op2_psnap_called_by(uint64_t via_lo, uint64_t via_hi, uint64_t lo, uint64_t hi);
 uint64_t op2_surf_creates, op2_surf_create_fails;   /* read by OP2Framebuffer.cpp */
 /*
  * Direct scanout of client surfaces (boot-arg op2fb_direct=1, 2026-12-04): CoreAnimation's 1080x1920 pages in the
@@ -120,8 +121,16 @@ enum {
 	kOP2SurfaceSetValues          = 9,
 	kOP2SurfaceCopyValues         = 10,
 	kOP2SurfaceLimits             = 13,
-	kOP2SurfaceLookupFromPort     = 33,
-	kOP2SurfaceCreatePort         = 34,
+	/*
+	 * iOS 15 numbers (IOSurfaceClientLookupFromMachPort / CreateMachPortWithOptions); iOS 12's were 33/34. With those
+	 * no surface could go to another process by port: HEIC decoding stopped at -12780 (canvas to mediaserverd),
+	 * MapKit's snapshot service crashed on the missing port. Second attempt, 2026-12-14; the first (2026-12-09) also
+	 * let backboardd open the panel's own surface: see kOP2SurfaceLookupFromPort below.
+	 * Still refused, on purpose, as that day showed: 27 SetBulkAttachments (backboardd drew into the surface on
+	 * screen), 43 detach mode (an app's surface filled the panel).
+	 */
+	kOP2SurfaceLookupFromPort     = 34,
+	kOP2SurfaceCreatePort         = 35,
 	/* iOS 12 IOSurface.framework selectors (IOSurfaceClient* in the shared cache), 2026-11-17 */
 	kOP2SurfaceSetYCbCrMatrix     = 5,
 	kOP2SurfaceRemoveValue        = 11,
@@ -142,6 +151,8 @@ enum {
 };
 
 #define OP2_SURFACE_RESULT_SIZE       0xa68
+#define OP2_SURFACE_PLANE_BASE        0x60    /* iOS 15.6; iOS 12: 0x50 */
+#define OP2_SURFACE_PLANE_STRIDE      0x78    /* iOS 15.6; iOS 12: 0x6c */
 #ifndef OP2_SURFACE_MAX_ID
 #define OP2_SURFACE_MAX_ID            4096
 #endif
@@ -158,6 +169,12 @@ enum {
  * CFDictionaryApplyFunction: SpringBoard's Settings > Wallpaper crash (rounds fable-30..32, CoreVideo+0x18fe0).
  */
 #define OP2_SURFACE_STATE_VALUES_GEN  0x18
+/*
+ * How many processes use the surface: IOSurfaceIsInUse (iOS 15.6, 0x1ad8c3168) is only "state page +0x14 != 0". It
+ * was never written, so every pool got the same surface back at once. CMPhoto decoded the next tiles of a picture
+ * over the one it was still converting: the iOS 15 wallpaper came out in strips of tiles N, N+1, N+2 (2026-12-14).
+ */
+#define OP2_SURFACE_STATE_USE_COUNT   0x14
 #define OP2_SURFACE_STATE_VALUES_SIZE 0x20
 #define kIOSurfaceLockReadOnly        0x1
 
@@ -166,6 +183,7 @@ static OP2Surface  *op2_surface_table[OP2_SURFACE_MAX_ID];
 static uint32_t     op2_surface_users[OP2_SURFACE_MAX_ID];
 static uint32_t     op2_surface_next_id = 1;
 static uint32_t     op2_surface_creates_logged;
+static OP2Surface  *op2_surface_panel;     /* the framebuffer's own (op2_surface_create_physical); only compared */
 static uint64_t     op2_surface_wired;       /* bytes of buffer surfaces */
 #define OP2_SURFACE_WIRED_MAX         (1536ull << 20)
 
@@ -553,6 +571,7 @@ op2_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
 		s->release();
 		return NULL;
 	}
+	op2_surface_panel = s;
 	return s;
 }
 
@@ -665,6 +684,7 @@ public:
 	IOMemoryMap *data;
 	IOMemoryMap *state;
 	uint32_t     count;
+	bool         inUse;     /* this process's share of the use count (IOSurface.framework sends 0->1 and 1->0) */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
@@ -672,12 +692,34 @@ public:
 
 OSDefineMetaClassAndStructors(OP2SurfaceRef, OSObject);
 
+/* One process more (or less) uses s: the kernel's count and the one every process reads. op2usecount=0: as before. */
+static void
+op2_surface_use(OP2Surface *s, SInt32 delta)
+{
+	static int sPublish = -1;
+	if (sPublish < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2usecount", &v, sizeof(v));
+		sPublish = v != 0;
+		IOLog("OP2 SURF: use counts are %s\n", sPublish ? "published" : "not published (op2usecount=0)");
+	}
+	OSAddAtomic(delta, &s->useCount);
+	if (sPublish && s->state != NULL) {
+		OSAddAtomic(delta, (volatile SInt32 *)(void *)((uint8_t *)s->state->getBytesNoCopy() +
+		    OP2_SURFACE_STATE_USE_COUNT));
+	}
+}
+
 void
 OP2SurfaceRef::free()
 {
 	OSSafeReleaseNULL(data);
 	OSSafeReleaseNULL(state);
 	if (surface != NULL) {
+		if (inUse) {            /* released, or its process went away, while marked in use */
+			inUse = false;
+			op2_surface_use(surface, -1);
+		}
 		op2_surface_put(surface);
 		surface->release();
 		surface = NULL;
@@ -835,6 +877,7 @@ IOSurfaceRootUserClient::addRef(OP2Surface *s, OP2SurfaceRef **refOut, bool *exi
 	s->retain();
 	ref->surface = s;
 	ref->count = 1;
+	ref->inUse = false;
 	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
 	if (ref->data == NULL || ref->state == NULL) {
@@ -905,12 +948,16 @@ op2_surface_fill_result(OP2Surface *s, OP2SurfaceRef *ref, uint8_t *out)
 	put32(out, 0x50, s->parentID);
 	put32(out, 0x54, 1);
 	for (uint32_t i = 0; i < s->planeCount; i++) {
-		uint8_t *p = out + 0x50 + i * 0x6c;
+		uint8_t *p = out + OP2_SURFACE_PLANE_BASE + i * OP2_SURFACE_PLANE_STRIDE;
 		const struct op2_surface_plane *pl = &s->planes[i];
 		/* iOS 12 IOSurface.framework (IOSurfaceClientGetBytesPerRowOfPlane / GetOffsetOfPlane, plane record at
 		 * client +0xa8 + i*0x6c, = reply +0x50): width 0x00, height 0x04, offset 0x0c, bytesPerRow 0x10,
 		 * size 0x14. Until 2026-11-17 bytesPerRow sat at 0x08 and size at 0x10, so every multi-plane (YUV)
-		 * surface reported its plane size as its row stride (mediaserverd's HDR processor overflowed). */
+		 * surface reported its plane size as its row stride (mediaserverd's HDR processor overflowed).
+		 * iOS 15.6 (2026-12-14): the reply lands at client +0x60, the first record at client +0xc0 (reply +0x60),
+		 * 0x78 bytes apart; the fields keep their places. With iOS 12's places every two-plane surface read back
+		 * wrong (its row length as its width), and record 0 overwrote the parent ID at reply +0x50, so
+		 * CVPixelBufferCreateWithIOSurface refused them (-6662): no HEIC picture was ever decoded. */
 		put32(p, 0x00, pl->width);
 		put32(p, 0x04, pl->height);
 		put32(p, 0x0c, pl->offset);
@@ -1471,7 +1518,14 @@ IOSurfaceRootUserClient::op2ExternalMethod(uint32_t selector, IOExternalMethodAr
 		OSObject *obj = NULL;
 		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
 		OP2Surface *s = OSDynamicCast(OP2Surface, obj);
-		if (ret == kIOReturnSuccess) {
+		if (ret == kIOReturnSuccess && s != NULL && s == op2_surface_panel) {
+			/*
+			 * The layer default surface (framebuffer selector 3). backboardd never got it on iOS 15 and swaps its
+			 * own surfaces 2 and 3; when it did (2026-12-09 20:53) it swapped 2 and 1, OP2Framebuffer ignores 1, and
+			 * the screen flickered. Same answer as before the port fix.
+			 */
+			ret = kIOReturnNotFound;
+		} else if (ret == kIOReturnSuccess) {
 			ret = (s != NULL && op2_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
 		}
 		OSSafeReleaseNULL(obj);
@@ -1479,6 +1533,23 @@ IOSurfaceRootUserClient::op2ExternalMethod(uint32_t selector, IOExternalMethodAr
 		return ret;
 	}
 	case kOP2SurfaceCreatePort: {
+		/*
+		 * Not for CoreAnimation (2026-12-14). Given a port for an app's layer, backboardd sent the layer to the panel
+		 * as a plane of its own (swap mask 0x7, no GPU work); OP2Framebuffer shows one plane, and copies such a
+		 * surface with the CPU: Flappy Bird at 28 fps instead of 55 (01:03 and 17:16 boots). Refused, as before the
+		 * port fix, QuartzCore passes the surface's number and the GPU composites. Text of IOSurface and QuartzCore
+		 * in the iOS 15.6 (19G71) shared cache; op2caport=1 gives CoreAnimation ports too.
+		 */
+		static int sCAPort = -1;
+		if (sCAPort < 0) {
+			int v = 0;
+			PE_parse_boot_argn("op2caport", &v, sizeof(v));
+			sCAPort = v != 0;
+		}
+		if (!sCAPort && op2_psnap_called_by(0x1ad8c0174ULL, 0x1ad8cd6a0ULL, 0x183e5b1acULL, 0x1840d830cULL)) {
+			op2_surf_log_once("sel-ca", selector);
+			return kIOReturnUnsupported;
+		}
 		OP2Surface *s = op2_surface_copy((uint32_t)arg0);
 		if (s == NULL || args->scalarOutputCount < 1) {
 			OSSafeReleaseNULL(s);
@@ -1498,16 +1569,18 @@ IOSurfaceRootUserClient::op2ExternalMethod(uint32_t selector, IOExternalMethodAr
 	case kOP2SurfaceDecrementUseCount: {
 		/* Remote VideoToolbox marks each decoded frame's surface in use before handing it to the client
 		 * (mediaserverd -> app); unsupported here, the frames never arrived (2026-11-17). */
-		OP2Surface *s = op2_surface_copy((uint32_t)arg0);
-		if (s == NULL) {
+		bool use = selector == kOP2SurfaceIncrementUseCount;
+		IOLockLock(fLock);
+		OP2SurfaceRef *ref = findRef((uint32_t)arg0, NULL);
+		if (ref == NULL) {
+			IOLockUnlock(fLock);
 			return kIOReturnNotFound;
 		}
-		if (selector == kOP2SurfaceIncrementUseCount) {
-			OSIncrementAtomic(&s->useCount);
-		} else if (s->useCount > 0) {
-			OSDecrementAtomic(&s->useCount);
+		if (ref->inUse != use) {
+			ref->inUse = use;
+			op2_surface_use(ref->surface, use ? 1 : -1);
 		}
-		s->release();
+		IOLockUnlock(fLock);
 		op2_zero_outputs(args);
 		return kIOReturnSuccess;
 	}

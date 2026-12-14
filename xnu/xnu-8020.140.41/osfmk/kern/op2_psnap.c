@@ -537,4 +537,40 @@ op2_psnap_ustack(const char *tag)
 	}
 	printf("%s\n", line);
 }
+
+/*
+ * 2026-12-14: was this user client method called by one library through another? Walks the calling thread's user stack
+ * as op2_psnap_ustack does: past the frames before [via_lo, via_hi), through the ones in it, and answers whether the
+ * next one lies in [lo, hi). Addresses are unslid ones of the shared cache.
+ */
+int op2_psnap_called_by(uint64_t via_lo, uint64_t via_hi, uint64_t lo, uint64_t hi);
+
+int
+op2_psnap_called_by(uint64_t via_lo, uint64_t via_hi, uint64_t lo, uint64_t hi)
+{
+	arm_saved_state_t *ss = get_user_regs(current_thread());
+	if (ss == NULL || !is_saved_state64(ss)) {
+		return 0;
+	}
+	uint64_t slide = op2_shared_region_slide(current_task());
+	uint64_t fp = get_saved_state_fp(ss);
+	int via = 0;
+	for (int n = 0; n < 16 && fp != 0 && (fp & 7) == 0; n++) {
+		uint64_t pair[2];
+		if (copyin((user_addr_t)fp, pair, sizeof(pair)) != 0 || pair[1] == 0) {
+			break;
+		}
+		uint64_t a = pair[1] - slide;
+		if (a >= via_lo && a < via_hi) {
+			via = 1;
+		} else if (via) {
+			return a >= lo && a < hi;
+		}
+		if (pair[0] <= fp) {
+			break;
+		}
+		fp = pair[0];
+	}
+	return 0;
+}
 #endif

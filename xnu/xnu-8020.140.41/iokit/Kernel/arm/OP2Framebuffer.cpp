@@ -1606,6 +1606,37 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(linear);
 		OSSafeReleaseNULL(align);
 	}
+	/*
+	 * iOS 15 CoreAnimation: never hand an app's surface to the display as its own layer. This driver has one
+	 * plane and copies such a layer with the CPU. AppleDisplay::detachable_layer_impl (QuartzCore 0x183f44d8c)
+	 * refuses a layer (reason 16, DestRectTooLarge) when its width * height is above MaxSrcRectTotal; without
+	 * the property there is no limit. The GPU then composites it. Off switch: op2fb_nodetach=0.
+	 */
+	{
+		uint32_t nodetach = 1;
+		PE_parse_boot_argn("op2fb_nodetach", &nodetach, sizeof(nodetach));
+		if (nodetach != 0) {
+			static const struct { const char *key; uint32_t value; } kLimits[] = {
+				{ "MaxSrcBufferWidth", 4095 },
+				{ "MaxSrcBufferHeight", 4095 },
+				{ "MaxSrcRectWidth", 1920 },    /* CoreAnimation's own default */
+				{ "MaxSrcRectTotal", 1 },       /* 0 would count as missing */
+			};
+			OSDictionary *limits = OSDictionary::withCapacity(4);
+			for (unsigned i = 0; limits != NULL && i < sizeof(kLimits) / sizeof(kLimits[0]); i++) {
+				OSNumber *num = OSNumber::withNumber(kLimits[i].value, 32);
+				if (num != NULL) {
+					limits->setObject(kLimits[i].key, num);
+				}
+				OSSafeReleaseNULL(num);
+			}
+			if (limits != NULL) {
+				setProperty("IOMFBMaxSrcPixels", limits);
+			}
+			OSSafeReleaseNULL(limits);
+		}
+		IOLog("OP2 FB: CoreAnimation display layers %s\n", nodetach ? "refused (GPU composites)" : "allowed");
+	}
 	registerService();
 	IOLog("OP2 FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, flush every %u vsyncs, client-ui %s\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fFlushTicks, fClientUI ? "on" : "off");
@@ -1646,12 +1677,55 @@ AppleCLCD::start(IOService *provider)
 	return true;
 }
 
+/*
+ * The vsync ticks from a fixed clock (2026-12-13; boot-arg op2tick60=1; off by default, see the end). CoreAnimation starts a frame at a tick,
+ * and each tick was set 16.667 ms after the last one had been handled: they came ~17.4 ms apart, so no boot ever drew
+ * more than 57.2 frames a second, however simple the screen. Now each tick is one period after the tick before it was
+ * due; ticks already missed are skipped. CA gets the time the tick was due (it adds the interval to find the next one).
+ * 20:45 boot: ticks 16.67 ms apart as meant, but Effects took 18.6 ms a frame instead of 17.7: frames that need a little
+ * more than a period miss their tick and wait for the next. Off until frames are shorter.
+ */
+static uint64_t op2_tick_due;       /* mach time of the next tick; 0: not started, or op2tick60 off */
+static int
+op2_tick60_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 0;
+		PE_parse_boot_argn("op2tick60", &v, sizeof(v));
+		on = v != 0;
+	}
+	return on;
+}
+
 void
 AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 {
 	AppleCLCD *fb = (AppleCLCD *)owner;
-	uint64_t now = mach_absolute_time();
+	uint64_t fired = mach_absolute_time();
+	uint64_t now = (op2_tick_due != 0 && op2_tick_due <= fired) ? op2_tick_due : fired;
 	uint64_t count = ++fb->fVsyncCount;
+	{
+		/* log only: the ticks' real spacing, once a minute */
+		static uint64_t sFirst, sLateSum, sLateMax;
+		static uint32_t sN;
+		if (sN == 0) {
+			sFirst = fired;
+			sLateSum = sLateMax = 0;
+		}
+		uint64_t late = fired - now;
+		sLateSum += late;
+		if (late > sLateMax) {
+			sLateMax = late;
+		}
+		if (++sN > op2_fb_ticks_min) {
+			uint32_t n = sN - 1;
+			IOLog("OP2 FB TICK: %u ticks, %llu us apart on average, late %llu us on average, %llu us at most (%s)\n", n,
+			    (fired - sFirst) * 10 / 192 / n, sLateSum * 10 / 192 / sN, sLateMax * 10 / 192,
+			    op2_tick60_on() ? "fixed clock" : "op2tick60=0");
+			sN = 0;
+		}
+	}
 	/*
 	 * iOS 15 CoreAnimation (CA::WindowServer::IOMFBServer::vsync_callback, 2026-12-04 disassembly) takes three
 	 * 64-bit values (count, timestamp, interval) and computes the next vsync as timestamp + interval. With interval 0
@@ -1717,7 +1791,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
 	IOLockUnlock(fb->fLock);
-	sender->setTimeoutUS(op2_fb_vsync_us);
+	if (op2_tick60_on()) {
+		uint64_t at = mach_absolute_time();
+		op2_tick_due = now + interval;
+		if (op2_tick_due <= at) {   /* held up for a whole period or more: the next one still to come, same phase */
+			op2_tick_due += ((at - op2_tick_due) / interval + 1) * interval;
+		}
+		AbsoluteTime due;
+		due = op2_tick_due;
+		sender->wakeAtTime(due);
+	} else {
+		sender->setTimeoutUS(op2_fb_vsync_us);
+	}
 	if (flush) {
 		fb->presentPending();   /* safety net; SwapEnd normally presents at once */
 	}
@@ -2041,6 +2126,55 @@ op2_fb_sample_nz_fast(OP2Surface *s, uint32_t cap)
 		}
 	}
 	return nz;
+}
+
+/*
+ * 2026-12-14: the surface on screen, for a screenshot over the cable (bsd/dev/op2_usb.c, boot-arg op2remote=1). One
+ * caller at a time (its one thread). RGB565, every div-th pixel; rows past the surface come out black.
+ */
+static OP2Surface *op2_fb_shot_s;
+extern "C" int op2_fb_shot_begin(uint32_t *id, uint32_t *w, uint32_t *h);
+extern "C" void op2_fb_shot_row(uint32_t y, uint32_t div, uint16_t *out, uint32_t n);
+extern "C" void op2_fb_shot_end(void);
+
+extern "C" int
+op2_fb_shot_begin(uint32_t *id, uint32_t *w, uint32_t *h)
+{
+	OP2Surface *s = op2_surface_copy(op2_fb_last_shown);
+	if (s == NULL) {
+		return -1;
+	}
+	if (s->memory == NULL || s->kernelAddress() == 0 || s->bytesPerRow < s->width * 4 ||
+	    s->offset + (uint64_t)s->height * s->bytesPerRow > s->memory->getLength()) {
+		s->release();
+		return -1;
+	}
+	op2_fb_shot_s = s;
+	*id = s->id;
+	*w = s->width;
+	*h = s->height;
+	return 0;
+}
+
+extern "C" void
+op2_fb_shot_row(uint32_t y, uint32_t div, uint16_t *out, uint32_t n)
+{
+	OP2Surface *s = op2_fb_shot_s;
+	if (s == NULL || y * div >= s->height) {
+		bzero(out, n * sizeof(*out));
+		return;
+	}
+	const uint32_t *px = (const uint32_t *)(s->kernelAddress() + s->offset + (uint64_t)(y * div) * s->bytesPerRow);
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t p = i * div < s->width ? px[i * div] : 0;   /* BGRA */
+		out[i] = (uint16_t)(((p >> 8) & 0xf800) | ((p >> 5) & 0x07e0) | ((p >> 3) & 0x001f));
+	}
+}
+
+extern "C" void
+op2_fb_shot_end(void)
+{
+	OSSafeReleaseNULL(op2_fb_shot_s);
 }
 
 /*
