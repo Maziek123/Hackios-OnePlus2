@@ -158,6 +158,7 @@ bsd/kern/op2_sectrace.c			standard
 bsd/dev/op2_keeplog.c			standard
 bsd/dev/op2_usb.c			standard
 bsd/dev/op2_rpm.c			standard
+bsd/dev/op2_wlan.c			standard
 bsd/dev/mem.c				standard
 bsd/dev/munge.c 			optional config_requires_u32_munging
 bsd/dev/unix_startup.c			standard

@@ -51,6 +51,13 @@ config_lc="$(echo "$CONFIG" | tr 'A-Z' 'a-z')"
 LOG="$REPO/logs/build-ios15-$machine_lc.log"
 KERNEL="$BUILD/obj/${CONFIG}_ARM64_${MACHINE}/mach.$config_lc.$machine_lc"
 
+# Wi-Fi firmware (2026-12-14): embed firmware/qca6174/{firmware-6.bin,bdwlan30.bin} (and the optional wifi-network.txt)
+# as the gitignored op2_wifi_fw.h / op2_wifi_net.h for OP2Ath10k.cpp; without them the kernel builds and Wi-Fi step 2c
+# (boot-arg wifi=5 and up) says no firmware is built in. OP2_WIFI_FW_DIR=<dir> reads them from elsewhere.
+if [ "$MACHINE" = MSM8994 ]; then
+  python3 tools/gen-wifi-fw.py
+fi
+
 echo "[build-ios15] $CONFIG ARM64 $MACHINE, $JOBS jobs, log $LOG"
 status=0
 # shellcheck disable=SC2086  # MAKE_ARGS is a word list on purpose

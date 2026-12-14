@@ -38,9 +38,9 @@ extern "C" uint32_t op2_wlan_drops(void);                      /* frames iOS que
 extern "C" void op2_wlan_set_state(const char *text);          /* sysctl net.op2wlan_state (Wi-Fi manager) */
 extern "C" void op2_wlan_set_scan(const char *text);           /* sysctl net.op2wlan_scan */
 extern "C" int op2_wlan_take_cmd(char *out, uint32_t n);       /* the newest net.op2wlan_cmd, once: 1, else 0 */
-/* bsd/kern/op2_shell_sync.c: what the boot-time op2shell check did, and whether op2-air-run (op2shell) runs */
+/* bsd/dev/op2_wlan.c on iOS 15 (main: bsd/kern/op2_shell_sync.c): whether op2netd / op2-air-run run to publish wl0 */
 extern "C" void op2_shell_status(char *out, size_t n);
-/* OP2Wifi.cpp: with boot-arg op2wifid=2, an IO80211Interface for Apple's wifid (it waits for one); one line why not */
+/* OP2Wifid.cpp: with boot-arg op2wifid=2, an IO80211Interface for Apple's wifid (it waits for one); one line why not */
 extern "C" void op2_wifi_publish_80211(const uint8_t mac[6], char *out, size_t n);
 /* bsd/dev/op2_keeplog.c: the line also into the kept log (a ramoops zone of its own, safe from console floods) */
 extern "C" void op2_keep(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

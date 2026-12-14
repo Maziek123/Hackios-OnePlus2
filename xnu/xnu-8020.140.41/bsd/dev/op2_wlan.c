@@ -12,6 +12,11 @@
  * net.op2wlan_scan (read: the last scan, one network per line) and net.op2wlan_cmd (root writes "scan",
  * "join <name in hex> <PMK in hex | -> [static <address> <netmask> <router> <dns>]" (8 hex digits each: a manual
  * IPv4 setting, step 7 skips DHCP), "leave" or "off"; the driver's thread takes it with op2_wlan_take_cmd).
+ *
+ * iOS 15 port (xnu-8020.140.41, 2026-12-14): the ifnet, mbuf, socket and sysctl calls are main's, unchanged (op2_usb.c's
+ * ue0 carried over the same way). New here: op2_shell_status(), which on main lived in bsd/kern/op2_shell_sync.c. The
+ * iOS 15 kernel neither writes op2netd onto the phone nor starts it in place of wifid (main's op2_shell_sync.c and its
+ * kern_exec.c hook are not ported), so the status only says whether a process named op2netd runs.
  */
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 
@@ -33,6 +38,8 @@
 #include <net/kpi_interface.h>
 #include <net/kpi_protocol.h>
 #include <netinet/in.h>
+#include <sys/proc.h>
+#include <sys/proc_internal.h>   /* proc_iterate */
 
 int op2_wlan_attach(const uint8_t mac[6]);
 void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
@@ -45,6 +52,7 @@ uint32_t op2_wlan_drops(void);
 void op2_wlan_set_state(const char *text);
 void op2_wlan_set_scan(const char *text);
 int op2_wlan_take_cmd(char *out, uint32_t n);
+void op2_shell_status(char *out, size_t n);
 
 #define WL_TXQ 64
 
@@ -406,6 +414,45 @@ uint32_t
 op2_wlan_drops(void)
 {
 	return wl_drops;
+}
+
+struct wl_find_arg {
+	const char *name;
+	int pid;
+};
+
+static int
+wl_find_proc(proc_t p, void *arg)
+{
+	struct wl_find_arg *f = (struct wl_find_arg *)arg;
+	char name[MAXCOMLEN + 1];
+	proc_name(proc_pid(p), name, sizeof(name));
+	if (f->pid == 0 && strcmp(name, f->name) == 0) {
+		f->pid = proc_pid(p);
+	}
+	return PROC_RETURNED;
+}
+
+static int
+wl_running_pid(const char *name)
+{
+	struct wl_find_arg f = { name, 0 };
+	proc_iterate(PROC_ALLPROCLIST, wl_find_proc, &f, NULL, NULL);
+	return f.pid;
+}
+
+/*
+ * For step 8 (OP2Ath10k.cpp logs it as "op2shell: ..."): who publishes wl0 to configd. On main this was
+ * op2_shell_sync.c's report (op2shell and op2netd installed and started by the kernel); iOS 15 has neither, so only
+ * whether op2netd or op2shell's publisher (op2-air-run) runs.
+ */
+void
+op2_shell_status(char *out, size_t n)
+{
+	int nd = wl_running_pid("op2netd"), sh = wl_running_pid("op2-air-run");
+	snprintf(out, n, "iOS 15 kernel: op2netd not installed or started by the kernel; op2netd %s, op2-air-run %s%s",
+	    nd ? "running (publishes wl0 to configd)" : "NOT running", sh ? "running" : "NOT running",
+	    (nd || sh) ? "" : ": wl0 is up but iOS has no route or DNS on it until one of them publishes it");
 }
 
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */

@@ -56,12 +56,23 @@
  *   drivers/clk/qcom/clock-gcc-8994.c PCIE_1_* clock/reset offsets, aux 1.011 MHz, pipe 125 MHz
  *   arch/arm64/boot/dts/14049_HW_14/msm8994.dtsi pcie1 node; research/hardware/live.dts (supplies, pins)
  * Register values are facts re-typed here, not copied code.
+ *
+ * iOS 15 port (xnu-8020.140.41, 2026-12-14), from main's working iOS 12 driver. The Wi-Fi sequence, registers,
+ * values and timings are main's, unchanged. Differences:
+ *  - Started by the OP2Wifi IOService (iokit/KernelConfigTables.cpp, on IOResources) instead of main's
+ *    op2_threaddump_start (osfmk/arm64/op2_snapshot.c, not on ios15). The thread still waits 120 s first, now
+ *    counted from IOKit matching (a few seconds into the boot): RPM (OP2GPU) and SPMI (OP2Battery) are up by then.
+ *  - The Bluetooth part (boot-arg bt) is compiled out (OP2_WIFI_BT 0): not Wi-Fi, never passed its step 2 on main,
+ *    and it would add register writes (BLSP2 UART clocks, pins 45-48, PM8994 GPIO 19) nobody has approved for
+ *    iOS 15. bt=N is ignored and logged.
+ *  - Default unchanged: without boot-arg wifi (or wifi=0) nothing touches the Wi-Fi hardware.
  */
 
 #include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -69,10 +80,14 @@
 #include "op2_rpm.h"
 #include "op2_ath10k.h"
 
+#ifndef OP2_WIFI_BT
+#define OP2_WIFI_BT 0   /* iOS 15: the Bluetooth part of main's file is not built (see the top of the file) */
+#endif
+
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" bool op2_spmi_read(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);   /* OP2Battery.cpp */
 extern "C" bool op2_spmi_write(uint8_t sid, uint16_t addr, const uint8_t *buf, uint32_t len);
-extern "C" void op2_wifi_start(void);   /* called from op2_threaddump_start (osfmk/arm64/op2_snapshot.c) */
+extern "C" bool op2_wifi_start(void);   /* iOS 15: called by the OP2Wifi IOService below (main: op2_snapshot.c) */
 
 /* ---- physical addresses ---- */
 #define W_GCC_PHYS        0xfc400000ULL
@@ -745,6 +760,7 @@ bt_vreg_on(bool bt)
 	return NULL;
 }
 
+#if OP2_WIFI_BT
 /* ---------------------------------------------------------------------------------------------------- */
 /* Bluetooth (boot-arg bt): see the top of the file                                                      */
 
@@ -1165,6 +1181,7 @@ bt_step2(void)
 	wr(gBtUart, UDM_CR, UDM_CR_RX_DIS | UDM_CR_TX_DIS);
 	bt_summary(a);
 }
+#endif /* OP2_WIFI_BT */
 
 static void
 bringup(void)
@@ -1327,6 +1344,7 @@ wifi_thread(__unused void *param, __unused wait_result_t wr_)
 	gPhy = (volatile uint32_t *)ml_io_map(W_PHY_PHYS, 0x1000);
 	gDbi = (volatile uint32_t *)ml_io_map(W_DBI_PHYS, 0x1000);
 	gConf = (volatile uint32_t *)ml_io_map(W_CONF_PHYS, 0x1000);
+#if OP2_WIFI_BT
 	if (gGcc && gTlmm && gBtMode >= 1) {
 		B_LOG("mode %u (%s)", gBtMode, gBtMode == 1 ? "read-only probe" : gBtMode == 2 ?
 		    "step 1: out of reset, the UART lines" : "step 2: the UART, HCI commands");
@@ -1339,6 +1357,7 @@ wifi_thread(__unused void *param, __unused wait_result_t wr_)
 			bt_summary("probe only (bt=1): states above; bt=2 takes the chip out of reset");
 		}
 	}
+#endif
 	if (gMode == 0) {
 		/* Bluetooth only */
 	} else if (!gGcc || !gTlmm || !gParf || !gPhy || !gDbi || !gConf) {
@@ -1363,28 +1382,68 @@ wifi_thread(__unused void *param, __unused wait_result_t wr_)
 		if (gMode != 0) {
 			W_LOG_CONSOLE("RESULT (repeat): %s", gSummary);
 		}
+#if OP2_WIFI_BT
 		if (gBtMode != 0) {
 			IOLog("OP2 BT: RESULT (repeat): %s\n", gBtSummary);
 		}
+#endif
 	}
 }
 
-extern "C" void
+extern "C" bool
 op2_wifi_start(void)
 {
+	static bool armed;
 	uint32_t mode = 0, bt = 0;
 	PE_parse_boot_argn("wifi", &mode, sizeof(mode));
 	PE_parse_boot_argn("bt", &bt, sizeof(bt));
-	if (mode == 0 && bt == 0) {
-		return;
+#if !OP2_WIFI_BT
+	if (bt != 0) {
+		IOLog("OP2 BT: bt=%u ignored: the Bluetooth part is not built into the iOS 15 kernel (OP2_WIFI_BT 0)\n", bt);
+		bt = 0;
+	}
+#endif
+	if ((mode == 0 && bt == 0) || armed) {
+		return armed;
 	}
 	gMode = mode;
 	gBtMode = bt;
 	thread_t th;
 	if (kernel_thread_start(wifi_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);
+		armed = true;
 		IOLog("OP2 WIFI: armed, wifi=%u bt=%u, runs 120 s from now (Bluetooth first)\n", mode, bt);
+	} else {
+		IOLog("OP2 WIFI: wifi=%u: kernel_thread_start failed, Wi-Fi not started\n", mode);
 	}
+	return armed;
+}
+
+/*
+ * iOS 15: the IOService that starts the thread (iokit/KernelConfigTables.cpp matches it on IOResources, as OP2Battery).
+ * It stays in the registry only while Wi-Fi is armed (boot-arg wifi=1..12), with the mode as a property; otherwise
+ * start() fails and IOKit drops it, so a kernel without the boot-arg behaves as one without the driver.
+ */
+class OP2Wifi : public IOService {
+	OSDeclareDefaultStructors(OP2Wifi);
+public:
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(OP2Wifi, IOService);
+
+bool
+OP2Wifi::start(IOService *provider)
+{
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	if (!op2_wifi_start()) {
+		return false;
+	}
+	setProperty("OP2WifiMode", (unsigned long long)gMode, 32);
+	registerService();
+	return true;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */

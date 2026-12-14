@@ -5,7 +5,8 @@ Reads, if present:
   firmware/qca6174/firmware-6.bin   ath10k's QCA6174 hw3.0 firmware from linux-firmware
                                     (ath10k/QCA6174/hw3.0/firmware-6.bin, decompressed if it came as .zst/.xz)
   firmware/qca6174/bdwlan30.bin     this phone's board data (calibration), from its Android firmware
-and writes xnu/xnu-4903.270.47/iokit/Kernel/arm/op2_wifi_fw.h, which OP2Ath10k.cpp includes when it exists.
+and writes xnu/xnu-8020.140.41/iokit/Kernel/arm/op2_wifi_fw.h (branch ios15; main: xnu-4903.270.47), which
+OP2Ath10k.cpp includes when it exists.
 Both paths are gitignored: the firmware is Qualcomm's and stays out of the public repository.
 Without the two files the header is removed and Wi-Fi step 2c (wifi=5) reports that no firmware is built in.
 
@@ -14,7 +15,7 @@ Also reads, if present:
                                     line, its password on the second (none, or an empty line: an open network)
 and writes op2_wifi_net.h (gitignored too) with the name and the WPA2 pairwise master key derived from the
 password (PBKDF2-HMAC-SHA1, 4096 rounds, as wpa_passphrase does). The password itself is not written anywhere.
-Run by tools/build-xnu.sh before every kernel build; touches OP2Ath10k.cpp when the header changes so an
+Run by tools/build-ios15.sh (main: tools/build-xnu.sh) before every kernel build; touches OP2Ath10k.cpp when the header changes so an
 incremental build recompiles it.
 """
 import hashlib
@@ -24,7 +25,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.environ.get("OP2_WIFI_FW_DIR", os.path.join(ROOT, "firmware", "qca6174"))
-ARM = os.environ.get("OP2_WIFI_FW_OUT_DIR", os.path.join(ROOT, "xnu", "xnu-4903.270.47", "iokit", "Kernel", "arm"))
+ARM = os.environ.get("OP2_WIFI_FW_OUT_DIR", os.path.join(ROOT, "xnu", "xnu-8020.140.41", "iokit", "Kernel", "arm"))
 OUT = os.path.join(ARM, "op2_wifi_fw.h")
 NET_OUT = os.path.join(ARM, "op2_wifi_net.h")
 CPP = os.path.join(ARM, "OP2Ath10k.cpp")
