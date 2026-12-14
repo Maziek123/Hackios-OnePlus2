@@ -705,9 +705,9 @@ AppleCLCD::drawProgressBar(uint32_t percent)
 	int32_t bar_w = 440;
 	int32_t bar_h = 12;
 	int32_t bx0 = (int32_t)(fWidth / 2) - (bar_w / 2); /* 540 - 220 = 320 */
-	int32_t by0 = 1090;   /* 60 px below the logo (logo 780..1030); was 1030 under the 237 px Apple logo */
+	int32_t by0 = 1145;   /* 60 px below the logo (logo 835..1085); was 1030 under the 237 px Apple logo */
 	int32_t bx1 = bx0 + bar_w;                          /* 760 */
-	int32_t by1 = by0 + bar_h;                          /* 1102 */
+	int32_t by1 = by0 + bar_h;                          /* 1157 */
 	if (percent > 100) percent = 100;
 	int32_t fill_x = bx0 + (bar_w * (int32_t)percent) / 100;
 
@@ -1516,9 +1516,9 @@ AppleCLCD::start(IOService *provider)
 
 		/* 2. Boot logo (tools/mklogo.py, from tools/logo/; the same picture iOS shows next, in ProgressUI) */
 		int32_t lx0 = (int32_t)(fWidth / 2) - (APPLE_LOGO_WIDTH / 2);   /* 540 - 97 = 443 */
-		/* Centred at y=905, where iOS's boot UI (ProgressUI apple-logo@3x) puts the same picture, so it does not jump
-		 * when iOS takes over (measured on the phone, 14 December; was 850). */
-		int32_t ly0 = 905 - (APPLE_LOGO_HEIGHT / 2);                    /* 905 - 125 = 780 */
+		/* Centred on the screen (y=960). iOS's boot UI centres its picture at y=905, so tools/mklogo.py pads the iOS
+		 * picture with 110 clear rows on top: both stages show the logo at the same place (user, 14 December). */
+		int32_t ly0 = 960 - (APPLE_LOGO_HEIGHT / 2);                    /* 960 - 125 = 835 */
 
 		for (int32_t ly = 0; ly < APPLE_LOGO_HEIGHT; ly++) {
 			int32_t y = ly0 + ly;

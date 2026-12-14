@@ -5,8 +5,9 @@ mklogo.py: the boot logo, from an SVG, for both boot stages (2026-12-14).
   python3 tools/mklogo.py [SVG] [HEIGHT]      default tools/logo/hackios-logo-colour.svg, 250 px tall
 
 The boot has two stages. With the progress bar: the kernel draws it (OP2Framebuffer.cpp, the RGB picture in
-iokit/Kernel/arm/apple_logo.h, already blended over black, centred at y=905). Without the bar: iOS draws it (backboardd's
-boot UI, ProgressUI.framework/apple-logo@3x~iphone.png, RGBA, also centred at y=905). Both come from one picture:
+iokit/Kernel/arm/apple_logo.h, already blended over black, centred on the screen at y=960). Without the bar: iOS draws it
+(backboardd's boot UI, ProgressUI.framework/apple-logo@3x~iphone.png, RGBA), centring the picture at y=905, so the
+PNG gets 2 x 55 clear rows on top and the logo lands at y=960 too. Both come from one picture:
   xnu/xnu-8020.140.41/iokit/Kernel/arm/apple_logo.h   kernel stage (needs a kernel build)
   out/logo/apple-logo@3x~iphone.png                   iOS stage, for tools/op2hfsw.py (see below)
   out/logo/preview.png                                the kernel stage as the panel shows it, at half size
@@ -24,7 +25,8 @@ SVG = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'tools/logo/hacki
 H = int(sys.argv[2]) if len(sys.argv) > 2 else 250
 HDR = os.path.join(ROOT, 'xnu/xnu-8020.140.41/iokit/Kernel/arm/apple_logo.h')
 OUT = os.path.join(ROOT, 'out/logo')
-CENTRE_Y, BAR_Y, LIMIT = 905, 1090, 8192
+CENTRE_Y, BAR_Y, LIMIT = 960, 1145, 8192   # screen middle; bar 60 px below the logo
+IOS_CENTRE_Y = 905                         # where iOS's boot UI centres its picture (measured 14 December)
 
 
 def chunk(t, c):
@@ -125,8 +127,9 @@ print('wrote', os.path.relpath(HDR, ROOT))
 
 # iOS stage: RGBA, colour un-premultiplied; fully transparent pixels white, which compresses best
 os.makedirs(OUT, exist_ok=True)
+PAD = 2 * (CENTRE_Y - IOS_CENTRE_Y)           # clear rows on top of the iOS picture
 def rgba_rows(q):
-    rows = []
+    rows = [b'\xff\xff\xff\x00' * W] * PAD
     for y in range(H):
         r = bytearray()
         for x in range(W):
@@ -155,11 +158,11 @@ def palette_png(rows):
         if p not in near:
             near[p] = min(range(1, len(pal)), key=lambda j: sum((p[i] - pal[j][i]) ** 2 * (2 if i == 3 else 1) for i in range(4)))
         return near[p]
-    idx = [bytes(index(P[y * W + x]) for x in range(W)) for y in range(H)]
-    head, idat = png(W, H, 3, idx)
+    idx = [bytes(index(P[y * W + x]) for x in range(W)) for y in range(len(rows))]
+    head, idat = png(W, len(rows), 3, idx)
     return (head + chunk(b'PLTE', b''.join(bytes(p[:3]) for p in pal)) + chunk(b'tRNS', bytes(p[3] for p in pal)) +
             chunk(b'IDAT', idat) + chunk(b'IEND', b'')), len(pal)
-head, idat = png(W, H, 6, rgba_rows(1)); data = head + chunk(b'IDAT', idat) + chunk(b'IEND', b''); kind = 'RGBA'
+head, idat = png(W, H + PAD, 6, rgba_rows(1)); data = head + chunk(b'IDAT', idat) + chunk(b'IEND', b''); kind = 'RGBA'
 if len(data) > LIMIT:
     data, n = palette_png(rgba_rows(1)); kind = '%d-colour palette' % n
 p = os.path.join(OUT, 'apple-logo@3x~iphone.png'); open(p, 'wb').write(data)
