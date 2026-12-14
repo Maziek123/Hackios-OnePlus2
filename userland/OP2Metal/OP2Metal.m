@@ -184,6 +184,14 @@ static void *watchdogThread(void *arg);
 static void
 mtlLogSink(const char *line)
 {
+	/* the 5 s job counts (op2mtl jobs_report) must not depend on what is left of op2_trace's 700 lines: on 2026-12-13
+	 * backboardd had used them up before the first animation */
+	if (strncmp(line, "jobs ", 5) == 0) {
+		char l[128];
+		snprintf(l, sizeof l, "M %s: L %.108s", getprogname(), line);
+		kernelLog(l);
+		return;
+	}
 	op2_trace("L %.100s", line);
 }
 
@@ -1182,6 +1190,7 @@ struct op2_texture {
 	NSUInteger arrayLength, layerCount;
 	id parent;
 	NSUInteger parentLevel, parentSlice;
+	BOOL fbOnly;             /* the descriptor's framebufferOnly, see textureIsFramebufferOnly */
 };
 static volatile uint64_t gFrameGen = 1;   /* bumped by every GPU commit */
 
@@ -1509,6 +1518,8 @@ bytesPerPixel(NSUInteger fmt)
 	case 20: case 22: case 23: case 24: case 25:                     /* R16 */
 	case 30: case 31: case 32: case 33: case 34:                     /* RG8 */
 	case 40: case 41: case 42: case 43: return 2;                    /* packed 16-bit */
+	case 250: return 2;                                              /* Depth16Unorm */
+	case 253: return 1;                                              /* Stencil8 */
 	case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115: return 8;   /* RG32, RGBA16 */
 	case 123: case 124: case 125: return 16;                         /* RGBA32 */
 	default: return 4;
@@ -1692,6 +1703,7 @@ textureNewView(id self, __unused SEL _cmd, NSUInteger format, NSUInteger type, N
 	t->width = MAX((NSUInteger)1, s->width >> levels.location);
 	t->height = MAX((NSUInteger)1, s->height >> levels.location);
 	t->usage = s->usage;
+	t->fbOnly = s->fbOnly;
 	t->uniqueID = ++gNextViewID;
 	t->levels = levels.length;
 	t->storageMode = s->storageMode;
@@ -1745,6 +1757,31 @@ textureParentSlice(id self, __unused SEL _cmd)
 {
 	struct op2_texture *t = textureOf(self);
 	return t ? t->parentSlice : 0;
+}
+
+/*
+ * isFramebufferOnly (2026-12-14). Not answered before, so 0 from the forwarder. Jet (SpriteKit's renderer) asks it to
+ * tell the screen from an offscreen texture and turns its viewport upside down for the latter: Flappy Bird was drawn
+ * upside down, with the touches the right way up. CAMetalLayer sets it on the descriptor of its drawables (private
+ * property of MTLTextureDescriptorInternal) when the layer's framebufferOnly is on, which is the default.
+ */
+static BOOL
+descriptorFramebufferOnly(id d)
+{
+	static const char *const names[] = { "framebufferOnly", "isFramebufferOnly" };
+	for (unsigned i = 0; d && i < 2; i++) {
+		SEL sel = sel_registerName(names[i]);
+		if ([d respondsToSelector:sel])
+			return ((BOOL (*)(id, SEL))objc_msgSend)(d, sel);
+	}
+	return NO;
+}
+
+static BOOL
+textureIsFramebufferOnly(id self, __unused SEL _cmd)
+{
+	struct op2_texture *t = textureOf(self);
+	return t ? t->fbOnly : NO;
 }
 
 static NSUInteger
@@ -1859,6 +1896,7 @@ deviceNewTextureIOSurface(id self, SEL _cmd, id descriptor, void *surface, NSUIn
 	t->usage = [descriptor respondsToSelector:@selector(usage)] ? [descriptor usage] : (0x01 | 0x04);
 	t->iosurface = surface ? (void *)CFRetain(surface) : NULL;   /* the texture keeps its surface alive */
 	t->plane = plane;
+	t->fbOnly = descriptorFramebufferOnly(descriptor);
 	t->uniqueID = ++gNextTexID;
 	t->isDrawable = YES;
 	t->allocatedSize = t->width * t->height * 4;
@@ -1910,8 +1948,9 @@ deviceNewTextureIOSurface(id self, SEL _cmd, id descriptor, void *surface, NSUIn
 		if (!t->gpu)
 			op2_log(@"G iosurface texture not on the GPU: %s", M.last_error());
 	}
-	op2_log(@"Created IOSurface texture %p (%lux%lu, fmt %lu, id %llu)",
-	        tex, (unsigned long)t->width, (unsigned long)t->height, (unsigned long)t->pixelFormat, (unsigned long long)t->uniqueID);
+	op2_log(@"Created IOSurface texture %p (%lux%lu, fmt %lu, id %llu%s)",
+	        tex, (unsigned long)t->width, (unsigned long)t->height, (unsigned long)t->pixelFormat, (unsigned long long)t->uniqueID,
+	        t->fbOnly ? ", framebuffer only" : "");
 	return tex;
 }
 
@@ -1938,6 +1977,7 @@ deviceNewTexture(id self, __unused SEL _cmd, id descriptor)
 	t->usage = [descriptor respondsToSelector:@selector(usage)] ? [descriptor usage] : (0x01 | 0x04);
 	t->iosurface = NULL;
 	t->plane = 0;
+	t->fbOnly = descriptorFramebufferOnly(descriptor);
 	t->uniqueID = ++gNextTexID;
 	t->isDrawable = NO;
 	t->allocatedSize = t->width * t->height * 4;
@@ -2520,6 +2560,97 @@ deviceNewSampler(__unused id self, __unused SEL _cmd, MTLSamplerDescriptor *d)
 	return s;
 }
 
+/*
+ * ---- Depth and stencil (2026-12-14) ----
+ * op2mtl's depth calls (optional symbols, looked up once): without them passes draw without a depth buffer, as before.
+ * SpriteKit and SceneKit make a Depth32Float_Stencil8 texture (260) and set depth and stencil state on every pass;
+ * CoreAnimation does neither, and its passes go through M.pass_begin as always.
+ */
+static struct {
+	bool (*pass_begin)(op2mtl_device *, const struct op2mtl_pass_attachment *, const struct op2mtl_pass_depth *);
+	op2mtl_depth_state *(*state_new)(op2mtl_device *, const struct op2mtl_depth_desc *);
+	void (*state_free)(op2mtl_depth_state *);
+	void (*set_state)(op2mtl_device *, op2mtl_depth_state *);
+	void (*set_stencil_ref)(op2mtl_device *, uint32_t, uint32_t);
+	void (*set_raster)(op2mtl_device *, const struct op2mtl_raster *);
+} DS;
+
+/* YES when op2mtl has depth; only after mtl() */
+static BOOL
+depthLookup(void)
+{
+	static dispatch_once_t once;
+	static BOOL have;
+	if (!gMtlHandle)
+		return NO;
+	dispatch_once(&once, ^{
+		DS.pass_begin = dlsym(gMtlHandle, "op2mtl_pass_begin_depth");
+		DS.state_new = dlsym(gMtlHandle, "op2mtl_depth_state_new");
+		DS.state_free = dlsym(gMtlHandle, "op2mtl_depth_state_free");
+		DS.set_state = dlsym(gMtlHandle, "op2mtl_set_depth_state");
+		DS.set_stencil_ref = dlsym(gMtlHandle, "op2mtl_set_stencil_ref");
+		DS.set_raster = dlsym(gMtlHandle, "op2mtl_set_raster");
+		have = DS.pass_begin && DS.state_new && DS.state_free && DS.set_state && DS.set_stencil_ref && DS.set_raster;
+		if (!have)
+			op2_log(@"G op2mtl has no depth calls: passes draw without a depth buffer");
+	});
+	return have;
+}
+
+static Class gDepthStateClass;
+
+static void
+depthStateFree(void *state)
+{
+	DS.state_free((op2mtl_depth_state *)state);
+}
+
+static void
+depthStateDealloc(__unsafe_unretained id self, SEL _cmd)
+{
+	deallocWith(self, _cmd, gDepthStateClass, depthStateFree);
+}
+
+static op2mtl_depth_state *
+depthStateOf(id s)
+{
+	void **slot = s ? stateOf(s) : NULL;
+	return slot ? (op2mtl_depth_state *)*slot : NULL;
+}
+
+static struct op2mtl_stencil_face
+stencilFace(MTLStencilDescriptor *f)
+{
+	if (!f)
+		return (struct op2mtl_stencil_face){ .compare = MTLCompareFunctionAlways, .read_mask = 0xff, .write_mask = 0xff };
+	return (struct op2mtl_stencil_face){
+		.compare = (uint32_t)f.stencilCompareFunction, .fail = (uint32_t)f.stencilFailureOperation,
+		.depth_fail = (uint32_t)f.depthFailureOperation, .pass = (uint32_t)f.depthStencilPassOperation,
+		.read_mask = f.readMask, .write_mask = f.writeMask,
+	};
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewDepthStencilState(__unused id self, __unused SEL _cmd, MTLDepthStencilDescriptor *d)
+{
+	if (gDepthStateClass == Nil)
+		return nil;
+	id s = [[gDepthStateClass alloc] init];
+	void **slot = stateOf(s);
+	op2mtl_device *dev = mtl();
+	if (slot && dev && d && depthLookup()) {
+		struct op2mtl_depth_desc dd = {
+			.compare = (uint32_t)d.depthCompareFunction, .write = d.depthWriteEnabled,
+			.front = stencilFace(d.frontFaceStencil), .back = stencilFace(d.backFaceStencil),
+		};
+		*slot = DS.state_new(dev, &dd);
+		op2_trace("Z state cmp %u write %d front %u:%u,%u,%u back %u:%u,%u,%u", dd.compare, dd.write, dd.front.compare,
+		          dd.front.fail, dd.front.depth_fail, dd.front.pass, dd.back.compare, dd.back.fail, dd.back.depth_fail,
+		          dd.back.pass);
+	}
+	return s;
+}
+
 /* ---- Render pipeline states ---- */
 struct op2_pipeline {
 	op2mtl_pipeline *gpu;   /* NULL: did not compile (logged); draws with it are skipped */
@@ -2592,6 +2723,19 @@ constantsText(const struct op2mtl_function *fn, char *out, size_t cap)
 		                      (unsigned long long)fn->constants[i].bits);
 }
 
+/* a pipeline that only writes depth (a shadow map): a depth or stencil format, no colour one and no fragment function */
+static BOOL
+depthOnlyPipeline(MTLRenderPipelineDescriptor *pd)
+{
+	if (pd.fragmentFunction || !pd.vertexFunction ||
+	    (pd.depthAttachmentPixelFormat == MTLPixelFormatInvalid && pd.stencilAttachmentPixelFormat == MTLPixelFormatInvalid))
+		return NO;
+	for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++)
+		if (pd.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid)
+			return NO;
+	return depthLookup();
+}
+
 OP2_RETURNS_RETAINED static id
 deviceNewRenderPipelineState(__unused id self, __unused SEL _cmd, MTLRenderPipelineDescriptor *pd,
                              __unused NSError **error)
@@ -2615,8 +2759,13 @@ deviceNewRenderPipelineState(__unused id self, __unused SEL _cmd, MTLRenderPipel
 	struct op2mtl_pipeline_desc *d = calloc(1, sizeof *d);
 	if (!d)
 		return pipeline;
+	BOOL depthOnly = depthOnlyPipeline(pd);
+	if (depthOnly) {
+		strlcpy(p->f, "depth-only", sizeof p->f);
+		d->fragment.name = p->f;   /* and no library: op2mtl makes an empty fragment function */
+	}
 	if (!fillFunction(&d->vertex, pd.vertexFunction, p->v, sizeof p->v) ||
-	    !fillFunction(&d->fragment, pd.fragmentFunction, p->f, sizeof p->f)) {
+	    (!depthOnly && !fillFunction(&d->fragment, pd.fragmentFunction, p->f, sizeof p->f))) {
 		op2_log(@"G pipeline #%u: vertex %@ / fragment %@ not on the GPU", p->serial, pd.vertexFunction.name,
 		        pd.fragmentFunction.name);
 		/* blur pipelines arrive like this (FABLE-REVIEW H/I): what IS in the descriptor, and who asked */
@@ -2679,6 +2828,9 @@ deviceNewRenderPipelineState(__unused id self, __unused SEL _cmd, MTLRenderPipel
 	op2_trace("P%u %s %.0fms fmt %u bl %u %u/%u %u,%u,%u,%u wm %x fc %s", p->serial, p->gpu ? "ok" : "FAILED", ms,
 	          c0->pixel_format, c0->blending, c0->rgb_op, c0->alpha_op, c0->src_rgb, c0->dst_rgb, c0->src_alpha,
 	          c0->dst_alpha, c0->write_mask, fc);
+	if (pd.depthAttachmentPixelFormat != MTLPixelFormatInvalid || pd.stencilAttachmentPixelFormat != MTLPixelFormatInvalid)
+		op2_trace("P%u depth fmt %lu stencil fmt %lu", p->serial, (unsigned long)pd.depthAttachmentPixelFormat,
+		          (unsigned long)pd.stencilAttachmentPixelFormat);
 	static char lastAttrs[100];
 	if (ak && strcmp(attrs, lastAttrs)) {
 		strlcpy(lastAttrs, attrs, sizeof lastAttrs);
@@ -2688,6 +2840,140 @@ deviceNewRenderPipelineState(__unused id self, __unused SEL _cmd, MTLRenderPipel
 		op2_trace("P%u error: %.100s", p->serial, M.last_error());
 	free(d);
 	return pipeline;
+}
+
+/*
+ * Pipeline reflection (2026-12-13). SpriteKit (Jet's create_render_mode) makes its pipelines with
+ * newRenderPipelineStateWithDescriptor:options:reflection:error:, asserts on nil, which Apple's inherited version
+ * returned (Flappy Bird: SIGABRT at its first frame), and then binds every buffer, texture and sampler by the NAME
+ * the reflection gives: without it nothing would be bound. The names are in the functions' AIR (op2mtl).
+ */
+@interface OP2MetalArgument : NSObject
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic) NSUInteger type, access, index, bufferAlignment, bufferDataSize, bufferDataType, textureType,
+	textureDataType, arrayLength, threadgroupMemoryAlignment, threadgroupMemoryDataSize;
+@property (nonatomic, getter=isActive) BOOL active;
+@property (nonatomic) BOOL isDepthTexture;
+@property (nonatomic, strong) id bufferStructType, bufferPointerType;
+@end
+@implementation OP2MetalArgument
+- (NSString *)description
+{
+	return [NSString stringWithFormat:@"<OP2MetalArgument %@ type %lu index %lu>", self.name,
+	                                  (unsigned long)self.type, (unsigned long)self.index];
+}
+@end
+
+@interface OP2MetalRenderReflection : NSObject
+@property (nonatomic, copy) NSArray *vertexArguments, *fragmentArguments, *tileArguments;
+@end
+@implementation OP2MetalRenderReflection
+@end
+
+static NSArray *
+functionArguments(id function)
+{
+	static unsigned (*get)(op2mtl_library *, const char *, struct op2mtl_argument *, unsigned);
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		get = gMtlHandle ? dlsym(gMtlHandle, "op2mtl_function_arguments") : NULL;
+	});
+	struct op2_function *f = function ? functionOf(function) : NULL;
+	struct op2_library *lib = f ? libraryOf(f->library) : NULL;
+	op2mtl_library *gl = lib ? libraryGPU(lib) : NULL;
+	NSMutableArray *list = [NSMutableArray array];
+	if (!get || !gl)
+		return list;
+	struct op2mtl_argument a[64];
+	unsigned n = get(gl, [f->name UTF8String], a, 64);
+	for (unsigned i = 0; i < n && i < 64; i++) {
+		OP2MetalArgument *o = [OP2MetalArgument new];
+		o.name = [NSString stringWithUTF8String:a[i].name] ?: @"";
+		o.type = a[i].type;
+		o.access = a[i].access;
+		o.index = a[i].index;
+		o.active = a[i].active;
+		o.arrayLength = a[i].array_length;
+		if (a[i].type == 0) {
+			o.bufferDataSize = a[i].size;
+			o.bufferAlignment = a[i].align;
+			o.bufferDataType = a[i].data_type;
+		} else if (a[i].type == 1) {
+			o.threadgroupMemoryDataSize = a[i].size;
+			o.threadgroupMemoryAlignment = a[i].align;
+		} else if (a[i].type == 2) {
+			o.textureType = a[i].texture_type;
+			o.textureDataType = a[i].data_type;
+			o.isDepthTexture = a[i].depth;
+		}
+		[list addObject:o];
+	}
+	return list;
+}
+
+static id
+renderReflection(MTLRenderPipelineDescriptor *pd)
+{
+	OP2MetalRenderReflection *r = [OP2MetalRenderReflection new];
+	NSMutableArray *v = [functionArguments(pd.vertexFunction) mutableCopy];
+	/* Metal lists the vertex descriptor's buffers too, as vertexBuffer.N */
+	MTLVertexDescriptor *vd = pd.vertexDescriptor;
+	for (NSUInteger i = 0; vd && i < OP2MTL_MAX_BUFFERS; i++) {
+		if (!vd.layouts[i].stride)
+			continue;
+		OP2MetalArgument *o = [OP2MetalArgument new];
+		o.name = [NSString stringWithFormat:@"vertexBuffer.%lu", (unsigned long)i];
+		o.index = i;
+		o.active = YES;
+		o.arrayLength = 1;
+		o.bufferDataSize = vd.layouts[i].stride;
+		o.bufferAlignment = 4;
+		o.bufferDataType = 1;
+		[v addObject:o];
+	}
+	r.vertexArguments = v;
+	r.fragmentArguments = functionArguments(pd.fragmentFunction);
+	r.tileArguments = @[];
+	static unsigned said;
+	if (said++ < 12) {
+		NSMutableString *s = [NSMutableString string];
+		for (OP2MetalArgument *o in r.vertexArguments)
+			[s appendFormat:@" %@=%c%lu", o.name, "bgts"[o.type & 3], (unsigned long)o.index];
+		[s appendString:@" |"];
+		for (OP2MetalArgument *o in r.fragmentArguments)
+			[s appendFormat:@" %@=%c%lu", o.name, "bgts"[o.type & 3], (unsigned long)o.index];
+		op2_trace("G reflection %s:%s", [pd.vertexFunction.name UTF8String] ?: "-", [s UTF8String]);
+	}
+	return r;
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewRenderPipelineStateReflection(id self, SEL _cmd, MTLRenderPipelineDescriptor *pd, NSUInteger options,
+                                       id *reflection, NSError **error)
+{
+	if (error)
+		*error = nil;
+	id p = deviceNewRenderPipelineState(self, _cmd, pd, error);
+	if (reflection)
+		*reflection = (options & 3) && pd ? renderReflection(pd) : nil;
+	return p;
+}
+
+static void
+deviceNewRenderPipelineStateAsync(id self, SEL _cmd, MTLRenderPipelineDescriptor *pd, void (^handler)(id, NSError *))
+{
+	id p = deviceNewRenderPipelineState(self, _cmd, pd, NULL);
+	if (handler)
+		handler(p, nil);
+}
+
+static void
+deviceNewRenderPipelineStateReflectionAsync(id self, SEL _cmd, MTLRenderPipelineDescriptor *pd, NSUInteger options,
+                                            void (^handler)(id, id, NSError *))
+{
+	id p = deviceNewRenderPipelineState(self, _cmd, pd, NULL);
+	if (handler)
+		handler(p, (options & 3) && pd ? renderReflection(pd) : nil, nil);
 }
 
 /* ---- Render command encoders ---- */
@@ -2700,6 +2986,9 @@ struct op2_encoder {
 	op2mtl_texture *att0;     /* 2026-12-05 diagnostic: colour 0, read back at endEncoding for the first passes */
 	unsigned att0w, att0h, passNo, drawsAtBegin;
 	op2mtl_texture *levelView[OP2MTL_MAX_COLOR];   /* an attachment's level/slice, freed after the pass */
+	op2mtl_texture *zsView;   /* the depth/stencil attachment's, likewise */
+	id depthState;            /* kept until the pass ends (Metal's encoder keeps it: the app may let go of it) */
+	struct op2mtl_raster raster;   /* culling, winding, clip mode, bias as last set */
 };
 
 /* one whole frame logged, draw by draw (round fable-22: icons and dock missing under metal=2): the first commit
@@ -2732,6 +3021,12 @@ encoderClose(struct op2_encoder *e)
 			e->levelView[i] = NULL;
 		}
 	}
+	if (e && e->zsView) {
+		M.texture_free(e->zsView);
+		e->zsView = NULL;
+	}
+	if (e)
+		e->depthState = nil;
 }
 
 static void
@@ -2753,6 +3048,46 @@ encOf(id self)
 	void **slot = stateOf(self);
 	struct op2_encoder *e = slot ? (struct op2_encoder *)*slot : NULL;
 	return e && e->gpu ? e : NULL;
+}
+
+/* the pass's depth and stencil attachments for op2mtl; NO when there are none it can use (the pass draws without) */
+static BOOL
+passDepth(struct op2_encoder *e, MTLRenderPassDescriptor *rpd, struct op2mtl_pass_depth *zs)
+{
+	MTLRenderPassDepthAttachmentDescriptor *da = rpd.depthAttachment;
+	MTLRenderPassStencilAttachmentDescriptor *sa = rpd.stencilAttachment;
+	id dt = da.texture, st = sa.texture;
+	if ((!dt && !st) || !depthLookup())
+		return NO;
+	struct op2_texture *d = dt ? textureOf(dt) : NULL, *s = st ? textureOf(st) : NULL;
+	if ((dt && (!d || !d->gpu)) || (st && (!s || !s->gpu))) {
+		op2_log(@"G pass without depth: its depth fmt %lu / stencil fmt %lu is not a GPU texture",
+		        d ? (unsigned long)d->pixelFormat : 0UL, s ? (unsigned long)s->pixelFormat : 0UL);
+		return NO;
+	}
+	op2mtl_texture *dg = d ? d->gpu : NULL, *sg = s ? s->gpu : NULL;
+	NSUInteger lv = d ? da.level : sa.level, sl = d ? da.slice : sa.slice;
+	BOOL one = !d || !s || (dt == st && sa.level == lv && sa.slice == sl);
+	if (lv || sl) {   /* a one-level, one-layer view, as for colour */
+		blitLookup();
+		e->zsView = BL.view_layers ? BL.view_layers(d ? dg : sg, 0, (uint32_t)lv, 1, (uint32_t)sl, 1, 0) : NULL;
+		if (!e->zsView) {
+			op2_log(@"G pass without depth: level %lu slice %lu: %s", (unsigned long)lv, (unsigned long)sl, M.last_error());
+			return NO;
+		}
+		if (d)
+			dg = e->zsView;
+		if (s && one)
+			sg = e->zsView;
+	} else if (d && s && dt == st && !one) {
+		sg = NULL;   /* the stencil of another level or slice of the depth texture: left out */
+		op2_log(@"G pass without stencil: another level or slice than the depth");
+	}
+	*zs = (struct op2mtl_pass_depth){
+		.depth = dg, .stencil = sg, .depth_load = (uint32_t)da.loadAction, .stencil_load = (uint32_t)sa.loadAction,
+		.clear_depth = da.clearDepth, .clear_stencil = sa.clearStencil,
+	};
+	return YES;
 }
 
 static id
@@ -2835,7 +3170,9 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 		}
 		any = YES;
 	}
-	if (!any)
+	struct op2mtl_pass_depth zs;
+	BOOL depth = passDepth(e, rpd, &zs);
+	if (!any && !depth)
 		return enc;
 	/* 2026-11-17: never wait forever. One global op2mtl context means one pass at a time; WebKit's
 	 * WebContent started a pass on one thread and, mid-pass, dispatch_sync'ed to a queue that wanted
@@ -2865,7 +3202,7 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 		}
 	}
 	busyBegin("a render pass");   /* until endEncoding */
-	if (!M.pass_begin(gMtl, att)) {
+	if (!(depth ? DS.pass_begin(gMtl, att, &zs) : M.pass_begin(gMtl, att))) {
 		busyEnd();
 		op2_log(@"G pass: %s", M.last_error());
 		pthread_mutex_unlock(&gPassLock);
@@ -2934,6 +3271,85 @@ encSetScissor(id self, __unused SEL _cmd, MTLScissorRect r)
 {
 	if (encOf(self))
 		M.set_scissor(gMtl, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
+}
+
+/* depth, stencil and rasterizer state (2026-12-14; were unimplemented). op2mtl forgets all of it at the next pass. */
+static void
+encSetDepthStencilState(id self, __unused SEL _cmd, id state)
+{
+	struct op2_encoder *e = encOf(self);
+	if (!e || !depthLookup())
+		return;
+	DS.set_state(gMtl, depthStateOf(state));
+	e->depthState = state;
+}
+
+static void
+encSetStencilRefs(id self, __unused SEL _cmd, uint32_t front, uint32_t back)
+{
+	if (encOf(self) && depthLookup())
+		DS.set_stencil_ref(gMtl, front, back);
+}
+
+static void
+encSetStencilRef(id self, SEL _cmd, uint32_t ref)
+{
+	encSetStencilRefs(self, _cmd, ref, ref);
+}
+
+static void
+encSetRaster(struct op2_encoder *e, struct op2mtl_raster r)
+{
+	if (memcmp(&e->raster, &r, sizeof r) == 0 || !depthLookup())
+		return;
+	e->raster = r;
+	DS.set_raster(gMtl, &e->raster);
+}
+
+static void
+encSetCullMode(id self, __unused SEL _cmd, NSUInteger mode)
+{
+	struct op2_encoder *e = encOf(self);
+	if (!e)
+		return;
+	struct op2mtl_raster r = e->raster;
+	r.cull = (uint32_t)mode;
+	encSetRaster(e, r);
+}
+
+static void
+encSetWinding(id self, __unused SEL _cmd, NSUInteger winding)
+{
+	struct op2_encoder *e = encOf(self);
+	if (!e)
+		return;
+	struct op2mtl_raster r = e->raster;
+	r.winding = (uint32_t)winding;
+	encSetRaster(e, r);
+}
+
+static void
+encSetDepthClipMode(id self, __unused SEL _cmd, NSUInteger mode)
+{
+	struct op2_encoder *e = encOf(self);
+	if (!e)
+		return;
+	struct op2mtl_raster r = e->raster;
+	r.clip = (uint32_t)mode;
+	encSetRaster(e, r);
+}
+
+static void
+encSetDepthBias(id self, __unused SEL _cmd, float bias, float slope, float clamp)
+{
+	struct op2_encoder *e = encOf(self);
+	if (!e)
+		return;
+	struct op2mtl_raster r = e->raster;
+	r.bias = bias;
+	r.slope = slope;
+	r.clamp = clamp;
+	encSetRaster(e, r);
 }
 
 /* a buffer that is not a GPU buffer (newBufferWithBytesNoCopy) goes in as a copy of its bytes from offset */
@@ -3262,8 +3678,16 @@ encDraw1(id self, SEL _cmd, NSUInteger prim, NSUInteger start, NSUInteger count)
 static void
 captureMaybe(unsigned commit)
 {
-	static double sinceBoot;
-	(void)sinceBoot;
+	/*
+	 * Off unless /private/var/tmp/op2capture exists when the process first draws (2026-12-14): the read-back and the
+	 * file write happen in the commit, under its locks. Flappy Bird stood still for about 2 s at each of them, twice
+	 * in 90 s. Screenshots come from the kernel now (tools/op2remote.py shot).
+	 */
+	static int on = -1;
+	if (on < 0)
+		on = access("/private/var/tmp/op2capture", F_OK) == 0;
+	if (!on)
+		return;
 	if (gCapLast && msSince(gCapLast) < 40000)
 		return;
 	pthread_mutex_lock(&gCapLock);
@@ -4140,7 +4564,6 @@ static const struct stubSpec {
 	const char *base;
 	const char *protocol;
 } gStubSpecs[] = {
-	{ "newDepthStencilStateWithDescriptor:", "OP2MetalDepthStencilState", "_MTLDepthStencilState", "MTLDepthStencilState" },
 	{ "newEventWithOptions:", "OP2MetalEvent", "_MTLEvent", "MTLEvent" },
 	{ "newFence", "OP2MetalFence", "_MTLFence", "MTLFence" },
 };
@@ -4265,6 +4688,14 @@ shownToThisProcess(void)
 			char n[12];
 			snprintf(n, sizeof n, "%d", MAX(0, atoi(b + 11)));
 			setenv("OP2MTL_BARRIER", n, 1);
+		}
+		/* op2depth=N (2026-12-14): 0 passes draw without their depth buffer, as before; 2 Depth32Float_Stencil8 is
+		 * stored as Z24S8 (op2mtl depth_init); 1 or absent: depth as asked for */
+		const char *z = strstr(args, "op2depth=");
+		if (z != NULL) {
+			char n[12];
+			snprintf(n, sizeof n, "%d", MAX(0, atoi(z + 9)));
+			setenv("OP2MTL_DEPTH", n, 1);
 		}
 		const char *at = strstr(args, "metal=");
 		if (at != NULL) {
@@ -4657,6 +5088,12 @@ registerOP2Metal(void)
 	class_addMethod(device, sel_registerName("newTextureWithBytesNoCopy:length:descriptor:deallocator:"),
 	                (IMP)deviceNewTextureBytesNoCopy, "@@:^vQ@@?");
 	class_addMethod(device, sel_registerName("newRenderPipelineStateWithDescriptor:error:"), (IMP)deviceNewRenderPipelineState, "@@:@^@");
+	class_addMethod(device, sel_registerName("newRenderPipelineStateWithDescriptor:options:reflection:error:"),
+	                (IMP)deviceNewRenderPipelineStateReflection, "@@:@Q^@^@");
+	class_addMethod(device, sel_registerName("newRenderPipelineStateWithDescriptor:completionHandler:"),
+	                (IMP)deviceNewRenderPipelineStateAsync, "v@:@@?");
+	class_addMethod(device, sel_registerName("newRenderPipelineStateWithDescriptor:options:completionHandler:"),
+	                (IMP)deviceNewRenderPipelineStateReflectionAsync, "v@:@Q@?");
 
 	class_addMethod(device, sel_registerName("newLibraryWithURL:error:"), (IMP)deviceNewLibraryURL, "@@:@^@");
 	class_addMethod(device, sel_registerName("newLibraryWithFile:error:"), (IMP)deviceNewLibraryFile, "@@:@^@");
@@ -4766,6 +5203,14 @@ registerOP2Metal(void)
 		class_addMethod(E, sel_registerName("setRenderPipelineState:"), (IMP)encSetPipeline, "v@:@");
 		class_addMethod(E, sel_registerName("setViewport:"), (IMP)encSetViewport, "v@:{?=dddddd}");
 		class_addMethod(E, sel_registerName("setScissorRect:"), (IMP)encSetScissor, "v@:{?=QQQQ}");
+		class_addMethod(E, sel_registerName("setDepthStencilState:"), (IMP)encSetDepthStencilState, "v@:@");
+		class_addMethod(E, sel_registerName("setStencilReferenceValue:"), (IMP)encSetStencilRef, "v@:I");
+		class_addMethod(E, sel_registerName("setStencilFrontReferenceValue:backReferenceValue:"), (IMP)encSetStencilRefs,
+		                "v@:II");
+		class_addMethod(E, sel_registerName("setCullMode:"), (IMP)encSetCullMode, "v@:Q");
+		class_addMethod(E, sel_registerName("setFrontFacingWinding:"), (IMP)encSetWinding, "v@:Q");
+		class_addMethod(E, sel_registerName("setDepthClipMode:"), (IMP)encSetDepthClipMode, "v@:Q");
+		class_addMethod(E, sel_registerName("setDepthBias:slopeScale:clamp:"), (IMP)encSetDepthBias, "v@:fff");
 		class_addMethod(E, sel_registerName("setVertexBuffer:offset:atIndex:"), (IMP)encSetVertexBuffer, "v@:@QQ");
 		class_addMethod(E, sel_registerName("setFragmentBuffer:offset:atIndex:"), (IMP)encSetFragmentBuffer, "v@:@QQ");
 		class_addMethod(E, sel_registerName("setVertexBufferOffset:atIndex:"), (IMP)encSetVertexBufferOffset, "v@:QQ");
@@ -4806,6 +5251,7 @@ registerOP2Metal(void)
 		class_addMethod(gTextureClass, sel_registerName("sampleCount"), (IMP)textureSampleCount, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("arrayLength"), (IMP)textureArrayLength, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("usage"), (IMP)textureUsage, "Q@:");
+		class_addMethod(gTextureClass, sel_registerName("isFramebufferOnly"), (IMP)textureIsFramebufferOnly, "B@:");
 		class_addMethod(gTextureClass, sel_registerName("iosurface"), (IMP)textureIOSurface, "^v@:");
 		class_addMethod(gTextureClass, sel_registerName("iosurfacePlane"), (IMP)textureIOSurfacePlane, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("isDrawable"), (IMP)textureIsDrawable, "B@:");
@@ -4893,6 +5339,13 @@ registerOP2Metal(void)
 	if (gSamplerClass) {
 		objc_registerClassPair(gSamplerClass);
 		class_addMethod(device, sel_registerName("newSamplerStateWithDescriptor:"), (IMP)deviceNewSampler, "@@:@");
+	}
+	gDepthStateClass = makeCustomClass("OP2MetalDepthStencilState", "_MTLDepthStencilState", "MTLDepthStencilState",
+	                                   (IMP)depthStateDealloc);
+	if (gDepthStateClass) {
+		objc_registerClassPair(gDepthStateClass);
+		class_addMethod(device, sel_registerName("newDepthStencilStateWithDescriptor:"), (IMP)deviceNewDepthStencilState,
+		                "@@:@");
 	}
 	installFCHooks();
 	gLayoutClass = makeCustomClass("OP2MetalTextureLayout", "NSObject", NULL, (IMP)layoutDealloc);

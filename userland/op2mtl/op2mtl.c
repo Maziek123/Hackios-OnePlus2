@@ -29,7 +29,11 @@
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/u_inlines.h"
+#include "freedreno/freedreno_resource.h"  /* op2mtl_texture_from_iosurface_plane: the real row length */
 #include "freedreno/freedreno_context.h"   /* op2_fd_stat, op2_fd_barrier_draws (fd4-texture-barrier.patch) */
+#include "freedreno/freedreno_batch.h"     /* depth_sysmem_prep: the depth buffer's registers */
+#include "freedreno/freedreno_resource.h"
+#include "freedreno/a4xx/fd4_format.h"
 #include "freedreno/ir3/ir3_gallium.h"   /* ir3_get_shader: what ir3 made of a fragment function (fb_read) */
 #include "util/u_sampler.h"
 #include "util/u_gen_mipmap.h"
@@ -91,10 +95,22 @@ fail(const char *fmt, ...)
 
 /* -- Metal's numbers -> Gallium's --------------------------------------------------------------------- */
 
+static bool zs_packed;   /* OP2MTL_DEPTH=2: Depth32Float_Stencil8 is stored as Z24S8 (the A/B, depth_init) */
+
 static enum pipe_format
 pixel_format(uint32_t f)
 {
    switch (f) {
+   /* 2026-12-14: depth and stencil (SpriteKit and SceneKit ask for 260). fd4 renders to Z16, Z24S8, Z32F and Z32F_S8
+    * (fd4_pipe2depth; the last one keeps its stencil in a resource of its own). It has no stencil-only buffer:
+    * Stencil8 is a Z24S8 whose depth nobody reads. 261 and 262 are views that read the stencil. */
+   case 250: return PIPE_FORMAT_Z16_UNORM;
+   case 252: return PIPE_FORMAT_Z32_FLOAT;
+   case 253: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   case 260: return zs_packed ? PIPE_FORMAT_Z24_UNORM_S8_UINT : PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   case 261: return zs_packed ? PIPE_FORMAT_X24S8_UINT : PIPE_FORMAT_X32_S8X24_UINT;
+   case 262: return PIPE_FORMAT_X24S8_UINT;
    case 1:   return PIPE_FORMAT_A8_UNORM;
    case 10:  return PIPE_FORMAT_R8_UNORM;
    /* 2026-12-09: the integer, signed and packed formats (SystemCheck metal.store.uint, metal.packed32); the
@@ -299,12 +315,15 @@ primitive(uint32_t p, enum mesa_prim *out)
 #define MAX_TEX 16
 #define MAX_FENCES 64
 
+struct fc_list { bool known; unsigned n; struct air_constant_value *v; };
+
 struct op2mtl_library {
    op2mtl_device *dev;
    void *mem;
    void *data;
    size_t size;
    struct air_metallib lib;
+   struct fc_list *fc;                /* per function of lib: the constants it declares (fc_declared) */
 };
 
 struct op2mtl_buffer {
@@ -323,12 +342,21 @@ struct op2mtl_texture {
    uint32_t w, h;
    uint32_t base;                     /* a view's first level of res (op2mtl_texture_view); 0 for a texture */
    uint32_t layer, layers;            /* first layer of res (cube face / array slice) and how many it shows */
+   bool zs_layout;                    /* Stencil8, Depth32Float_Stencil8: its bytes are not laid out as Metal's */
 };
 
 struct op2mtl_sampler {
    op2mtl_device *dev;
    void *cso;
 };
+
+struct op2mtl_depth_state {
+   op2mtl_device *dev;
+   struct pipe_depth_stencil_alpha_state st;
+   void *cso[4];                      /* by what the pass has (ZS_DEPTH | ZS_STENCIL), made at the first draw */
+};
+#define ZS_DEPTH 1
+#define ZS_STENCIL 2
 
 #define VB_ZERO (-2)                  /* vb_metal[]: the device's zero buffer, not a Metal buffer */
 
@@ -386,6 +414,7 @@ struct op2mtl_device {
    bool solid_rt;                     /* OP2MTL_SOLIDRT (metal=2083): colour 0 only, blend_plain */
    void *blend_plain;                 /* no blending, RGBA written (OP2MTL_SOLIDRT) */
    unsigned big_draws;                /* draws logged into targets >= 1000 wide (draw_log) */
+   unsigned passes, draws;            /* counted for jobs_report */
    unsigned big_passes;               /* passes logged by pass_begin (attachment sizes) */
    void *default_sampler;
    struct pipe_resource *zero_vb;     /* 16 zero bytes: attributes the vertex descriptor leaves out read 0 */
@@ -414,6 +443,18 @@ struct op2mtl_device {
    struct pipe_viewport_state vp;
    struct pipe_scissor_state scissor;
    bool scissor_on;
+
+   /* depth and stencil (2026-12-14); every field is 0 in a pass without a depth attachment that never sets one */
+   bool no_depth;                     /* OP2MTL_DEPTH=0: depth attachments are left out, as before */
+   unsigned zs_has;                   /* this pass: ZS_DEPTH | ZS_STENCIL */
+   op2mtl_depth_state *depth;
+   struct pipe_stencil_ref stencil_ref;
+   struct op2mtl_raster raster;
+   bool raster_set;                   /* raster is not Metal's default: a state out of rast_cache, not rast[] */
+   struct { struct op2mtl_raster key; bool scissor; void *cso; } rast_cache[32];
+   unsigned rast_next;                /* the entry to replace when all are in use */
+   unsigned zs_passes, zs_draws, zs_probes;   /* passes with depth; this pass's draws that test it; depth_probe runs */
+   double zs_clear;                   /* this pass's clear depth, -1 when it loads */
 
    uint64_t fence_seq;
    struct pipe_fence_handle *fences[MAX_FENCES];
@@ -826,6 +867,110 @@ ir3_error(const char *msg)
    say("ir3: %s", msg);
 }
 
+/*
+ * The depth buffer in sysmem (2026-12-14). Mesa's fd4 sets RB_DEPTH_INFO and RB_STENCIL_INFO only for tiles, as offsets
+ * into GMEM (fd4_emit_tile_prep): upstream never renders depth without GMEM, so fd4_emit_sysmem_prep emits the colour
+ * targets and says nothing about depth. We have no GMEM, so a depth test would have used whatever the registers held.
+ * These two run round fd4's: before a batch that has a depth buffer, its address and pitch, in the same registers (the
+ * colour targets' base registers take either too, and a5xx's depth ones; the A4xx is not documented to: NOT SEEN ON
+ * THE PHONE YET, depth_probe tells); after it, a cache flush and the registers back to none. A batch without a depth
+ * buffer gets no extra command. Set from here and not as a Mesa patch: only passes with depth depend on it.
+ */
+static void (*fd4_sysmem_prep)(struct fd_batch *batch);
+
+/* what the registers can take: a base on a 4 KB page, and whole 32-row blocks inside the buffer (texture_new_layers) */
+static bool
+zs_plane_ok(struct fd_resource *rsc, unsigned level, unsigned layer)
+{
+   uint32_t off = fd_resource_offset(rsc, level, layer);
+   return !(off & 4095) && off + (uint64_t)fd_resource_pitch(rsc, level) *
+                                    ALIGN(u_minify(rsc->b.b.height0, level), 32) <= fd_bo_size(rsc->bo);
+}
+
+static bool
+zs_surface_ok(struct pipe_surface *s)
+{
+   struct fd_resource *rsc = fd_resource(s->texture);
+   return zs_plane_ok(rsc, s->u.tex.level, s->u.tex.first_layer) &&
+          (!rsc->stencil || zs_plane_ok(rsc->stencil, s->u.tex.level, s->u.tex.first_layer));
+}
+
+static void
+depth_registers(struct fd_ringbuffer *ring, struct pipe_surface *zs)
+{
+   struct fd_resource *rsc = zs ? fd_resource(zs->texture) : NULL;
+   enum a4xx_depth_format f = zs ? fd4_pipe2depth(zs->format) : DEPTH4_NONE;
+   OUT_PKT0(ring, REG_A4XX_RB_DEPTH_INFO, 3);
+   if (rsc) {
+      uint32_t pitch = fd_resource_pitch(rsc, zs->u.tex.level);
+      OUT_RELOC(ring, rsc->bo, fd_resource_offset(rsc, zs->u.tex.level, zs->u.tex.first_layer),
+                A4XX_RB_DEPTH_INFO_DEPTH_FORMAT(f), 0);
+      OUT_RING(ring, A4XX_RB_DEPTH_PITCH(pitch));
+      OUT_RING(ring, A4XX_RB_DEPTH_PITCH2(pitch));
+   } else {
+      OUT_RING(ring, 0x00000000);
+      OUT_RING(ring, 0x00000000);
+      OUT_RING(ring, 0x00000000);
+   }
+   OUT_PKT0(ring, REG_A4XX_RB_STENCIL_INFO, 2);
+   if (rsc && rsc->stencil) {
+      OUT_RELOC(ring, rsc->stencil->bo, fd_resource_offset(rsc->stencil, zs->u.tex.level, zs->u.tex.first_layer),
+                A4XX_RB_STENCIL_INFO_SEPARATE_STENCIL, 0);
+      OUT_RING(ring, A4XX_RB_STENCIL_PITCH(fd_resource_pitch(rsc->stencil, zs->u.tex.level)));
+   } else {
+      OUT_RING(ring, 0x00000000);
+      OUT_RING(ring, 0x00000000);
+   }
+   OUT_PKT0(ring, REG_A4XX_GRAS_DEPTH_CONTROL, 1);
+   OUT_RING(ring, A4XX_GRAS_DEPTH_CONTROL_FORMAT(f));
+}
+
+static void
+depth_sysmem_prep(struct fd_batch *batch) assert_dt
+{
+   fd4_sysmem_prep(batch);
+   struct pipe_surface *zs = batch->nondraw ? NULL : batch->framebuffer.zsbuf;
+   if (!zs)
+      return;
+   /* pass_begin has checked its own; this is for a depth surface Mesa's blitter made */
+   bool ok = zs_surface_ok(zs);
+   if (!ok)
+      say("depth: a %s surface the GPU cannot address: not bound", util_format_short_name(zs->format));
+   depth_registers(batch->gmem, ok ? zs : NULL);
+}
+
+static void
+depth_sysmem_fini(struct fd_batch *batch) assert_dt
+{
+   if (batch->nondraw || !batch->framebuffer.zsbuf)
+      return;
+   /* as fd4_texture_barrier (fd4-texture-barrier.patch) */
+   fd_event_write(batch, batch->gmem, HLSQ_FLUSH);
+   fd_event_write(batch, batch->gmem, CACHE_FLUSH);
+   fd_wfi(batch, batch->gmem);
+   depth_registers(batch->gmem, NULL);
+}
+
+/* OP2MTL_DEPTH (boot-arg op2depth=N, OP2Metal.m): 0 no depth, as before; 1 the default; 2 Z24S8 for Z32F_S8 */
+static void
+depth_init(op2mtl_device *dev) in_dt
+{
+   const char *v = getenv("OP2MTL_DEPTH");
+   int mode = v ? atoi(v) : 1;
+   dev->no_depth = mode == 0;
+   zs_packed = mode == 2;
+   struct fd_context *ctx = fd_context(dev->pipe);
+   if (!is_a4xx(ctx->screen) || ctx->emit_sysmem_fini) {
+      dev->no_depth = true;
+   } else if (!dev->no_depth) {
+      fd4_sysmem_prep = ctx->emit_sysmem_prep;
+      ctx->emit_sysmem_prep = depth_sysmem_prep;
+      ctx->emit_sysmem_fini = depth_sysmem_fini;
+   }
+   if (dev->no_depth || zs_packed)
+      say("depth: %s", dev->no_depth ? "off" : "Depth32Float_Stencil8 stored as Z24S8");
+}
+
 OP2MTL_API op2mtl_device *
 op2mtl_device_open(void)
 {
@@ -887,6 +1032,7 @@ op2mtl_device_open(void)
    dev->nir_opts[2] = dev->screen->get_compiler_options(dev->screen, PIPE_SHADER_IR_NIR, PIPE_SHADER_COMPUTE);
    tcache_init(&dev->tcache);
 
+   depth_init(dev);
    dev->dsa = dev->pipe->create_depth_stencil_alpha_state(dev->pipe,
       &(struct pipe_depth_stencil_alpha_state){ 0 });
    dev->solid = getenv("OP2MTL_SOLID") != NULL;
@@ -978,11 +1124,14 @@ op2mtl_library_has(op2mtl_library *lib, const char *function)
    return library_find(lib, function) != NULL;
 }
 
+static void fc_names_forget(const void *data, size_t size);
+
 OP2MTL_API void
 op2mtl_library_free(op2mtl_library *lib)
 {
    if (!lib)
       return;
+   fc_names_forget(lib->data, lib->size);
    ralloc_free(lib->mem);
    FREE(lib);
 }
@@ -1408,6 +1557,136 @@ fc_names_read(const void *bitcode, size_t size, struct fc_names *out)
    ralloc_free(ctx);
 }
 
+/* -- reflection --------------------------------------------------------------------------------------- */
+
+/* the value after a key in an argument's node: !{i32 n, !"air.buffer", !"air.location_index", i32 0, i32 1, ...} */
+static int
+arg_key(const struct air_md *node, const char *key)
+{
+   for (unsigned k = 0; k < node->num_ops; k++) {
+      const char *s = node->ops[k] ? air_md_string(node->ops[k]) : NULL;
+      if (s && !strcmp(s, key))
+         return (int)k;
+   }
+   return -1;
+}
+
+static bool
+arg_int(const struct air_md *node, const char *key, uint32_t *out)
+{
+   int k = arg_key(node, key);
+   uint64_t v;
+   if (k < 0 || (unsigned)k + 1 >= node->num_ops)
+      return false;
+   const struct air_md *op = node->ops[k + 1];
+   if (!op || op->kind != AIR_MD_VALUE || !air_const_uint(op->value, &v))
+      return false;
+   *out = (uint32_t)v;
+   return true;
+}
+
+static const char *
+arg_str(const struct air_md *node, const char *key)
+{
+   int k = arg_key(node, key);
+   const struct air_md *op = k >= 0 && (unsigned)k + 1 < node->num_ops ? node->ops[k + 1] : NULL;
+   const char *s = op ? air_md_string(op) : NULL;
+   return s ? s : "";
+}
+
+static uint32_t
+arg_data_type(const char *t)
+{
+   static const struct { const char *name; uint32_t type; } map[] = {
+      { "float", 3 }, { "float2", 4 }, { "float3", 5 }, { "float4", 6 }, { "float2x2", 7 }, { "float3x3", 11 },
+      { "float4x4", 15 }, { "half", 16 }, { "half2", 17 }, { "half3", 18 }, { "half4", 19 }, { "int", 29 },
+      { "int2", 30 }, { "int3", 31 }, { "int4", 32 }, { "uint", 33 }, { "uint2", 34 }, { "uint3", 35 },
+      { "uint4", 36 }, { "short", 37 }, { "ushort", 41 }, { "char", 45 }, { "uchar", 49 }, { "uchar2", 50 },
+      { "uchar3", 51 }, { "uchar4", 52 }, { "bool", 53 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(map); i++)
+      if (!strcmp(map[i].name, t))
+         return map[i].type;
+   return 1;
+}
+
+OP2MTL_API unsigned
+op2mtl_function_arguments(op2mtl_library *lib, const char *function, struct op2mtl_argument *out, unsigned max)
+{
+   const struct air_metallib_function *fn = lib && function ? library_find(lib, function) : NULL;
+   if (!fn)
+      return 0;
+   const char *err = NULL;
+   void *ctx = ralloc_context(NULL);
+   struct air_module *m = air_module_read(ctx, fn->bitcode, fn->bitcode_size, &err);
+   const struct air_md *entry = NULL;
+   for (unsigned i = 0; m && i < m->num_named_md && !entry; i++) {
+      const struct air_named_md *n = &m->named_md[i];
+      if (n->name && n->num_ops >= 1 &&
+          (!strcmp(n->name, "air.vertex") || !strcmp(n->name, "air.fragment") || !strcmp(n->name, "air.kernel")))
+         entry = n->ops[0];
+   }
+   /* !{ptr @function, !outputs, !inputs} */
+   const struct air_md *in = entry && entry->kind == AIR_MD_NODE && entry->num_ops >= 3 ? entry->ops[2] : NULL;
+   unsigned count = 0;
+   for (unsigned i = 0; in && in->kind == AIR_MD_NODE && i < in->num_ops; i++) {
+      const struct air_md *node = in->ops[i];
+      if (!node || node->kind != AIR_MD_NODE)
+         continue;
+      struct op2mtl_argument a = { .array_length = 1, .active = arg_key(node, "air.arg_unused") < 0 };
+      const char *tn = arg_str(node, "air.arg_type_name");
+      bool rd = arg_key(node, "air.read") >= 0 || arg_key(node, "air.sample") >= 0;
+      bool wr = arg_key(node, "air.write") >= 0;
+      a.access = arg_key(node, "air.read_write") >= 0 || (rd && wr) ? 1 : wr ? 2 : 0;
+      if (arg_key(node, "air.buffer") >= 0 || arg_key(node, "air.indirect_buffer") >= 0) {
+         uint32_t as = 0;
+         a.type = arg_int(node, "air.address_space", &as) && as == 3 ? 1 : 0;
+         arg_int(node, "air.arg_type_size", &a.size);
+         arg_int(node, "air.arg_type_align_size", &a.align);
+         a.data_type = arg_data_type(tn);
+      } else if (arg_key(node, "air.texture") >= 0) {
+         a.type = 2;
+         a.depth = !strncmp(tn, "depth", 5);
+         bool array = strstr(tn, "_array") != NULL;
+         a.texture_type = strstr(tn, "cube") ? (array ? 6 : 5) : strstr(tn, "3d") ? 7 : strstr(tn, "1d") ? (array ? 1 : 0)
+                        : strstr(tn, "_ms") ? (array ? 8 : 4) : array ? 3 : 2;
+         a.data_type = strstr(tn, "<half") ? 16 : strstr(tn, "<int") ? 29 : strstr(tn, "<uint") ? 33 : 3;
+      } else if (arg_key(node, "air.sampler") >= 0) {
+         a.type = 3;
+      } else {
+         continue;   /* stage inputs, vertex_id and the like are not arguments */
+      }
+      int li = arg_key(node, "air.location_index");
+      if (!arg_int(node, "air.location_index", &a.index))
+         continue;
+      uint64_t len;   /* air.location_index, i32 index, i32 how many */
+      if ((unsigned)li + 2 < node->num_ops && node->ops[li + 2] && node->ops[li + 2]->kind == AIR_MD_VALUE &&
+          air_const_uint(node->ops[li + 2]->value, &len) && len)
+         a.array_length = (uint32_t)len;
+      strlcpy(a.name, arg_str(node, "air.arg_name"), sizeof a.name);
+      if (count < max)
+         out[count] = a;
+      count++;
+   }
+   ralloc_free(ctx);
+   return count;
+}
+
+/* a library goes: its functions' names must not answer for another library's bitcode at the same address */
+static void
+fc_names_forget(const void *data, size_t size)
+{
+   pthread_mutex_lock(&fc_names_lock);
+   for (unsigned i = 0; i < ARRAY_SIZE(fc_names_cache); i++) {
+      const char *b = fc_names_cache[i].bitcode;
+      if (b && b >= (const char *)data && b < (const char *)data + size) {
+         free(fc_names_cache[i].v);
+         memset(&fc_names_cache[i], 0, sizeof fc_names_cache[i]);
+      }
+   }
+   pthread_mutex_unlock(&fc_names_lock);
+}
+
 static int
 fc_index_by_name(UNUSED void *mem, const void *bitcode, size_t size, const char *name)
 {
@@ -1429,6 +1708,30 @@ fc_index_by_name(UNUSED void *mem, const void *bitcode, size_t size, const char 
    return found;
 }
 
+/*
+ * air_module_function_constants, kept per function in its library (2026-12-13): it reads the whole AIR module, and
+ * translate() needs the list before it can look in the cache. With every shader cached that was 125 of the ~135 ms a
+ * QuartzCore pipeline still took on backboardd's render thread. The caller gets its own copy: it fills in the values.
+ */
+static unsigned
+fc_declared(op2mtl_library *lib, const struct air_metallib_function *fn, void *mem, struct air_constant_value **out)
+{
+   pthread_mutex_lock(&fc_names_lock);
+   if (!lib->fc)
+      lib->fc = rzalloc_array(lib->mem, struct fc_list, lib->lib.num_functions);
+   struct fc_list *e = &lib->fc[fn - lib->lib.functions];
+   if (!e->known) {
+      e->n = air_module_function_constants(lib->mem, fn->bitcode, fn->bitcode_size, &e->v);
+      e->known = true;
+   }
+   unsigned n = e->n;
+   *out = n ? ralloc_array(mem, struct air_constant_value, n) : NULL;
+   if (n)
+      memcpy(*out, e->v, n * sizeof **out);
+   pthread_mutex_unlock(&fc_names_lock);
+   return n;
+}
+
 /* CACHE-ID-BEGIN */
 static nir_shader *
 translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_shader_stage want,
@@ -1440,7 +1743,7 @@ translate(op2mtl_device *dev, void *mem, const struct op2mtl_function *f, gl_sha
    if (!fn)
       return fail("pipeline: the library has no function %s", f->name);
    struct air_constant_value *fc = NULL;
-   unsigned num_fc = air_module_function_constants(mem, fn->bitcode, fn->bitcode_size, &fc);
+   unsigned num_fc = fc_declared(f->library, fn, mem, &fc);
    /* a value for a constant this function does not declare is fine: CA hands both stages one set */
    for (unsigned i = 0; i < f->num_constants && i < OP2MTL_MAX_FC; i++) {
       uint32_t want_index = f->constants[i].index;
@@ -1545,8 +1848,98 @@ link_varyings(nir_shader *fs, const struct air_shader_info *vinfo, const struct 
  * (freedreno_screen.c offers them to FS and CS only: one state block, shared with the images), so those reads gave
  * zeros and the triangles collapsed to black (metal.vbuffer, 2026-12-08). A buffer the function never writes is
  * read as a constant buffer instead: ir3 reads a constant buffer at a run-time offset with ldg from its address, at
- * any size. Only 32-bit loads at a constant index: anything else keeps the old path. Returns the converted indices.
+ * any size. Only loads at a constant index: anything else keeps the old path. Returns the converted indices.
+ *
+ * Loads of 8 and 16 bits (2026-12-14): SpriteKit keeps each vertex colour as four bytes. Those loads stayed ssbo
+ * loads and gave 0, so every sprite of Flappy Bird was transparent. They are read as whole 32-bit words and taken
+ * apart (ubo_load_small): there is no constant buffer load of less than 32 bits.
  */
+static nir_def *
+ubo_load_small(nir_builder *b, nir_intrinsic_instr *in)
+{
+   const unsigned bits = in->def.bit_size, n = in->def.num_components, bytes = bits / 8;
+   nir_def *index = in->src[0].ssa, *off = in->src[1].ssa, *c[NIR_MAX_VEC_COMPONENTS];
+   const unsigned mul = nir_intrinsic_align_mul(in), lead = nir_intrinsic_align_offset(in);
+   const enum gl_access_qualifier access = nir_intrinsic_access(in);
+   if (mul >= 4 && lead % 4 == 0) {   /* starts on a word: one load, constant shifts */
+      nir_def *w = nir_load_ubo(b, DIV_ROUND_UP(n * bytes, 4), 32, index, off, .access = access, .align_mul = mul,
+                                .align_offset = lead, .range_base = 0, .range = ~0u);
+      for (unsigned i = 0; i < n; i++) {
+         nir_def *word = nir_channel(b, w, i * bytes / 4);
+         c[i] = nir_u2uN(b, nir_ushr_imm(b, word, (i * bytes % 4) * 8), bits);
+      }
+   } else {                           /* anywhere: the word of each component (a 16-bit value never crosses one) */
+      for (unsigned i = 0; i < n; i++) {
+         nir_def *at = nir_iadd_imm(b, off, i * bytes);
+         nir_def *word = nir_load_ubo(b, 1, 32, index, nir_iand_imm(b, at, ~3u), .access = access, .align_mul = 4,
+                                      .align_offset = 0, .range_base = 0, .range = ~0u);
+         c[i] = nir_u2uN(b, nir_ushr(b, word, nir_ishl_imm(b, nir_iand_imm(b, at, 3), 3)), bits);
+      }
+   }
+   return nir_vec(b, c, n);
+}
+
+/*
+ * No 8-bit values in a vertex function (2026-12-14, second round). ir3 widens an 8-bit value with and.b from a half
+ * register into a full one; Mesa only ever used 8-bit values on the A6xx and later, and on this A430 the result was
+ * huge instead of 0-255: Flappy Bird's colours all came out at full strength (night sky 008793 as 00ffff). So: do the
+ * selects and moves of 8-bit values in 32 bits, then widen straight from the 32-bit word (mask or sign-extend).
+ * Returns how many 8-bit values are left (0: none reach ir3).
+ */
+static unsigned
+small_to_32(const nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+   const nir_alu_instr *a = nir_instr_as_alu(instr);
+   return a->def.bit_size == 8 && !nir_op_infos[a->op].is_conversion && a->op != nir_op_vec2 && a->op != nir_op_vec3 &&
+          a->op != nir_op_vec4 ? 32 : 0;
+}
+
+static bool
+widen_small(nir_builder *b, nir_alu_instr *a, UNUSED void *data)
+{
+   const bool u = a->op == nir_op_u2u32 || a->op == nir_op_u2f32, i = a->op == nir_op_i2i32 || a->op == nir_op_i2f32;
+   if ((!u && !i) || a->def.num_components != 1 || a->src[0].src.ssa->bit_size != 8)
+      return false;
+   nir_scalar v = nir_scalar_chase_movs(nir_get_scalar(a->src[0].src.ssa, a->src[0].swizzle[0]));
+   if (!nir_scalar_is_alu(v) || (nir_scalar_alu_op(v) != nir_op_u2u8 && nir_scalar_alu_op(v) != nir_op_i2i8))
+      return false;
+   nir_scalar w = nir_scalar_chase_alu_src(v, 0);
+   if (w.def->bit_size != 32)
+      return false;
+   b->cursor = nir_before_instr(&a->instr);
+   nir_def *x = nir_channel(b, w.def, w.comp);
+   x = u ? nir_iand_imm(b, x, 0xff) : nir_ishr_imm(b, nir_ishl_imm(b, x, 24), 24);
+   if (a->op == nir_op_u2f32 || a->op == nir_op_i2f32)
+      x = nir_i2f32(b, x);
+   nir_def_rewrite_uses(&a->def, x);
+   return true;
+}
+
+static unsigned
+no_small_values(nir_shader *s)
+{
+   bool more = true;
+   NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, s, nir_lower_bit_size, small_to_32, NULL);
+   for (unsigned i = 0; more && i < 8; i++) {
+      more = false;
+      NIR_PASS(more, s, nir_shader_alu_pass, widen_small, nir_metadata_control_flow, NULL);
+      NIR_PASS(more, s, nir_copy_prop);
+      NIR_PASS(more, s, nir_opt_constant_folding);
+      NIR_PASS(more, s, nir_opt_dce);
+   }
+   unsigned left = 0;
+   nir_foreach_function_impl(impl, s)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            nir_def *d = nir_instr_def(instr);
+            left += d && d->bit_size == 8;
+         }
+   return left;
+}
+
 static uint32_t
 vs_ssbo_to_ubo(nir_shader *s)
 {
@@ -1562,7 +1955,7 @@ vs_ssbo_to_ubo(nir_shader *s)
             case nir_intrinsic_load_ssbo:
                if (!nir_src_is_const(in->src[0]) || nir_src_as_uint(in->src[0]) >= 32)
                   return 0;   /* an index computed at run time: leave this function alone */
-               if (in->def.bit_size != 32)
+               if (in->def.bit_size != 32 && in->def.bit_size != 16 && in->def.bit_size != 8)
                   keep |= 1u << nir_src_as_uint(in->src[0]);
                else
                   read |= 1u << nir_src_as_uint(in->src[0]);
@@ -1584,6 +1977,7 @@ vs_ssbo_to_ubo(nir_shader *s)
       }
    }
    uint32_t convert = read & ~keep;
+   bool small = false;
    if (!convert)
       return 0;
    nir_foreach_function_impl(impl, s) {
@@ -1596,7 +1990,9 @@ vs_ssbo_to_ubo(nir_shader *s)
             if (in->intrinsic != nir_intrinsic_load_ssbo || !(convert & (1u << nir_src_as_uint(in->src[0]))))
                continue;
             b.cursor = nir_before_instr(instr);
-            nir_def *v = nir_load_ubo(&b, in->def.num_components, 32, in->src[0].ssa, in->src[1].ssa,
+            small |= in->def.bit_size == 8;
+            nir_def *v = in->def.bit_size != 32 ? ubo_load_small(&b, in) :
+                         nir_load_ubo(&b, in->def.num_components, 32, in->src[0].ssa, in->src[1].ssa,
                                       .access = nir_intrinsic_access(in), .align_mul = nir_intrinsic_align_mul(in),
                                       .align_offset = nir_intrinsic_align_offset(in), .range_base = 0, .range = ~0u);
             nir_def_rewrite_uses(&in->def, v);
@@ -1604,6 +2000,11 @@ vs_ssbo_to_ubo(nir_shader *s)
          }
       }
       nir_metadata_preserve(impl, nir_metadata_control_flow);
+   }
+   if (small) {
+      unsigned left = no_small_values(s);
+      if (left)
+         say("pipeline: %s: %u 8-bit values left (this GPU gets them wrong)", s->info.name ? s->info.name : "?", left);
    }
    return convert;
 }
@@ -1652,6 +2053,30 @@ note_resources(op2mtl_pipeline *p, unsigned s, const struct air_shader_info *inf
    }
 }
 
+/*
+ * Delete a sampler state, after taking it out of the context's slots (dev->lock held). Gallium keeps the bare pointer,
+ * with no reference, until the next bind, and the clear in pass_begin draws before any bind: fd4's emit_textures read
+ * the freed sampler, took garbage for needs_border and fd_setup_border_colors faulted on its border_color_format
+ * (chronod, 2026-12-13: SIGSEGV at op2mtl+0x1cb1a4).
+ */
+static void
+sampler_state_delete(op2mtl_device *dev, void *cso)
+{
+   static const enum pipe_shader_type sh[STAGES] = { PIPE_SHADER_VERTEX, PIPE_SHADER_FRAGMENT, PIPE_SHADER_COMPUTE };
+   struct fd_context *ctx = fd_context(dev->pipe);
+   fd_context_access_begin(ctx);
+   for (unsigned st = 0; st < STAGES; st++)
+      for (unsigned i = 0; i < ctx->tex[sh[st]].num_samplers; i++)
+         if (ctx->tex[sh[st]].samplers[i] == cso) {
+            static unsigned told;
+            if (told++ < 4)
+               say("sampler: freed while bound, stage %u slot %u: default sampler bound", st, i);
+            dev->pipe->bind_sampler_states(dev->pipe, sh[st], i, 1, &dev->default_sampler);
+         }
+   fd_context_access_end(ctx);
+   dev->pipe->delete_sampler_state(dev->pipe, cso);
+}
+
 OP2MTL_API void
 op2mtl_pipeline_free(op2mtl_pipeline *p)
 {
@@ -1668,10 +2093,20 @@ op2mtl_pipeline_free(op2mtl_pipeline *p)
    for (unsigned s = 0; s < STAGES; s++)
       for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++)
          if (p->inline_sampler[s][i])
-            pipe->delete_sampler_state(pipe, p->inline_sampler[s][i]);
+            sampler_state_delete(p->dev, p->inline_sampler[s][i]);
    pthread_mutex_unlock(&p->dev->lock);
    ralloc_free(p->mem);
    FREE(p);
+}
+
+/* a depth-only pipeline has no fragment function (shadow maps, depth prepasses): an empty one */
+static nir_shader *
+no_fragment(op2mtl_device *dev, struct air_shader_info *info)
+{
+   memset(info, 0, sizeof *info);
+   info->stage = MESA_SHADER_FRAGMENT;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, dev->nir_opts[1], "no fragment function");
+   return b.shader;
 }
 
 OP2MTL_API op2mtl_pipeline *
@@ -1689,7 +2124,8 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    struct air_shader_info vinfo, finfo;
    double t_tr = now_ms();
    nir_shader *vs = translate(dev, p->mem, &d->vertex, MESA_SHADER_VERTEX, &vinfo);
-   nir_shader *fs = vs ? translate(dev, p->mem, &d->fragment, MESA_SHADER_FRAGMENT, &finfo) : NULL;
+   nir_shader *fs = !vs ? NULL : !d->fragment.library && d->fragment.name ? no_fragment(dev, &finfo) :
+                    translate(dev, p->mem, &d->fragment, MESA_SHADER_FRAGMENT, &finfo);
    if (!vs || !fs)
       goto bad;
    {
@@ -1985,7 +2421,7 @@ texture_wrap(op2mtl_device *dev, struct pipe_resource *res, uint32_t w, uint32_t
    struct pipe_sampler_view vt;
    u_sampler_view_default_template(&vt, res, res->format);
    t->view = dev->pipe->create_sampler_view(dev->pipe, res, &vt);
-   if (res->bind & PIPE_BIND_RENDER_TARGET)
+   if (res->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL))
       t->surf = dev->pipe->create_surface(dev->pipe, res, &(struct pipe_surface){ .format = res->format });
    return t;
 }
@@ -2033,6 +2469,7 @@ op2mtl_texture_view_layers(op2mtl_texture *t, uint32_t mtl_format, uint32_t base
    v->base = base;
    v->layer = layer;
    v->layers = nlayers;
+   v->zs_layout = t->zs_layout;
    v->w = u_minify(t->res->width0, base);
    v->h = u_minify(t->res->height0, base);
    struct pipe_sampler_view vt;
@@ -2046,6 +2483,12 @@ op2mtl_texture_view_layers(op2mtl_texture *t, uint32_t mtl_format, uint32_t base
    if ((t->res->bind & PIPE_BIND_RENDER_TARGET) &&
        dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_RENDER_TARGET)) {
       struct pipe_surface st = { .format = f };
+      st.u.tex.level = base;
+      st.u.tex.first_layer = st.u.tex.last_layer = layer;
+      v->surf = dev->pipe->create_surface(dev->pipe, t->res, &st);
+   } else if (t->res->bind & PIPE_BIND_DEPTH_STENCIL) {
+      /* the depth buffer's own format, also for a view that reads its stencil */
+      struct pipe_surface st = { .format = t->res->format };
       st.u.tex.level = base;
       st.u.tex.first_layer = st.u.tex.last_layer = layer;
       v->surf = dev->pipe->create_surface(dev->pipe, t->res, &st);
@@ -2084,12 +2527,31 @@ op2mtl_texture_new_layers(op2mtl_device *dev, uint32_t mtl_format, uint32_t w, u
    if ((usage & 2) && dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
                                                        PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))
       bind |= PIPE_BIND_SHADER_IMAGE;
+   /* 2026-12-14: a depth texture is a depth buffer and a sampled texture, never a colour target or an image. The GPU
+    * may write a depth buffer in blocks of 32 rows (as it bins), and fd4 allocates exactly `h`: made for whole blocks,
+    * then given its real height back (the layout is worked out by then) */
+   bool zs = util_format_is_depth_or_stencil(f);
+   if (zs)
+      bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL;
    pthread_mutex_lock(&dev->lock);
    struct pipe_resource *res = dev->screen->resource_create(dev->screen, &(struct pipe_resource){
-      .target = kind_target[kind], .format = f, .width0 = w, .height0 = h, .depth0 = 1, .array_size = (uint16_t)layers,
-      .last_level = levels ? levels - 1 : 0, .bind = bind,
+      .target = kind_target[kind], .format = f, .width0 = w, .height0 = zs ? ALIGN(h, 32) : h, .depth0 = 1,
+      .array_size = (uint16_t)layers, .last_level = levels ? levels - 1 : 0, .bind = bind,
    });
+   if (res && zs) {
+      res->height0 = h;
+      if (fd_resource(res)->stencil)
+         fd_resource(res)->stencil->b.b.height0 = h;
+   }
    op2mtl_texture *t = res ? texture_wrap(dev, res, w, h) : NULL;
+   if (t && zs)
+      t->zs_layout = mtl_format == 253 || mtl_format == 260;
+   if (t && mtl_format == 253) {   /* read as a texture it is the stencil, not the depth beside it */
+      struct pipe_sampler_view vt;
+      u_sampler_view_default_template(&vt, res, PIPE_FORMAT_X24S8_UINT);
+      pipe_sampler_view_reference(&t->view, NULL);
+      t->view = dev->pipe->create_sampler_view(dev->pipe, res, &vt);
+   }
    pthread_mutex_unlock(&dev->lock);
    if (!t)
       return fail("texture: %ux%u %s%s could not be made", w, h, util_format_short_name(f),
@@ -2114,13 +2576,31 @@ op2mtl_texture_from_iosurface_plane(op2mtl_device *dev, uint32_t surface_id, uin
    /* freedreno's dmabuf import is the IOSurface import on this port (fd_bo_from_dmabuf -> hakios-drm ->
     * OP2GPU kOP2Surface): the "fd" is the IOSurface's ID */
    /* freedreno takes the plane's offset into the BO (slice->offset = handle->offset) */
-   struct winsys_handle wh = { .type = WINSYS_HANDLE_TYPE_FD, .handle = surface_id, .stride = stride,
-                               .offset = offset, .format = f };
+   /* Mesa refuses a row length that is not a multiple of 32 pixels, a rule of GMEM resolves, which this port never does
+    * (sysmem only). IOSurface rows are 64-byte multiples: VideoToolbox's GPU colour conversion (VTMTSComputeFunction:
+    * the wallpapers' full pictures and previews) writes a 1080 wide plane as 270 RGBA8 pixels, 1088 bytes a row, and
+    * got "could not be imported" (2026-12-14). So: import it with the rounded length, then set the real one, with the
+    * alignment it does have (the texture and image descriptors take 32 bytes and up). */
+   const uint32_t row = 32 * MAX2(util_format_get_blocksize(f), 1u);
+   const bool odd_row = stride % row != 0 && stride % 32 == 0 && stride >= w * util_format_get_blocksize(f);
+   struct winsys_handle wh = { .type = WINSYS_HANDLE_TYPE_FD, .handle = surface_id,
+                               .stride = odd_row ? ALIGN_POT(stride, row) : stride, .offset = offset, .format = f };
    pthread_mutex_lock(&dev->lock);
    struct pipe_resource *res = dev->screen->resource_from_handle(dev->screen, &(struct pipe_resource){
       .target = PIPE_TEXTURE_2D, .format = f, .width0 = w, .height0 = h, .depth0 = 1, .array_size = 1,
       .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
    }, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+   if (res && odd_row) {
+      struct fd_resource *rsc = fd_resource(res);
+      rsc->layout.pitch0 = stride;
+      rsc->layout.pitchalign = (uint32_t)ffs((int)stride) - 1;
+      fd_resource_slice(rsc, 0)->size0 = stride * h;
+   }
+   /* A kernel may write it (op2mtl_dispatch checks this flag, and nothing else here does). After the import, so that the
+    * flag changes nothing about the layout; before 2026-12-14 only op2mtl_texture_new set it. */
+   if (res && dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
+                                               PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))
+      res->bind |= PIPE_BIND_SHADER_IMAGE;
    op2mtl_texture *t = res ? texture_wrap(dev, res, w, h) : NULL;
    pthread_mutex_unlock(&dev->lock);
    if (!t)
@@ -2129,10 +2609,20 @@ op2mtl_texture_from_iosurface_plane(op2mtl_device *dev, uint32_t surface_id, uin
    return t;
 }
 
+/* Stencil8 is stored as Z24S8 and Depth32Float_Stencil8 reads back as 8 bytes a pixel: a caller that reckons with
+ * Metal's sizes would be read or written past its end */
+static bool
+zs_refuse(const op2mtl_texture *t, const char *what)
+{
+   return t->zs_layout && (fail("%s: not done for %s", what, util_format_short_name(t->res->format)), true);
+}
+
 OP2MTL_API bool
 op2mtl_texture_replace(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                        const void *bytes, size_t bpr)
 {
+   if (zs_refuse(t, "texture upload"))
+      return false;
    pthread_mutex_lock(&t->dev->lock);
    t->dev->pipe->texture_subdata(t->dev->pipe, t->res, level + t->base, PIPE_MAP_WRITE,
                                  &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w,
@@ -2146,6 +2636,8 @@ OP2MTL_API bool
 op2mtl_texture_read(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                     void *bytes, size_t bpr)
 {
+   if (zs_refuse(t, "texture read"))
+      return false;
    pthread_mutex_lock(&t->dev->lock);
    struct pipe_transfer *xfer = NULL;
    const uint8_t *src = t->dev->pipe->texture_map(t->dev->pipe, t->res, level + t->base, PIPE_MAP_READ,
@@ -2265,6 +2757,8 @@ op2mtl_buffer_to_texture(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_
 {
    if (!w || !h)
       return true;
+   if (zs_refuse(t, "buffer to texture"))
+      return false;
    size_t len = bpr * (h - 1) + (size_t)util_format_get_stride(t->res->format, w);
    pthread_mutex_lock(&dev->lock);
    struct pipe_transfer *xs = NULL;
@@ -2286,6 +2780,8 @@ op2mtl_texture_to_buffer(op2mtl_device *dev, op2mtl_texture *t, uint32_t level, 
 {
    if (!w || !h)
       return true;
+   if (zs_refuse(t, "texture to buffer"))
+      return false;
    size_t row = (size_t)util_format_get_stride(t->res->format, w);
    size_t len = bpr * (h - 1) + row;
    pthread_mutex_lock(&dev->lock);
@@ -2378,7 +2874,7 @@ op2mtl_sampler_free(op2mtl_sampler *s)
       for (unsigned i = 0; i < MAX_TEX; i++)
          if (dev->smp[st][i] == s)
             dev->smp[st][i] = NULL;
-   dev->pipe->delete_sampler_state(dev->pipe, s->cso);
+   sampler_state_delete(dev, s->cso);
    pthread_mutex_unlock(&dev->lock);
    FREE(s);
 }
@@ -2397,8 +2893,34 @@ set_full_viewport(op2mtl_device *dev)
    dev->scissor_on = false;
 }
 
-OP2MTL_API bool
-op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[OP2MTL_MAX_COLOR])
+/* the pass's depth/stencil buffer and which halves of it are attached; NULL (and why, in the log) without one */
+static struct pipe_surface *
+pass_depth(op2mtl_device *dev, const struct op2mtl_pass_depth *zs, unsigned *has, op2mtl_texture **tex)
+{
+   static unsigned said;
+   op2mtl_texture *d = zs->depth, *s = zs->stencil, *t = d ? d : s;
+   if (!t || dev->no_depth)
+      return NULL;
+   if (!t->surf || !(t->res->bind & PIPE_BIND_DEPTH_STENCIL) || !zs_surface_ok(t->surf)) {
+      if (said++ < 10)
+         say("depth: %ux%u %s level %u layer %u cannot be a depth buffer: the pass draws without", t->w, t->h,
+             util_format_short_name(t->res->format), t->base, t->layer);
+      return NULL;
+   }
+   *has = d && util_format_has_depth(util_format_description(t->res->format)) ? ZS_DEPTH : 0;
+   if (s && s->res == t->res && s->base == t->base && s->layer == t->layer &&
+       util_format_has_stencil(util_format_description(t->res->format)))
+      *has |= ZS_STENCIL;
+   else if (s && said++ < 10)
+      say("depth: stencil in another texture than depth (%s, %s): the pass draws without stencil",
+          util_format_short_name(t->res->format), util_format_short_name(s->res->format));
+   *tex = t;
+   return t->surf;
+}
+
+static bool
+pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[OP2MTL_MAX_COLOR],
+           const struct op2mtl_pass_depth *zs)
 {
    pthread_mutex_lock(&dev->lock);
    struct pipe_framebuffer_state fb = { 0 };
@@ -2420,7 +2942,16 @@ op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[
       w = MIN2(w, t->w);
       h = MIN2(h, t->h);
    }
-   if (!fb.nr_cbufs) {
+   unsigned zs_has = 0;
+   if (zs) {
+      op2mtl_texture *t = NULL;
+      fb.zsbuf = pass_depth(dev, zs, &zs_has, &t);
+      if (t) {
+         w = MIN2(w, t->w);
+         h = MIN2(h, t->h);
+      }
+   }
+   if (!fb.nr_cbufs && !fb.zsbuf) {
       pthread_mutex_unlock(&dev->lock);
       return fail("pass: no colour attachment"), false;
    }
@@ -2454,9 +2985,223 @@ op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[
       dev->pipe->clear_render_target(dev->pipe, color[i].texture->surf, &c, 0, 0, w, h, false);
    }
    set_full_viewport(dev);
+   /* nothing of the depth and rasterizer state carries over from another pass */
+   dev->zs_has = zs_has;
+   dev->depth = NULL;
+   dev->stencil_ref = (struct pipe_stencil_ref){ 0 };
+   dev->raster_set = false;
+   memset(&dev->raster, 0, sizeof dev->raster);
+   if (fb.zsbuf) {
+      /* the depth clear is a draw of the pass's own GPU job (colour clears are jobs of their own); in sysmem a load or
+       * a store is nothing to do: the buffer is the texture */
+      unsigned clear = ((zs_has & ZS_DEPTH) && zs->depth_load == 2 ? PIPE_CLEAR_DEPTH : 0) |
+                       ((zs_has & ZS_STENCIL) && zs->stencil_load == 2 ? PIPE_CLEAR_STENCIL : 0);
+      double depth = CLAMP(zs->clear_depth, 0.0, 1.0);
+      static const union pipe_color_union none;
+      if (clear)
+         dev->pipe->clear(dev->pipe, clear, NULL, &none, depth, zs->clear_stencil & 0xff);
+      dev->zs_draws = 0;
+      dev->zs_clear = clear & PIPE_CLEAR_DEPTH ? depth : -1.0;
+      if (++dev->zs_passes <= 8)
+         say("depth: pass %u %ux%u %s%s%s clear%s%s %.3f/%u", dev->zs_passes, w, h,
+             util_format_short_name(fb.zsbuf->format), zs_has & ZS_DEPTH ? " d" : "", zs_has & ZS_STENCIL ? " s" : "",
+             clear & PIPE_CLEAR_DEPTH ? " d" : "", clear & PIPE_CLEAR_STENCIL ? " s" : "", depth, zs->clear_stencil);
+   }
    dev->in_pass = true;
+   dev->passes++;
    pthread_mutex_unlock(&dev->lock);
    return true;
+}
+
+OP2MTL_API bool
+op2mtl_pass_begin(op2mtl_device *dev, const struct op2mtl_pass_attachment color[OP2MTL_MAX_COLOR])
+{
+   return pass_begin(dev, color, NULL);
+}
+
+OP2MTL_API bool
+op2mtl_pass_begin_depth(op2mtl_device *dev, const struct op2mtl_pass_attachment color[OP2MTL_MAX_COLOR],
+                        const struct op2mtl_pass_depth *zs)
+{
+   return pass_begin(dev, color, zs);
+}
+
+/* -- depth, stencil and rasterizer state (2026-12-14) ----------------------------------------------------------- *
+ * bind_for_draw binds every state for every draw, so there is nothing to compare here; what it binds comes from
+ * dev->dsa and dev->rast[], as always, unless the pass has a depth buffer or the encoder set something else. */
+
+static struct pipe_stencil_state
+stencil_face(const struct op2mtl_stencil_face *f)
+{
+   static const uint8_t op[8] = { PIPE_STENCIL_OP_KEEP, PIPE_STENCIL_OP_ZERO, PIPE_STENCIL_OP_REPLACE,
+                                  PIPE_STENCIL_OP_INCR, PIPE_STENCIL_OP_DECR, PIPE_STENCIL_OP_INVERT,
+                                  PIPE_STENCIL_OP_INCR_WRAP, PIPE_STENCIL_OP_DECR_WRAP };   /* MTLStencilOperation */
+   return (struct pipe_stencil_state){
+      .enabled = 1, .func = f->compare & 7,   /* MTLCompareFunction and PIPE_FUNC_x are the same numbers */
+      .fail_op = op[f->fail & 7], .zfail_op = op[f->depth_fail & 7], .zpass_op = op[f->pass & 7],
+      .valuemask = f->read_mask & 0xff, .writemask = f->write_mask & 0xff,
+   };
+}
+
+static bool
+stencil_idle(const struct op2mtl_stencil_face *f)   /* always passes, keeps everything: Metal's default */
+{
+   return (f->compare & 7) == PIPE_FUNC_ALWAYS && !f->fail && !f->depth_fail && !f->pass;
+}
+
+OP2MTL_API op2mtl_depth_state *
+op2mtl_depth_state_new(op2mtl_device *dev, const struct op2mtl_depth_desc *d)
+{
+   op2mtl_depth_state *s = CALLOC_STRUCT(op2mtl_depth_state);
+   s->dev = dev;
+   if ((d->compare & 7) != PIPE_FUNC_ALWAYS || d->write) {
+      s->st.depth_enabled = 1;
+      s->st.depth_func = d->compare & 7;
+      s->st.depth_writemask = d->write;
+   }
+   if (!stencil_idle(&d->front) || !stencil_idle(&d->back)) {
+      s->st.stencil[0] = stencil_face(&d->front);
+      s->st.stencil[1] = stencil_face(&d->back);
+   }
+   return s;
+}
+
+OP2MTL_API void
+op2mtl_depth_state_free(op2mtl_depth_state *s)
+{
+   if (!s)
+      return;
+   op2mtl_device *dev = s->dev;
+   pthread_mutex_lock(&dev->lock);
+   if (dev->depth == s)
+      dev->depth = NULL;
+   for (unsigned i = 0; i < 4; i++)
+      if (s->cso[i]) {
+         /* it may be the one bound: the next draw binds its own again */
+         dev->pipe->bind_depth_stencil_alpha_state(dev->pipe, dev->dsa);
+         dev->pipe->delete_depth_stencil_alpha_state(dev->pipe, s->cso[i]);
+      }
+   pthread_mutex_unlock(&dev->lock);
+   FREE(s);
+}
+
+OP2MTL_API void
+op2mtl_set_depth_state(op2mtl_device *dev, op2mtl_depth_state *s)
+{
+   pthread_mutex_lock(&dev->lock);
+   dev->depth = s;
+   pthread_mutex_unlock(&dev->lock);
+}
+
+OP2MTL_API void
+op2mtl_set_stencil_ref(op2mtl_device *dev, uint32_t front, uint32_t back)
+{
+   pthread_mutex_lock(&dev->lock);
+   dev->stencil_ref = (struct pipe_stencil_ref){ .ref_value = { (uint8_t)front, (uint8_t)back } };
+   pthread_mutex_unlock(&dev->lock);
+}
+
+OP2MTL_API void
+op2mtl_set_raster(op2mtl_device *dev, const struct op2mtl_raster *r)
+{
+   static const struct op2mtl_raster none;
+   pthread_mutex_lock(&dev->lock);
+   dev->raster = *r;
+   dev->raster_set = memcmp(r, &none, sizeof none) != 0;
+   pthread_mutex_unlock(&dev->lock);
+}
+
+/* the depth/stencil state of a draw in a pass with a depth buffer. A half the pass did not attach tests nothing: fd4
+ * would test against a buffer that is not there. */
+static void *
+depth_cso(op2mtl_device *dev)
+{
+   op2mtl_depth_state *s = dev->depth;
+   unsigned has = dev->zs_has;
+   if (!s || !has)
+      return dev->dsa;
+   if (!s->cso[has]) {
+      struct pipe_depth_stencil_alpha_state st = s->st;
+      if (!(has & ZS_DEPTH))
+         st.depth_enabled = st.depth_writemask = st.depth_func = 0;
+      if (!(has & ZS_STENCIL))
+         memset(st.stencil, 0, sizeof st.stencil);
+      s->cso[has] = dev->pipe->create_depth_stencil_alpha_state(dev->pipe, &st);
+      if (!s->cso[has])
+         return dev->dsa;
+   }
+   if ((has & ZS_STENCIL) && s->st.stencil[0].enabled)
+      dev->pipe->set_stencil_ref(dev->pipe, dev->stencil_ref);
+   dev->zs_draws += (has & ZS_DEPTH) && s->st.depth_enabled;
+   return s->cso[has];
+}
+
+/* dev->rast[scissor_on] with the encoder's culling, winding, clip mode and bias: the 32 last combinations are kept */
+static void *
+raster_cso(op2mtl_device *dev)
+{
+   const struct op2mtl_raster *r = &dev->raster;
+   struct pipe_context *pipe = dev->pipe;
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(dev->rast_cache) && dev->rast_cache[i].cso; i++)
+      if (dev->rast_cache[i].scissor == dev->scissor_on && !memcmp(&dev->rast_cache[i].key, r, sizeof *r))
+         return dev->rast_cache[i].cso;
+   if (i == ARRAY_SIZE(dev->rast_cache)) {
+      i = dev->rast_next++ % ARRAY_SIZE(dev->rast_cache);
+      pipe->bind_rasterizer_state(pipe, dev->rast[0]);   /* the one that goes may be bound */
+      pipe->delete_rasterizer_state(pipe, dev->rast_cache[i].cso);
+      dev->rast_cache[i].cso = NULL;
+   }
+   bool bias = r->bias != 0.0f || r->slope != 0.0f;
+   dev->rast_cache[i].cso = pipe->create_rasterizer_state(pipe, &(struct pipe_rasterizer_state){
+      /* Gallium's faces are as seen on a target whose row 0 is the top one, with our negative viewport y: Metal's */
+      .cull_face = r->cull == 1 ? PIPE_FACE_FRONT : r->cull == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE,
+      .front_ccw = r->winding == 1,
+      .depth_clip_near = r->clip != 1, .depth_clip_far = r->clip != 1,
+      .offset_tri = bias, .offset_units = r->bias, .offset_scale = r->slope, .offset_clamp = r->clamp,
+      /* the rest as dev->rast[] (op2mtl_device_open) */
+      .half_pixel_center = 1, .bottom_edge_rule = 1, .clip_halfz = 1, .scissor = dev->scissor_on,
+      .flatshade_first = 1, .line_width = 1.0f, .point_size = 1.0f, .point_size_per_vertex = 1,
+   });
+   if (!dev->rast_cache[i].cso)
+      return dev->rast[dev->scissor_on];
+   dev->rast_cache[i].key = *r;
+   dev->rast_cache[i].scissor = dev->scissor_on;
+   return dev->rast_cache[i].cso;
+}
+
+/*
+ * Did the GPU write the depth buffer in memory? (2026-12-14, see depth_sysmem_prep: nobody has rendered depth on an A4xx
+ * without GMEM in Mesa.) After the first 3 passes whose draws tested depth, 25 pixels are read back; this ends the GPU
+ * job and waits for it. All of them at the clear value after draws that wrote depth: it did not.
+ */
+static void
+depth_probe(op2mtl_device *dev)
+{
+   if (!dev->zs_draws || dev->zs_probes >= 3)
+      return;
+   dev->zs_probes++;
+   struct pipe_surface *zs = dev->fb.zsbuf;
+   float lo = 2.0f, hi = -1.0f;
+   unsigned other = 0, read = 0;
+   for (unsigned i = 0; i < 25; i++) {
+      struct pipe_box box = { .x = (int)(dev->fb.width * (2 * (i % 5) + 1) / 10),
+                              .y = (int)(dev->fb.height * (2 * (i / 5) + 1) / 10),
+                              .z = (int)zs->u.tex.first_layer, .width = 1, .height = 1, .depth = 1 };
+      struct pipe_transfer *xfer = NULL;
+      const void *p = dev->pipe->texture_map(dev->pipe, zs->texture, zs->u.tex.level, PIPE_MAP_READ, &box, &xfer);
+      if (!p)
+         continue;
+      float z = 0.0f;
+      util_format_unpack_z_float(zs->format, &z, p, 1);
+      dev->pipe->texture_unmap(dev->pipe, xfer);
+      lo = MIN2(lo, z);
+      hi = MAX2(hi, z);
+      other += z - (float)dev->zs_clear > 1e-5f || (float)dev->zs_clear - z > 1e-5f;
+      read++;
+   }
+   say("depth: pass %u read back after %u draws: %.5f..%.5f, %u of %u not the clear value (%.3f)", dev->zs_passes,
+       dev->zs_draws, lo, hi, other, read, dev->zs_clear);
 }
 
 OP2MTL_API void
@@ -2710,7 +3455,7 @@ bind_for_draw(op2mtl_device *dev)
    pipe->bind_vs_state(pipe, p->vs);
    pipe->bind_fs_state(pipe, p->fs);
    pipe->bind_blend_state(pipe, dev->solid_rt && dev->blend_plain ? dev->blend_plain : p->blend);
-   pipe->bind_depth_stencil_alpha_state(pipe, dev->dsa);
+   pipe->bind_depth_stencil_alpha_state(pipe, dev->zs_has ? depth_cso(dev) : dev->dsa);
    if (dev->solid) {
       /* the bisection (metal=163): whatever CA set, the whole target, no scissor, no near/far clip */
       double w = dev->fb.width, h = dev->fb.height;
@@ -2721,7 +3466,7 @@ bind_for_draw(op2mtl_device *dev)
       pipe->bind_rasterizer_state(pipe, dev->rast[2]);
       pipe->set_viewport_states(pipe, 0, 1, &full);
    } else {
-      pipe->bind_rasterizer_state(pipe, dev->rast[dev->scissor_on]);
+      pipe->bind_rasterizer_state(pipe, dev->raster_set ? raster_cso(dev) : dev->rast[dev->scissor_on]);
       pipe->set_viewport_states(pipe, 0, 1, &dev->vp);
       if (dev->scissor_on)
          pipe->set_scissor_states(pipe, 0, 1, &dev->scissor);
@@ -2851,14 +3596,14 @@ draw_log(op2mtl_device *dev, const char *kind, unsigned mode, unsigned start, un
  * right. After each of the first 80 draws into a full-screen target from the first framebuffer-fetch draw on (Hello's
  * passes): the target's pixel at the centre and at 1/4 height, the fragment textures, fetch, and the first 8 words of
  * the lowest fragment constant buffer. Reading the target flushes the batch (sysmem: nothing to restore).
- * OP2MTL_NOPROBE: off.
+ * Off since 2026-12-13 (OP2MTL_PROBE turns it on): each probe ended the GPU job and waited for it.
  */
 static void
 draw_probe(op2mtl_device *dev)
 {
    static int off = -1;
    if (off < 0)
-      off = getenv("OP2MTL_NOPROBE") != NULL;
+      off = getenv("OP2MTL_PROBE") == NULL;
    op2mtl_pipeline *p = dev->pipeline;
    if (off || !p || !dev->att0 || !dev->att0->res || dev->att0->w < 1000 || dev->fb_draws == 0 || dev->probes >= 80)
       return;
@@ -2907,6 +3652,7 @@ op2mtl_draw(op2mtl_device *dev, uint32_t prim, uint32_t start, uint32_t count, u
    pthread_mutex_lock(&dev->lock);
    bool ok = bind_for_draw(dev);
    if (ok) {
+      dev->draws++;
       draw_log(dev, "draw", mode, start, count, instances, 0);
       struct pipe_draw_info info = { .mode = mode, .instance_count = MAX2(instances, 1) };
       struct pipe_draw_start_count_bias sc = { .start = start, .count = count };
@@ -2930,6 +3676,7 @@ op2mtl_draw_indexed(op2mtl_device *dev, uint32_t prim, uint32_t count, uint32_t 
    pthread_mutex_lock(&dev->lock);
    bool ok = bind_for_draw(dev);
    if (ok) {
+      dev->draws++;
       struct pipe_draw_info info = { .mode = mode, .index_size = (uint8_t)isize,
                                      .instance_count = MAX2(instances, 1) };
       info.index.resource = ib->res;
@@ -2946,6 +3693,14 @@ OP2MTL_API void
 op2mtl_pass_end(op2mtl_device *dev)
 {
    pthread_mutex_lock(&dev->lock);
+   if (dev->in_pass && dev->fb.zsbuf) {
+      depth_probe(dev);
+      /* no depth test stays bound for a framebuffer without a depth buffer */
+      dev->pipe->bind_depth_stencil_alpha_state(dev->pipe, dev->dsa);
+      dev->fb.zsbuf = NULL;   /* the texture may go now */
+      dev->zs_has = 0;
+      dev->depth = NULL;
+   }
    dev->in_pass = false;
    dev->att0 = NULL;
    memset(dev->att, 0, sizeof dev->att);
@@ -3091,7 +3846,7 @@ op2mtl_kernel_free(op2mtl_kernel *k)
       pipe->delete_compute_state(pipe, k->cso);
    for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; i++)
       if (k->inline_sampler[i])
-         pipe->delete_sampler_state(pipe, k->inline_sampler[i]);
+         sampler_state_delete(k->dev, k->inline_sampler[i]);
    pthread_mutex_unlock(&k->dev->lock);
    ralloc_free(k->mem);
    FREE(k);
@@ -3212,10 +3967,15 @@ jobs_report(op2mtl_device *dev)
    if (now - last < 5000)
       return;
    struct op2_fd_stat s = op2_fd_stat;
+   static unsigned passes, draws;
+   /* a pass is at least one job. OP2Metal sends lines that start with "jobs " past its line limit (mtlLogSink). */
    if (s.total - was.total >= 50)
-      say("jobs %u/%u commits: fetch %u kept %u split, read %u write %u dep %u cpu %u", s.total - was.total, commits,
-          s.barrier_kept - was.barrier_kept, s.barrier_split - was.barrier_split, s.read_split - was.read_split,
-          s.write_split - was.write_split, s.dep_split - was.dep_split, s.cpu_split - was.cpu_split);
+      say("jobs %u: commits %u passes %u draws %u, fetch %u+%u, read %u write %u dep %u cpu %u", s.total - was.total,
+          commits, dev->passes - passes, dev->draws - draws, s.barrier_kept - was.barrier_kept,
+          s.barrier_split - was.barrier_split, s.read_split - was.read_split, s.write_split - was.write_split,
+          s.dep_split - was.dep_split, s.cpu_split - was.cpu_split);
+   passes = dev->passes;
+   draws = dev->draws;
    was = s;
    last = now;
    commits = 0;

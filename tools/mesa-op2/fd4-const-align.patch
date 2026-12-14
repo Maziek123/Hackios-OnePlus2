@@ -1,0 +1,38 @@
+--- a/src/gallium/drivers/freedreno/a4xx/fd4_emit.c	2026-12-14 19:33:40
++++ b/src/gallium/drivers/freedreno/a4xx/fd4_emit.c	2026-12-14 19:33:40
+@@ -63,7 +63,35 @@
+    assert(num_unit % 4 == 0);
+ 
+    emit_const_asserts(ring, v, regid, sizedwords);
++
++   /*
++    * OnePlus 2 (2026-12-14): the A430 takes the source address down to a multiple of 16. iOS 15's RenderBox (widgets)
++    * binds its constants at offsets of 36 and 72 bytes: depth 1.0 was read where 3.0 was meant (4 bytes too early), and
++    * every widget came out black. Such a block goes into the command stream, as constants from user memory do.
++    */
++   if (offset & 15) {
++      const uint8_t *map = fd_bo_map(bo);
++      uint32_t size = fd_bo_size(bo);
++
++      if (map) {
++         OUT_PKT3(ring, CP_LOAD_STATE4, 2 + sizedwords);
++         OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(dst_off) |
++                           CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
++                           CP_LOAD_STATE4_0_STATE_BLOCK(fd4_stage2shadersb(v->type)) |
++                           CP_LOAD_STATE4_0_NUM_UNIT(num_unit));
++         OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
++                           CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
++         for (uint32_t i = 0; i < sizedwords; i++) {
++            uint32_t at = offset + 4 * i, word = 0;
+ 
++            if (at + 4 <= size)
++               memcpy(&word, map + at, 4);
++            OUT_RING(ring, word);
++         }
++         return;
++      }
++   }
++
+    OUT_PKT3(ring, CP_LOAD_STATE4, 2);
+    OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(dst_off) |
+                      CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |

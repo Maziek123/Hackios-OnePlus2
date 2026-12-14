@@ -51,6 +51,22 @@ OP2MTL_API op2mtl_library *op2mtl_library_new(op2mtl_device *dev, const void *da
 OP2MTL_API bool op2mtl_library_has(op2mtl_library *lib, const char *function);
 OP2MTL_API void op2mtl_library_free(op2mtl_library *lib);
 
+/* what a function takes, as MTLArgument says it (pipeline reflection, 2026-12-13: SpriteKit binds everything by name) */
+struct op2mtl_argument {
+   char name[64];
+   uint32_t type;                 /* MTLArgumentType: 0 buffer, 1 threadgroup memory, 2 texture, 3 sampler */
+   uint32_t index;                /* [[buffer(n)]], [[texture(n)]], [[sampler(n)]] */
+   uint32_t access;               /* MTLArgumentAccess: 0 read only, 1 read write, 2 write only */
+   uint32_t size, align;          /* buffers: the pointed-to type's */
+   uint32_t texture_type;         /* MTLTextureType */
+   uint32_t array_length;
+   uint32_t data_type;            /* MTLDataType of a buffer's element (1 struct: not worked out) or a texture's texel */
+   bool active, depth;
+};
+/* fills up to `max`, returns how many there are; 0 also when the function is not there */
+OP2MTL_API unsigned op2mtl_function_arguments(op2mtl_library *lib, const char *function, struct op2mtl_argument *out,
+                                              unsigned max);
+
 struct op2mtl_constant {          /* one MTLFunctionConstantValues entry, by index (or by name) */
    uint32_t index;                /* OP2MTL_FC_BY_NAME: look `name` up in the function's air.function_constants */
    uint64_t bits;                 /* the value's bits, as Metal stores them (bool/int/uint/float/half) */
@@ -186,6 +202,49 @@ OP2MTL_API bool op2mtl_draw_indexed(op2mtl_device *dev, uint32_t primitive, uint
                                     uint32_t index_type, op2mtl_buffer *index_buffer, size_t index_offset,
                                     uint32_t instance_count);
 OP2MTL_API void op2mtl_pass_end(op2mtl_device *dev);
+
+/* -- depth and stencil (2026-12-14) --------------------------------------------------------------------- *
+ * Extra symbols, not counted in OP2MTL_VERSION: OP2Metal looks them up with dlsym and draws without depth when they
+ * are missing. Depth formats are ordinary MTLPixelFormats of op2mtl_texture_new. A pass begins with no depth state
+ * (always pass, no writes), stencil references 0, no culling, clockwise front faces, no bias and clipping. */
+typedef struct op2mtl_depth_state op2mtl_depth_state;
+
+struct op2mtl_stencil_face {      /* MTLStencilDescriptor */
+   uint32_t compare;              /* MTLCompareFunction */
+   uint32_t fail, depth_fail, pass;   /* MTLStencilOperation */
+   uint32_t read_mask, write_mask;
+};
+
+struct op2mtl_depth_desc {        /* MTLDepthStencilDescriptor */
+   uint32_t compare;              /* MTLCompareFunction */
+   bool write;                    /* depthWriteEnabled */
+   struct op2mtl_stencil_face front, back;
+};
+OP2MTL_API op2mtl_depth_state *op2mtl_depth_state_new(op2mtl_device *dev, const struct op2mtl_depth_desc *desc);
+OP2MTL_API void op2mtl_depth_state_free(op2mtl_depth_state *s);
+
+struct op2mtl_pass_depth {        /* MTLRenderPassDepthAttachmentDescriptor and ...Stencil... */
+   op2mtl_texture *depth, *stencil;   /* NULL = no attachment; both set: the same texture (one depth/stencil buffer) */
+   uint32_t depth_load, stencil_load; /* MTLLoadAction */
+   double clear_depth;
+   uint32_t clear_stencil;
+};
+/* op2mtl_pass_begin with a depth/stencil attachment; colour attachments may all be absent (a depth-only pass). A depth
+ * attachment that cannot be used is said in the log and left out: the pass draws without it. */
+OP2MTL_API bool op2mtl_pass_begin_depth(op2mtl_device *dev, const struct op2mtl_pass_attachment color[OP2MTL_MAX_COLOR],
+                                        const struct op2mtl_pass_depth *zs);
+OP2MTL_API void op2mtl_set_depth_state(op2mtl_device *dev, op2mtl_depth_state *s);   /* NULL = none */
+OP2MTL_API void op2mtl_set_stencil_ref(op2mtl_device *dev, uint32_t front, uint32_t back);
+
+struct op2mtl_raster {            /* the encoder's rasterizer calls, all at once; all zero = Metal's defaults */
+   uint32_t cull;                 /* MTLCullMode: 0 none, 1 front, 2 back */
+   uint32_t winding;              /* MTLWinding of front faces: 0 clockwise, 1 counter-clockwise */
+   uint32_t clip;                 /* MTLDepthClipMode: 0 clip, 1 clamp */
+   float bias, slope, clamp;      /* setDepthBias:slopeScale:clamp: */
+};
+OP2MTL_API void op2mtl_set_raster(op2mtl_device *dev, const struct op2mtl_raster *r);
+/* A depth-only pipeline (no fragment function): op2mtl_pipeline_new with fragment.library NULL and a fragment.name for
+ * the log. Only for a dylib that has op2mtl_pass_begin_depth. */
 
 /* -- compute (2026-12-08) ------------------------------------------------------------------------------- *
  * Extra symbols, not counted in OP2MTL_VERSION: OP2Metal looks them up one by one and offers no compute encoder

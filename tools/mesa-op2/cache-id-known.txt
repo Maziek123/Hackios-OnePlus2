@@ -1,3 +1,5 @@
 # tools/mesa-cache-id.sh: source hash -> cache id (32 hex digits) of an earlier build with the same compiler.
 # deploy-20261213-cpufix's LC_UUID; compiler, freedreno and util compared file by file: only ir3_disk_cache.c (the id itself) differs
 e0ea90c3fcd9df366d8fb2708dba82479cc147f3a1036fd56c1dcb03c920369a fb852e1d231134efb072dfb55edfc9e8
+# 2026-12-13 fcmemo: translate() takes the same list of declared constants from fc_declared (kept per function); same output
+94a4962fe0091bac64964d43b96a2a82939c8fd84364c19a27675187c404fd39 fb852e1d231134efb072dfb55edfc9e8
