@@ -2533,15 +2533,31 @@ op2mtl_texture_new_layers(op2mtl_device *dev, uint32_t mtl_format, uint32_t w, u
    bool zs = util_format_is_depth_or_stencil(f);
    if (zs)
       bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_DEPTH_STENCIL;
+   /* A stencil of its own (Z32F_S8): the GPU steps through it with a shorter pitch than RB_STENCIL_PITCH says. Seen with
+    * 1080 pixels (pitch 1088 = 34 x 32): pixels 1056.. of one 16-row block were pixels 0.. of the next, so 33 x 32.
+    * SpriteKit fills shapes by inverting the stencil, and those pixels were inverted twice: Flappy Bird's flash and fade
+    * had gaps and a comb at both edges (2026-12-14). One block less, or down to a multiple of 3 blocks: both fit 34 -> 33,
+    * and a multiple of 3 with a block to spare holds for both. The width is given back below, as the height is. */
+   unsigned alloc_w = f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT ? DIV_ROUND_UP(w + 32, 96) * 96 : w;
    pthread_mutex_lock(&dev->lock);
    struct pipe_resource *res = dev->screen->resource_create(dev->screen, &(struct pipe_resource){
-      .target = kind_target[kind], .format = f, .width0 = w, .height0 = zs ? ALIGN(h, 32) : h, .depth0 = 1,
+      .target = kind_target[kind], .format = f, .width0 = alloc_w, .height0 = zs ? ALIGN(h, 32) : h, .depth0 = 1,
       .array_size = (uint16_t)layers, .last_level = levels ? levels - 1 : 0, .bind = bind,
    });
    if (res && zs) {
+      res->width0 = w;
       res->height0 = h;
-      if (fd_resource(res)->stencil)
-         fd_resource(res)->stencil->b.b.height0 = h;
+      struct fd_resource *sr = fd_resource(res)->stencil;
+      if (sr) {
+         static unsigned said;
+         sr->b.b.width0 = w;
+         sr->b.b.height0 = h;
+         if (said < 8) {
+            said++;
+            say("depth: %ux%u with a stencil of its own: pitch %u, stencil pitch %u", w, h, fd_resource_pitch(fd_resource(res), 0),
+                fd_resource_pitch(sr, 0));
+         }
+      }
    }
    op2mtl_texture *t = res ? texture_wrap(dev, res, w, h) : NULL;
    if (t && zs)

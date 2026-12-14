@@ -31,7 +31,7 @@ about 90 % of the time in Effects. The GPU is only about half busy.
 
 **There is also a ceiling at 57 fps.** It is in our own kernel: see [The 57 fps ceiling](#the-57-fps-ceiling).
 
-**On the phone:** `OP2Metal` from `out/deploy-20261214-depth`, `op2mtl.dylib` from `out/deploy-20261214-constalign`.
+**On the phone:** `OP2Metal` from `out/deploy-20261214-depth`, `op2mtl.dylib` from `out/deploy-20261214-stencilpitch`.
 
 ---
 
@@ -204,6 +204,20 @@ Flappy Bird (`out/flappybird`) is on the phone.
     It read depth 1.0 (0.5 on screen) where 3.0 (0.75) was meant.
   - `tools/mesa-op2/fd4-const-align.patch` sends such a block inside the command stream.
   - The Maps widget shows only its background colour. Not known yet if it just misses a network.
+- **Flash and fade miss the screen edges in Flappy Bird** (user, 19:58 boot: the white flash at a hit, the black fade at
+  a restart). **Fixed** (20:15 boot, `out/deploy-20261214-stencilpitch`): the user sees both edges covered, and the comb
+  pattern is in 0 of 104 screenshots, was 8 of 80.
+  - SpriteKit fills a shape by inverting the stencil buffer and paints where it ends up inverted.
+  - The GPU used a line length of 1056 pixels where our driver asked for 1088. So the right edge of one block of 16 lines
+    lay on the left edge of the next, was inverted twice, and stayed unpainted.
+  - Seen on screenshots: gaps at both edges, with a comb pattern, except left in the first 16 lines and right in the last.
+  - Depth and stencil buffers are only a day old here; before that the game drew these effects without one.
+- **The bird behaved differently in one start of Flappy Bird** (user). In the 19:58 boot each flap rose less and the fall was
+  slower, at the same pipe speed, for every bird. In the 20:15 boot it was as usual. Open.
+  - Not a setting: gravity and flap strength are fixed in the code.
+  - Not the frame rate, as far as the Mac can tell: SpriteKit gives the same flap there from 15 to 120 fps, also uneven.
+  - The bird's weight comes from its picture's height when the game starts. 12 starts on the Mac gave the same weight.
+  - Next: a build that shows weight, gravity, rise and time of each flap on the screen.
 - `assetsd` crashes at start: it is refused access to the photos (`requires TCCPhotosService access`).
 
 ### Not measured yet
@@ -249,6 +263,7 @@ Each folder holds the two files for the phone. To go back, write the files of an
 | `out/deploy-20261214-capoff` | Debug capture off | No more stops of 2 to 3 s expected, not confirmed by a player |
 | `out/deploy-20261214-depth` | Depth and stencil buffers | They work |
 | `out/deploy-20261214-constalign` | Constant blocks at any offset. `op2mtl.dylib` only | Widgets draw |
+| `out/deploy-20261214-stencilpitch` | Wider stencil buffers. `op2mtl.dylib` only | Flash and fade reach both screen edges |
 
 | File | Goes to |
 |---|---|
