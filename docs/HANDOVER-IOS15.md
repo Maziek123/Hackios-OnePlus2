@@ -429,8 +429,21 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
 1. **Maps widget.** Empty, with only its background colour. Find out if it only misses a network and a location.
 2. **Flappy Bird.** The flash and fade are fixed. In one start the bird rose less and fell slower than usual, cause unknown:
    see ARCTURUS-PORT.md. The silver medal (it was a red X) has not been seen by a player yet.
-3. **App Library.** Black background instead of a blurred one, and a reddish strip at the bottom. Check first whether the
-   black is simply iOS's "Reduce Transparency" setting, which our install turns on.
+3. **App Library.** Black background at rest. Reduce Transparency is off on the phone since 14 December, 20:47 boot
+   (`out/deploy-20261214-blur`; way back: `kernel-backup/blur-20261214/pre`). The dock and Spotlight now blur, and the App
+   Library's blur is right **while swiping**. At rest iOS swaps in a snapshot: SpringBoard
+   `-[SBHomeScreenBackdropView homeScreenBlurredContentSnapshotImage]` (0x1b19182f4) calls 0x1b18ad108, which makes a
+   1080x1920 IOSurface. The log shows it empty when freed (`SURF PROBE ... nz 0/256`), and backboardd logs no GPU texture for
+   it. Next: find how backboardd fills that surface (read on from 0x1b18ad524, then QuartzCore's render server).
+   `tools/dsc15/objc15.py` lists and disassembles Objective-C methods.
+   - **Control Center and Notification Center do not open** (user, and swipes from y=2 and y=1918 over USB). Likely cause:
+     `OP2Digitizer.cpp` sends event mask 0x07/0x03 only. backboardd knows FromEdgeFlat (bit 10), FromEdgeTip (bit 11) and
+     FromCorner (bit 12), which Apple's touch hardware sets. Not proven that `setSystemGesturesPossible:` depends on them
+     (it is set at 0x100076f5c from [sp,#204] in the function at 0x100076628). Test: set bit 10 or 11 for touches that start
+     at an edge. Also, x 330..750 at y >= 1885 is our Home strip, so swipe up beside it.
+   - The Maps widget turned solid yellow in the 20:47 boot (was dark). Cause unknown.
+   - Wish (user): a Power command in `op2remote`, to end a boot early with iOS's power-off slider. The kernel reads no
+     Power key today. Check first that a shutdown lands in TWRP.
 4. **Wallpaper colours.** iOS computes magenta from its saved copy of the wallpaper. `tools/colorboxes.py` is a way round for
    one wallpaper only. The two previews in Settings are grey, which is a separate problem.
 5. **`assetsd` crashes at start**: it is refused access to the photos.

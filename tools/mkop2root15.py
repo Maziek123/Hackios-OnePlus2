@@ -206,11 +206,11 @@ def tweak_audio(root):
 
 def tweak_prefs(root):
     """
-    Accessibility preferences for a CPU-drawn UI (2026-12-05), as main's tools/rootfs_prefs.py does for iOS 12:
+    Accessibility preferences (2026-12-05), as main's tools/rootfs_prefs.py does for iOS 12:
     AssistiveTouch off (on iOS 15 its button and menu drew as grey/white blocks, the UI dropped to a third of its
-    frame rate and SpringBoard crashed once: logs/daily-20261205-102711.log), Reduce Transparency on
-    (EnhancedBackgroundContrastEnabled: CoreAnimation's software renderer cannot blur, so materials draw flat; solid
-    panels instead are also cheaper). Owner mobile, 0600, binary plist, as cfprefsd writes it.
+    frame rate and SpringBoard crashed once: logs/daily-20261205-102711.log), Reduce Transparency off
+    (EnhancedBackgroundContrastEnabled; it was on until 2026-12-14 for the CPU-drawn UI, whose software renderer cannot
+    blur. The GPU can, and with it on the App Library is black). For a metal=0 install set it to True. Owner mobile, 0600, binary plist, as cfprefsd writes it.
     """
     pref = os.path.join(root, 'private/var/mobile/Library/Preferences/com.apple.Accessibility.plist')
     data = {}
@@ -219,7 +219,7 @@ def tweak_prefs(root):
             data = plistlib.load(open(pref, 'rb'))
         except Exception:
             data = {}
-    data.update({'AssistiveTouchEnabled': False, 'EnhancedBackgroundContrastEnabled': True})
+    data.update({'AssistiveTouchEnabled': False, 'EnhancedBackgroundContrastEnabled': False})
     os.makedirs(os.path.dirname(pref), exist_ok=True)
     with open(pref, 'wb') as f:
         plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)

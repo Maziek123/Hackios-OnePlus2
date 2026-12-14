@@ -7,23 +7,17 @@ small shim, the shim starts XNU, and XNU runs launchd, backboardd and SpringBoar
 It boots to the lock screen in about 90 seconds. The home screen, Settings and a SpriteKit game run, drawn by the phone's Adreno
 430 GPU. There is no network, sound or clock yet.
 
+## [See the screenshots](docs/SCREENSHOTS.md)
+
+Lock screen, home screen, App Library, Settings, wallpapers, Flappy Bird and the first boots, each with a description.
+
+## Branches
+
 | Branch | What it is |
 |---|---|
 | **`ios15`** (this one) | The iOS 15 port |
 | `oldios15` | `ios15` as it was before the clean-up of 14 December 2026, with the old plans and iOS 12 documents |
 | `main` | The earlier iOS 12.5.7 port (xnu-4903), with Wi-Fi |
-
-| Lock screen | Home screen | App Library |
-|:---:|:---:|:---:|
-| <img src="docs/img-ios15-lock.jpg" width="240" alt="iOS 15 lock screen on the OnePlus 2"> | <img src="docs/img-ios15-home.jpg" width="240" alt="iOS 15 home screen on the OnePlus 2, with the Calendar widget"> | <img src="docs/img-ios15-applibrary.jpg" width="240" alt="iOS 15 App Library on the OnePlus 2"> |
-
-Screenshots taken by the kernel on 14 December 2026.
-
-**The first boots, 5 December 2026:**
-
-| Progress bar | Apple logo | Hello |
-|:---:|:---:|:---:|
-| <img src="docs/img-ios15-boot.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo and progress bar"> | <img src="docs/img-ios15-apple-logo.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo"> | <img src="docs/img-ios15-hello.jpg" width="240" alt="The welcome screen of iOS 15 on the OnePlus 2"> |
 
 ## What works (14 December 2026)
 

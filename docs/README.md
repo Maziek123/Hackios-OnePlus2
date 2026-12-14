@@ -5,6 +5,7 @@
 | Read | Why |
 |---|---|
 | [HANDOVER-IOS15.md](HANDOVER-IOS15.md) | The current state, the rules, every tool, and what is next |
+| [SCREENSHOTS.md](SCREENSHOTS.md) | What it looks like, with a description of each picture |
 | [SETUP.md](SETUP.md) | Build and boot it yourself |
 | [ARCTURUS-PORT.md](ARCTURUS-PORT.md) | The speed work, the graphics problems and their fixes, and the settings to turn each one off |
 
@@ -32,4 +33,4 @@ Comments in the code point to these. Files they name that are missing here are o
 | [../research/wifi-bringup.md](../research/wifi-bringup.md) | How Wi-Fi was brought up |
 | [PEER-FINDINGS.md](PEER-FINDINGS.md) | What other iOS-on-Android projects learned about the GPU |
 
-The other iOS 12 files were removed on 14 December 2026. It is on the branch `oldios15`.
+The other iOS 12 files were removed on 14 December 2026. They are on the branch `oldios15`.
