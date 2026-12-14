@@ -301,10 +301,59 @@ op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_
 }
 
 
+/*
+ * Touches that start at a screen edge. Apple's touch firmware marks them in the finger's event mask, and UIKit
+ * (_UIEventHIDTouchEdgeTypeForHIDEvent, called from _UITouchSetBasicTouchPropertiesFromEvent) turns the mask into
+ * -[UITouch _setEdgeType:]: 0x800 FromEdgeTip = 1, 0x1000 FromCorner = 2, 0x2000 = 3, bit 18 = 4, none = 0.
+ * SpringBoard's system gestures (Control Center, Notification Center) look at that edge type. The mark is set when the
+ * finger goes down within op2edge pixels of an edge (default 48, 0 = off) and stays on every event until it lifts.
+ */
+#define OP2_DIGI_FROM_EDGE_TIP 0x800u
+
+static uint32_t
+op2_digi_edge_px(void)
+{
+	static int sPx = -1;
+	if (sPx < 0) {
+		int v = 48;
+		PE_parse_boot_argn("op2edge", &v, sizeof(v));
+		sPx = v < 0 ? 0 : (v > 400 ? 400 : v);
+	}
+	return (uint32_t)sPx;
+}
+
 void
 OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw, bool quiet)
 {
 	if (!fQueue) return;
+
+	/* Edge mark: decided at finger down, kept until the finger lifts (the lift event carries it too) */
+	static bool sDown;
+	static uint32_t sEdge, sEdgeLogs;
+	if (touchDown && !sDown) {
+		uint32_t px = op2_digi_edge_px();
+		sEdge = 0;
+		if (px != 0) {
+			uint32_t ex = px * 65536u / 1080u, ey = px * 65536u / 1920u;
+			const char *side = NULL;
+			if (y_fp16 < ey) side = "top";
+			else if (y_fp16 >= 65536u - ey) side = "bottom";
+			else if (x_fp16 < ex) side = "left";
+			else if (x_fp16 >= 65536u - ex) side = "right";
+			if (side != NULL) {
+				sEdge = OP2_DIGI_FROM_EDGE_TIP;
+				if (sEdgeLogs++ < 40) {
+					IOLog("OP2 Digitizer: touch from the %s edge at (%u, %u)\n", side,
+					    (x_fp16 * 1080u) >> 16, (y_fp16 * 1920u) >> 16);
+				}
+			}
+		}
+	}
+	uint32_t edge = sEdge;
+	sDown = touchDown != 0;
+	if (!touchDown) {
+		sEdge = 0;
+	}
 
 	IOHIDDigitizerPacket pkt;
 	bzero(&pkt, sizeof(pkt));
@@ -326,7 +375,7 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 	/* Parent carries the frame's update mask too: ContainsUpdates is
 	 * evaluated on the top-level event. No cancel bit (0x80) ever. */
 	pkt.parent.eventMask = touchDown ? 0x07 : 0x03;
-	pkt.parent.childEventMask = touchDown ? 0x07 : 0x03;
+	pkt.parent.childEventMask = (touchDown ? 0x07 : 0x03) | edge;
 
 	/* Child: the finger transducer (depth 1). */
 	pkt.child.size = sizeof(IOHIDDigitizerRecord);
@@ -343,7 +392,7 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 	/* Update mask (IOHIDDigitizerEventMask): BKSHIDEventContainsUpdates
 	 * gates the arbiter on this. DOWN/MOVE = range|touch|position;
 	 * UP = range|touch cleared. Mask 0x00 = "nothing updated" = ignored. */
-	pkt.child.eventMask = touchDown ? 0x07 : 0x03;
+	pkt.child.eventMask = (touchDown ? 0x07 : 0x03) | edge;
 	pkt.child.childEventMask = 0;
 	pkt.child.buttonMask = touchDown ? 1 : 0;
 	if (touchDown) {
