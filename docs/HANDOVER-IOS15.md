@@ -180,7 +180,7 @@ Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 
 | Area | Where | State |
 |---|---|---|
-| Display | `iokit/Kernel/arm/OP2Framebuffer.cpp`, `OP2Surface.cpp/.h`, `OP2Scaler.cpp` | iOS 15 swap record (792 bytes, id at 0x50), vsync with interval, `op2dispsize=1` (1080×1920), SwapCancel/SwapWait, copy path + double buffering, TE tear check, WLED backlight (`op2bl`), display-sleep answered with a Home press (`op2nosleep`), per-minute TL line |
+| Display | `iokit/Kernel/arm/OP2Framebuffer.cpp`, `OP2Surface.cpp/.h`, `OP2Scaler.cpp` | iOS 15 swap record (792 bytes, id at 0x50), vsync with interval, `op2dispsize=1` (1080×1920), SwapCancel/SwapWait, copy path + double buffering, TE tear check, WLED backlight (`op2bl`: wrong registers, see section 7), brightness slider service `AppleARMBacklight` (`op2blios`, untested), display-sleep answered with a Home press (`op2nosleep`), per-minute TL line |
 | Input | `OP2I2C.cpp`, `OP2Digitizer.cpp`, `OP2Buttons.cpp` | touch works; Home service (published from 150 s; earlier presses held); virtual Home strip; touches that start within 48 px of an edge carry FromEdgeTip (0x800, `op2edge=<px>`, 0 = off); chin key polled but its line stays latched |
 | Boot logo | `OP2Framebuffer.cpp`, `apple_logo.h`, `tools/mklogo.py`, `tools/logo/` | Both boot stages show the hackios logo (14 December), green and grey on black. With the progress bar the kernel draws it (RGB in `apple_logo.h`, centred on the screen at y=960, bar at y=1145); without the bar iOS draws it from ProgressUI.framework/apple-logo@3x~iphone.png, which is replaced on the phone. iOS centres that picture at y=905, so the PNG has 110 clear rows on top and the logo lands at y=960 as well (measured: 959). No jump between the stages. `python3 tools/mklogo.py [SVG]` makes both from one SVG, plus a preview, in `out/logo/` |
 | Battery and clock chip | `OP2Battery.cpp` (from `main`, 14 December) | PMI8994 fuel gauge and charger as an `IOPMPowerSource`: the status bar shows level and charging. Charger checked every 2 s (a plug or unplug shows within 2 s), full reading every 30 s. Voltage and battery temperature from the fuel gauge's memory read only sometimes; otherwise voltage is estimated from the level and the temperature is the CPU's. The PM8994 RTC is read and counts 1 s/s, not used for the date yet (`op2rtc=0` off) |
@@ -414,8 +414,19 @@ From the first days, when the CPU drew the screen. What the GPU work taught is i
   latched and only the TrustZone side clears it over SPI.
 * **SMP** needed main's AP entry (`start.s`), the banked GIC/timer per core (`op2_secondary_cpu_init`) and kprintf
   in the per-CPU paths.
-* The Iriun camera's exposure only rises; the TWRP brightness setting does not survive the bootloader; the kernel
-  WLED write is unverified (string 0 read 0).
+* The Iriun camera's exposure only rises; the TWRP brightness setting does not survive the bootloader.
+* **The `op2bl` WLED write uses the wrong registers** (found 14 December, from the code; not yet checked on the phone).
+  PMI8994's WLED is a WLED4 (Linux `qcom-wled.c`). Per string n, brightness is at sink 0xd900 + 0x57/0x58 + 0x10 n.
+  `op2bl` writes the WLED3 offsets 0x40/0x41 and 0x50/0x51, and 0x50/0x51 are string 0's modulator enable and sync
+  delay. The "string1 1152" in every log is 0x480: MOD_EN 0x80 and SYNC_DLY 4 (800 us, as in the device tree). Do
+  not use `op2bl`. Every boot now logs an `OP2 BL: WLED4 check` line (reads only) to confirm the layout.
+* **iOS's brightness slider** (CoreBrightness in backboardd) looks for a service with `backlight-control` = true that
+  conforms to `AppleARMBacklight`. It reads `IODisplayParameters` -> `brightness` {min, max, value} and, without
+  `new-backlight-architecture`, sets `{brightness, FadePeriod, backlight-level}` with IORegistryEntrySetCFProperties
+  (`__DisplaySetPhysicalBrightnessLegacyOnThread`, 0x1c7acd8d0). `OP2Framebuffer.cpp` publishes that service.
+  `op2blios=1` (default) only logs (`OP2 BL: iOS ...`), `op2blios=2` writes the WLED4 brightness registers (new
+  register writes: the user's OK first), and `op2blios=0` turns it off. `op2blmin` (default 200, at least 32) and
+  `op2blmax` (default 4095) set the WLED range.
 * **Read what iOS asks before guessing.** Most missing features were one unanswered or wrongly numbered call. iOS 15 changed
   numbers and layouts against iOS 12: swap record 792 bytes with its id at 0x50, `IOSurfaceCreateMachPort` 34/35 (was 33/34),
   plane records at 0x60 and 0x78 bytes apart.

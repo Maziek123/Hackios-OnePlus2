@@ -1223,10 +1223,28 @@ op2_fb_te_setup(volatile uint32_t *pp, volatile uint32_t *mmcc)
  * strings 0 and 1). Per Linux qpnp-wled: string n's 12-bit brightness at sink + 0x40 + 0x10 n (LSB) / + 0x41 (MSB,
  * 4 bits); takes effect after the sync register (sink + 0x47) is written 0x0F then 0x00. Only the brightness level is
  * written; boot-arg op2bl=N (0..4095); without it the level is only read and logged. SPMI channel 0 as main's
- * OP2Battery (arbiter core 0xFC4CF000 + 0x800).
+ * OP2Battery (arbiter core 0xFC4CF000 + 0x800). Every command sequence runs under op2_spmi_lock() (OP2Battery.cpp),
+ * the fuel gauge's lock, so the two drivers never interleave commands on the channel (2026-12-14).
+ *
+ * WRONG REGISTERS (found 2026-12-14, not yet checked on the phone): PMI8994's WLED is a WLED4 (Linux qcom-wled.c:
+ * qcom,pmi8994-wled -> version 4). Its sink registers per string n: MOD_EN 0x50 + 0x10 n, SYNC_DLY 0x51 + 0x10 n,
+ * FULL_SCALE_CURR 0x52 + 0x10 n, BRIGHT LSB/MSB 0x57/0x58 + 0x10 n; SYNC 0x47. The 0x40 + n offsets are WLED3's
+ * (PM8941). The "string1 1152" read at every boot is 0x480: sink+0x50 = 0x80 (MOD_EN, enabled) and sink+0x51 = 4
+ * (SYNC_DLY: the device tree's qcom,sync-dly-us = 800 / 200). So op2bl=N writes string 0's modulator-enable and sync
+ * delay, not a brightness: a level whose low byte has bit 7 clear would switch string 0's modulator off. Kept as it
+ * was (op2_bl_write_legacy_locked) for comparison only; do not use op2bl. The iOS path below never writes those, and
+ * writes the WLED4 brightness registers only with op2blios=2 (new register writes: the user's OK first).
  */
-static volatile uint32_t *op2_bl_spmi;
+extern "C" void op2_spmi_lock(void);     /* OP2Battery.cpp: one mutex for SPMI channel 0 */
+extern "C" void op2_spmi_unlock(void);
 
+static volatile uint32_t *op2_bl_spmi;
+static const uint8_t op2_bl_sid = 3;
+static const uint16_t op2_bl_sink = 0xd900;
+static uint32_t op2_bl_boot_level;      /* WLED4 BRIGHT level read at start (op2_bl_wled4_check) */
+static bool op2_bl_boot_known;
+
+/* One single-byte command; the caller holds op2_spmi_lock(). */
 static bool
 op2_bl_spmi_cmd(uint32_t op, uint8_t sid, uint16_t addr, uint8_t *val)
 {
@@ -1251,6 +1269,60 @@ op2_bl_spmi_cmd(uint32_t op, uint8_t sid, uint16_t addr, uint8_t *val)
 	return false;
 }
 
+/* op2bl's writes of 2026-12-04, unchanged (see WRONG REGISTERS above). Caller holds op2_spmi_lock(). */
+static bool
+op2_bl_write_legacy_locked(uint32_t level)
+{
+	if (level > 4095) {
+		level = 4095;
+	}
+	const uint16_t sink = op2_bl_sink;
+	uint8_t lo = (uint8_t)(level & 0xff), hi = (uint8_t)((level >> 8) & 0x0f), syn = 0x0f, zero = 0;
+	return op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x40, &lo) && op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x41, &hi) &&
+	       op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x50, &lo) && op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x51, &hi) &&
+	       op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x47, &syn) && op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x47, &zero);
+}
+
+/* WLED4 brightness (0..4095) of strings 0 and 1 (qcom,led-strings-list = [00 01]): sink + 0x57/0x58 and + 0x67/0x68,
+ * then the sync toggle at sink + 0x47 (0x0F, 0x00, as op2bl and qpnp-wled do). Only with op2blios=2. Caller holds
+ * op2_spmi_lock(). */
+static bool
+op2_bl_write_wled4_locked(uint32_t level)
+{
+	if (level > 4095) {
+		level = 4095;
+	}
+	const uint16_t sink = op2_bl_sink;
+	uint8_t lo = (uint8_t)(level & 0xff), hi = (uint8_t)((level >> 8) & 0x0f), syn = 0x0f, zero = 0;
+	return op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x57, &lo) && op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x58, &hi) &&
+	       op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x67, &lo) && op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x68, &hi) &&
+	       op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x47, &syn) && op2_bl_spmi_cmd(0, op2_bl_sid, sink + 0x47, &zero);
+}
+
+/* Reads (no writes) of the WLED4 sink registers, so a boot log shows whether the layout above is right: expected
+ * MOD_EN 0x80, SYNC_DLY 4 (800 us), FS_CURR 8 (20 mA in 2.5 mA steps, qcom,fs-curr-ua = 20000) for both strings, and
+ * the bootloader's level in BRIGHT. Returns the larger BRIGHT level (0..4095), or -1 when a read failed. */
+static int
+op2_bl_wled4_check(void)
+{
+	static const uint8_t kRegs[] = { 0x46, 0x47, 0x50, 0x51, 0x52, 0x57, 0x58, 0x60, 0x61, 0x62, 0x67, 0x68 };
+	uint8_t v[sizeof(kRegs)] = { 0 };
+	bool ok = true;
+	op2_spmi_lock();
+	for (unsigned i = 0; i < sizeof(kRegs); i++) {
+		ok = op2_bl_spmi_cmd(1, op2_bl_sid, (uint16_t)(op2_bl_sink + kRegs[i]), &v[i]) && ok;
+	}
+	op2_spmi_unlock();
+	uint32_t b0 = ((v[6] & 0xf) << 8) | v[5], b1 = ((v[11] & 0xf) << 8) | v[10];
+	IOLog("OP2 BL: WLED4 check%s: CURR_SINK 0x%02x SYNC 0x%02x | str0 MOD_EN 0x%02x SYNC_DLY %u FS_CURR %u BRIGHT %u | "
+	    "str1 MOD_EN 0x%02x SYNC_DLY %u FS_CURR %u BRIGHT %u\n", ok ? "" : " (SPMI read failed)", v[0], v[1], v[2],
+	    v[3], v[4], b0, v[7], v[8], v[9], b1);
+	if (!ok) {
+		return -1;
+	}
+	return (int)(b0 > b1 ? b0 : b1);
+}
+
 static void
 op2_backlight_setup(void)
 {
@@ -1259,13 +1331,20 @@ op2_backlight_setup(void)
 		IOLog("OP2 BL: SPMI not mapped\n");
 		return;
 	}
-	const uint8_t sid = 3;
-	const uint16_t sink = 0xd900;
+	const uint8_t sid = op2_bl_sid;
+	const uint16_t sink = op2_bl_sink;
 	uint8_t lo0 = 0, hi0 = 0, lo1 = 0, hi1 = 0;
+	op2_spmi_lock();
 	bool r = op2_bl_spmi_cmd(1, sid, sink + 0x40, &lo0) && op2_bl_spmi_cmd(1, sid, sink + 0x41, &hi0) &&
 	    op2_bl_spmi_cmd(1, sid, sink + 0x50, &lo1) && op2_bl_spmi_cmd(1, sid, sink + 0x51, &hi1);
-	IOLog("OP2 BL: WLED brightness now string0 %u string1 %u (of 4095)%s\n", ((hi0 & 0xf) << 8) | lo0,
-	    ((hi1 & 0xf) << 8) | lo1, r ? "" : " (SPMI read failed)");
+	op2_spmi_unlock();
+	uint32_t s0 = ((hi0 & 0xf) << 8) | lo0, s1 = ((hi1 & 0xf) << 8) | lo1;
+	IOLog("OP2 BL: WLED brightness now string0 %u string1 %u (of 4095)%s\n", s0, s1, r ? "" : " (SPMI read failed)");
+	int b = op2_bl_wled4_check();
+	if (b > 0) {
+		op2_bl_boot_level = (uint32_t)b;
+		op2_bl_boot_known = true;
+	}
 	uint32_t want = 0;
 	if (!r || !PE_parse_boot_argn("op2bl", &want, sizeof(want))) {
 		return;
@@ -1273,14 +1352,221 @@ op2_backlight_setup(void)
 	if (want > 4095) {
 		want = 4095;
 	}
-	uint8_t lo = (uint8_t)(want & 0xff), hi = (uint8_t)((want >> 8) & 0x0f), syn = 0x0f, zero = 0;
-	bool w = op2_bl_spmi_cmd(0, sid, sink + 0x40, &lo) && op2_bl_spmi_cmd(0, sid, sink + 0x41, &hi) &&
-	    op2_bl_spmi_cmd(0, sid, sink + 0x50, &lo) && op2_bl_spmi_cmd(0, sid, sink + 0x51, &hi) &&
-	    op2_bl_spmi_cmd(0, sid, sink + 0x47, &syn) && op2_bl_spmi_cmd(0, sid, sink + 0x47, &zero);
 	uint8_t c0 = 0, c1 = 0;
+	IOLog("OP2 BL: op2bl writes the WLED3 offsets (string 0's MOD_EN/SYNC_DLY on this WLED4), see the source\n");
+	op2_spmi_lock();
+	bool w = op2_bl_write_legacy_locked(want);
 	op2_bl_spmi_cmd(1, sid, sink + 0x40, &c0);
 	op2_bl_spmi_cmd(1, sid, sink + 0x41, &c1);
+	op2_spmi_unlock();
 	IOLog("OP2 BL: set %u (op2bl): %s, string0 reads %u\n", want, w ? "ok" : "SPMI write failed", ((c1 & 0xf) << 8) | c0);
+}
+
+/*
+ * iOS's brightness slider -> WLED (2026-12-14). How iOS 15.6 sets the panel's brightness (CoreBrightness in backboardd,
+ * read from the 19G71 shared cache):
+ *  - -[CBDisplayContaineriOS findBacklight] (0x1c7ab0e00) and -[BLControl findBacklight] (0x1c7a98d50) look for a
+ *    service matching {IOPropertyMatch: {backlight-control: true}} (the IOK trace of iOS 12 showed backboardd asking
+ *    for exactly this and finding nothing). -[CBDisplayContaineriOS setupInternalModules] (0x1c7ab3d78) builds the
+ *    built-in display module only when IOObjectConformsTo(service, "AppleARMBacklight").
+ *  - _DisplayCreateWithID (0x1c7aba914) reads the service's "IODisplayParameters" -> "brightness" -> {min, max,
+ *    value} (SInt32) and "new-backlight-architecture". Without the latter (kCFBooleanTrue) the display uses the
+ *    legacy path; "value" == 0 starts it with a brightness factor of 0, so value is never published as 0.
+ *  - Legacy path, __DisplaySetPhysicalBrightnessLegacyOnThread (0x1c7acd8d0): brightness b (0..1, times the display
+ *    factor, which is 0 while iOS has the display off) -> value = ceil(b * (max - min)) + min, then
+ *    IORegistryEntrySetCFProperties(service, {"brightness": value, "FadePeriod": seconds * 65536,
+ *    "backlight-level": ...}) (call at 0x1c7acdcfc), unless value equals the last one.
+ *  - The new architecture (not offered here) sets nits on the backlight driver (_SetBLDriverNitsValue) and
+ *    "IOMFBBrightnessLevel" on the IOMobileFramebuffer (_SetIOMFBBrightness 0x1c7a3ff50).
+ * So: an AppleARMBacklight service under AppleCLCD with backlight-control and IODisplayParameters brightness
+ * {min 0, max 4095, value}, and setProperties mapping value linearly to the WLED level between a floor and a ceiling
+ * (boot-args op2blmin, default 200, never below 32: the screen must never go black, the buttons cannot bring it back;
+ * op2blmax, default 4095). FadePeriod is ignored (the level changes at once).
+ * Boot-arg op2blios: 0 = no service (as before); 1 (default) = service published, iOS's values logged and mapped, the
+ * WLED NOT written; 2 = also write the WLED4 brightness registers (op2_bl_write_wled4_locked; new register writes, the
+ * user's OK first). The first 16 changes are logged ("OP2 BL: iOS ..."), then every 100th.
+ */
+#define OP2_BL_IOS_MAX 4095u
+
+class AppleARMBacklight : public IOService {
+	OSDeclareDefaultStructors(AppleARMBacklight);
+
+public:
+	uint32_t fFloor, fCeil;   /* WLED levels for iOS value 0 and OP2_BL_IOS_MAX */
+	uint32_t fValue;          /* last iOS value */
+	uint32_t fLevel;          /* last WLED level written (or found at start) */
+	uint32_t fSets;           /* setProperties calls with a brightness */
+	uint32_t fOther;          /* calls without one (logged, 8 max) */
+	bool     fWrite;          /* op2blios=2: write the WLED4 brightness registers */
+
+	bool op2Setup(void);
+	void publishValue(uint32_t value);
+	uint32_t levelFor(uint32_t value) const;
+	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+uint32_t
+AppleARMBacklight::levelFor(uint32_t value) const
+{
+	if (value > OP2_BL_IOS_MAX) {
+		value = OP2_BL_IOS_MAX;
+	}
+	return fFloor + (uint32_t)(((uint64_t)value * (fCeil - fFloor) + OP2_BL_IOS_MAX / 2) / OP2_BL_IOS_MAX);
+}
+
+void
+AppleARMBacklight::publishValue(uint32_t value)
+{
+	static const struct { const char *key; uint32_t v; } kKeys[3] = { { "min", 0 }, { "max", OP2_BL_IOS_MAX }, { "value", 0 } };
+	OSDictionary *params = OSDictionary::withCapacity(1);
+	OSDictionary *bright = OSDictionary::withCapacity(3);
+	for (unsigned i = 0; bright != NULL && i < 3; i++) {
+		OSNumber *n = OSNumber::withNumber(i == 2 ? value : kKeys[i].v, 32);
+		if (n != NULL) {
+			bright->setObject(kKeys[i].key, n);
+		}
+		OSSafeReleaseNULL(n);
+	}
+	if (params != NULL && bright != NULL) {
+		params->setObject("brightness", bright);
+		setProperty("IODisplayParameters", params);
+	}
+	OSSafeReleaseNULL(bright);
+	OSSafeReleaseNULL(params);
+}
+
+bool
+AppleARMBacklight::op2Setup(void)
+{
+	uint32_t lo = 200, hi = 4095;
+	PE_parse_boot_argn("op2blmin", &lo, sizeof(lo));
+	PE_parse_boot_argn("op2blmax", &hi, sizeof(hi));
+	if (lo < 32) {
+		lo = 32;   /* never dark */
+	}
+	if (lo > 4095 - 64) {
+		lo = 4095 - 64;
+	}
+	if (hi > 4095) {
+		hi = 4095;
+	}
+	if (hi < lo + 64) {
+		hi = lo + 64;
+	}
+	fFloor = lo;
+	fCeil = hi;
+	fSets = 0;
+	fOther = 0;
+	/* The WLED4 level read at start, as an iOS value; never 0 (see above) */
+	fLevel = op2_bl_boot_known ? op2_bl_boot_level : (fFloor + fCeil) / 2;
+	uint32_t v = fLevel <= fFloor ? 1 :
+	    (uint32_t)(((uint64_t)(fLevel - fFloor) * OP2_BL_IOS_MAX + (fCeil - fFloor) / 2) / (fCeil - fFloor));
+	if (v < 1) {
+		v = 1;
+	}
+	if (v > OP2_BL_IOS_MAX) {
+		v = OP2_BL_IOS_MAX;
+	}
+	fValue = v;
+	setName("backlight");
+	setProperty("backlight-control", true);
+	publishValue(v);
+	IOLog("OP2 BL: iOS brightness service AppleARMBacklight up: value %u of %u, WLED %u..%u (now %u%s), %s\n", v,
+	    OP2_BL_IOS_MAX, fFloor, fCeil, fLevel, op2_bl_boot_known ? "" : ", not read", fWrite ?
+	    "writes WLED4 brightness (op2blios=2)" : "log only (op2blios=2 writes)");
+	return true;
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject *properties)
+{
+	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	char who[24] = { 0 };
+	proc_selfname(who, sizeof(who));
+	OSNumber *b = OSDynamicCast(OSNumber, dict->getObject("brightness"));
+	if (b == NULL) {
+		/* Not the legacy brightness call: name the keys, so a later round can see what else iOS sends */
+		if (fOther < 8) {
+			fOther++;
+			char keys[160] = { 0 };
+			OSCollectionIterator *it = OSCollectionIterator::withCollection(dict);
+			if (it != NULL) {
+				OSSymbol *k;
+				while ((k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
+					strlcat(keys, k->getCStringNoCopy(), sizeof(keys));
+					strlcat(keys, " ", sizeof(keys));
+				}
+				it->release();
+			}
+			IOLog("OP2 BL: iOS %s set keys without brightness: %s(ignored)\n", who, keys);
+		}
+		return kIOReturnSuccess;
+	}
+	int64_t raw = (int64_t)(int32_t)b->unsigned32BitValue();
+	uint32_t value = raw < 0 ? 0 : (raw > (int64_t)OP2_BL_IOS_MAX ? OP2_BL_IOS_MAX : (uint32_t)raw);
+	uint32_t level = levelFor(value);
+	OSNumber *fade = OSDynamicCast(OSNumber, dict->getObject("FadePeriod"));
+	OSNumber *bll = OSDynamicCast(OSNumber, dict->getObject("backlight-level"));
+
+	bool ok = true, wrote = false;
+	op2_spmi_lock();
+	uint32_t prev = fLevel;
+	if (fWrite && level != fLevel && op2_bl_spmi != NULL) {
+		ok = op2_bl_write_wled4_locked(level);
+		wrote = true;
+		if (ok) {
+			fLevel = level;
+		}
+	}
+	fValue = value;
+	uint32_t n = ++fSets;
+	op2_spmi_unlock();
+	publishValue(value < 1 ? 1 : value);
+
+	if (n <= 16 || (n % 100) == 0) {
+		IOLog("OP2 BL: iOS %s #%u brightness %lld of %u (fade %u/65536 s, level %d) -> WLED %u%s (was %u)%s\n",
+		    who, n, raw, OP2_BL_IOS_MAX, fade != NULL ? fade->unsigned32BitValue() : 0,
+		    bll != NULL ? (int)(int32_t)bll->unsigned32BitValue() : -1, level,
+		    !fWrite ? " (not written, op2blios=1)" : (!wrote ? " unchanged" : (ok ? "" : " SPMI WRITE FAILED")), prev,
+		    n == 16 ? "; from now on every 100th change" : "");
+	}
+	return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+/* Publishes AppleARMBacklight under the display (AppleCLCD::start). op2blios=0: not published. */
+static void
+op2_backlight_publish(IOService *parent)
+{
+	uint32_t on = 1;
+	PE_parse_boot_argn("op2blios", &on, sizeof(on));
+	if (on == 0) {
+		IOLog("OP2 BL: iOS brightness path off (op2blios=0)\n");
+		return;
+	}
+	if (op2_bl_spmi == NULL) {
+		IOLog("OP2 BL: no SPMI mapping, iOS brightness service not published\n");
+		return;
+	}
+	AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
+	if (bl == NULL) {
+		return;
+	}
+	if (bl->init()) {
+		bl->fWrite = (on >= 2);
+		if (bl->op2Setup() && bl->attach(parent)) {
+			if (bl->start(parent)) {
+				bl->registerService();
+			} else {
+				bl->detach(parent);
+			}
+		}
+	}
+	bl->release();
 }
 
 bool
@@ -1644,6 +1930,7 @@ AppleCLCD::start(IOService *provider)
 	IOLog("OP2 FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, flush every %u vsyncs, client-ui %s\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fFlushTicks, fClientUI ? "on" : "off");
 	op2_fb_instance = this;
+	op2_backlight_publish(this);   /* iOS's brightness slider -> WLED; op2blios=0 off */
 
 	/*
 	 * Phase 1 Metal Bring-Up: Publish IOAcceleratorES service.
