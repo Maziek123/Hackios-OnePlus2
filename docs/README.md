@@ -27,6 +27,9 @@ Comments in the code point to these. Files they name that are missing here are o
 |---|---|
 | [GPU-PLAN.md](GPU-PLAN.md), [FABLE-REVIEW.md](FABLE-REVIEW.md) | How the GPU driver came about |
 | [FOUNDATION-BENCH.md](FOUNDATION-BENCH.md) | CPU, memory and storage speed, measured |
+| [HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md) | The old handover: hardware, memory map, partitions. Read the note at its top first |
+| [AUDIT-2026-11-11.md](AUDIT-2026-11-11.md) | Which of its claims were wrong |
+| [../research/wifi-bringup.md](../research/wifi-bringup.md) | How Wi-Fi was brought up |
 | [PEER-FINDINGS.md](PEER-FINDINGS.md) | What other iOS-on-Android projects learned about the GPU |
 
-Everything else from iOS 12 was removed on 14 December 2026. It is on the branch `oldios15`.
+The other iOS 12 files were removed on 14 December 2026. It is on the branch `oldios15`.

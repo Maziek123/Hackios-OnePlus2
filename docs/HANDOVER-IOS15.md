@@ -145,7 +145,20 @@ python3 tools/op2hfsw.py --adb <serial> write /usr/local/lib/op2mtl.dylib 0 <fil
 | `tools/prof/` | Turns profiler lines into function names |
 | `tools/camgrab/` | Films the screen with an iPhone, see below |
 
-The iOS 12 tools are on `main` and `oldios15`. Never run their `rootfs-journal.sh` on this phone: it overwrites iOS 15.
+### Kept from iOS 12, not used by iOS 15 yet
+
+They come in when Wi-Fi, networking or a shell are ported. None of them has been tried on iOS 15.
+
+| Files | What they are |
+|---|---|
+| `userland/op2netd/`, `tools/op2netd-test/` | The service with the Wi-Fi page, and its test on the Mac |
+| `tools/wifi-sim/`, `tools/gen-wifi-fw.py` | A simulated Wi-Fi chip and access point, and the firmware headers. The driver they need (`OP2Wifi.cpp`, `OP2Ath10k.cpp`) is on `main` |
+| `userland/op2shell/`, `tools/build-op2shell.sh`, `build-toybox.sh`, `build-dropbear.sh`, `usb-console-watch.sh` | Root shell over USB, and SSH |
+| `userland/op2tools/` | Small programs to run on the phone: thread stacks, network tests, opening a link |
+| `userland/op2gpu/`, `tools/deploy-probe.sh` | The GPU self-test program |
+
+The scripts that built them into the iOS 12 kernel and volume (`build-xnu.sh`, `rootfs_shell.py`) are on `main` and `oldios15`.
+Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 
 ### Camera (camgrab)
 
@@ -445,7 +458,7 @@ its `source.patch` to the commit named in `NOTE.txt` and unpack `new-files.tar.g
 | Branch | What it is |
 |---|---|
 | `ios15` | This port |
-| `oldios15` | `ios15` before the clean-up: old plans, milestone reports, all iOS 12 tools and notes |
+| `oldios15` | `ios15` before the clean-up: old plans, milestone reports, and the iOS 12 build and install tools |
 | `main` | The iOS 12 port, with Wi-Fi (its `WIFI.md`) and the clock (its `BLUETOOTH-AND-RTC.md`) |
 
 Not in git: `logs/`, `reference/` (the hakios checkout), `backup/`, Wi-Fi firmware, most of `out/`, and Apple's files.
@@ -454,7 +467,7 @@ Not in git: `logs/`, `reference/` (the hakios checkout), `backup/`, Wi-Fi firmwa
 
 ## 11. Hardware facts and older lessons
 
-From the iOS 12 port, still valid here.
+From the iOS 12 port, still valid here. The old handover itself: [HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md).
 
 * **Hardware**: MSM8994 v2.1, 4× A53 (MPIDR 0x0–0x3) and 4× A57 (0x100–0x103; never started),
   Adreno 430, 4 GB LPDDR4, GICv2 (distributor 0xf9000000, CPU interface 0xf9002000), generic timer at 19.2 MHz,

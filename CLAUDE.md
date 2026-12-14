@@ -16,7 +16,8 @@ Branch `ios15`. iOS 15.6 (19G71) on xnu-8020.140.41, OnePlus 2 (MSM8994, Adreno 
 - Never write the whole userdata partition: it holds the iOS 15 install. Single files only, with `tools/op2hfsw.py`.
 - Ask before each boot and before each write to the phone. One yes covers one action.
 - Never patch or inject code into SpringBoard.
-- The iOS 12 tools are on `main` and `oldios15`. Never run their `rootfs-journal.sh`: it overwrites iOS 15.
+- Wi-Fi, shell and phone tools here are from iOS 12 and untried on iOS 15 (handover, section 4). The other iOS 12 tools are on
+  `main` and `oldios15`. Never run their `rootfs-journal.sh`: it overwrites iOS 15.
 
 ## Working rules
 
@@ -43,4 +44,5 @@ Branch `ios15`. iOS 15.6 (19G71) on xnu-8020.140.41, OnePlus 2 (MSM8994, Adreno 
 | Metal driver | `userland/OP2Metal/OP2Metal.m` (Metal API), `userland/op2mtl/op2mtl.c` (Mesa side), `tools/mesa-op2/*.patch` |
 | Video and HEIC | `userland/op2video/` |
 | Boot shim, device tree | `shim/`, `tools/mkadt.py` |
+| Kept from iOS 12 for later | `userland/op2netd`, `op2shell`, `op2tools`, `op2gpu`, `tools/wifi-sim`, `docs/HANDOVER_KNOWLEDGE_BASE.md` |
 | Remote control | `tools/op2remote.py`, kernel side `bsd/dev/op2_usb.c`, boot setting `op2remote=1` |

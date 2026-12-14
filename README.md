@@ -19,6 +19,12 @@ It boots to the lock screen in about 90 seconds. The home screen, Settings and a
 
 Screenshots taken by the kernel on 14 December 2026.
 
+**The first boots, 5 December 2026:**
+
+| Progress bar | Apple logo | Hello |
+|:---:|:---:|:---:|
+| <img src="docs/img-ios15-boot.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo and progress bar"> | <img src="docs/img-ios15-apple-logo.jpg" width="240" alt="OnePlus 2 booting iOS 15: Apple logo"> | <img src="docs/img-ios15-hello.jpg" width="240" alt="The welcome screen of iOS 15 on the OnePlus 2"> |
+
 ## What works (14 December 2026)
 
 | Area | State |

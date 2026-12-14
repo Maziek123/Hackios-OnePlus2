@@ -21,7 +21,7 @@ Everything not marked NEW is carried over from `main` (docs/IOS15-DRIVERS.md has
 | I8 | M6 keystore stubs, watchdog, launchd bootstrap | OP2KeyStore, OP2Watchdog re-traced for iOS 15's daemons | launchd, configd, logd stay up for 10 min (crash lines counted by the op2quiet logger, not assumed) |
 | I9 | M9 SMP, buttons/HID, first display | PSCI CPU_ON, then OP2Framebuffer + OP2Digitizer redone for iOS 15's IOMobileFramebuffer/HID | cpus=4 stable; screen shows iOS 15 UI drawn by the CPU; a REAL touch moves it (no synthetic input) |
 | I10 | M10+ Metal / GPU | OP2GPU + OP2Metal userland for iOS 15's QuartzCore (our Mesa/ir3 shim, same pins) | compositing on the GPU; the "not on the GPU" pipeline count printed and tracked |
-| I11 | Later work (Wi-Fi, audio, RTC, Bluetooth) | Wi-Fi, op2netd, RTC steps as on `main` | same tests as `main` (`tools/wifi-sim` there, README rows) |
+| I11 | Later work (Wi-Fi, audio, RTC, Bluetooth) | Wi-Fi, op2netd, RTC steps as on `main` | same tests as `main` (`tools/wifi-sim`, README rows) |
 | I12 | (none: last step, new) | NEW: App Store / Apple-account signing via an on-device SAP signer (sapd, see below) | an App Store sign-in works on the phone, or the log shows `signer ready` and a successful `/sign` request |
 
 ## Differences from iOS 12 to plan for
