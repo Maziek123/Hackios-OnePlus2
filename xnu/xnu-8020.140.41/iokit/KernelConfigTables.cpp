@@ -112,6 +112,11 @@ const char * gIOKernelConfigTables =
     "     'IOProviderClass' = IOResources;"
     "     'IOMatchCategory' = OP2GPU;"
     "   },"
+    "   {"
+    "     'IOClass'         = OP2Battery;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = OP2Battery;"
+    "   },"
     /* OP2 (from main, I9 step D3, 2026-12-04): IOSurfaceAccelerator scaler (iokit/Kernel/arm/OP2Scaler.cpp) */
     "   {"
     "     'IOClass'         = AppleM2ScalerCSCDriver;"

@@ -21,7 +21,7 @@ Useful facts about xnu-8020:
 | Driver (iOS 12 tree) | Why |
 |---|---|
 | `bsd/dev/op2_emmc.c` (1492 lines) | plain block device; that kernel interface barely changed |
-| `bsd/dev/op2_rpm.c`, `iokit/Kernel/arm/OP2Battery.cpp` (with RTC) | register access only |
+| `bsd/dev/op2_rpm.c`, `iokit/Kernel/arm/OP2Battery.cpp` (with RTC) | register access only. OP2Battery ported 2026-12-14 |
 | `OP2Ath10k.cpp`, `OP2Wifi.cpp` (~7300 lines) | hardware code; allocation and lock calls to update |
 | `bsd/dev/op2_wlan.c` | network-interface (ifnet) KPI is stable |
 | `bsd/dev/op2_keeplog.c`, `OP2Watchdog.cpp`, `OP2CPU.cpp` (PSCI CPU_ON) | small, little dependence on iOS |

@@ -181,7 +181,8 @@ Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 | Area | Where | State |
 |---|---|---|
 | Display | `iokit/Kernel/arm/OP2Framebuffer.cpp`, `OP2Surface.cpp/.h`, `OP2Scaler.cpp` | iOS 15 swap record (792 bytes, id at 0x50), vsync with interval, `op2dispsize=1` (1080×1920), SwapCancel/SwapWait, copy path + double buffering, TE tear check, WLED backlight (`op2bl`), display-sleep answered with a Home press (`op2nosleep`), per-minute TL line |
-| Input | `OP2I2C.cpp`, `OP2Digitizer.cpp`, `OP2Buttons.cpp` | touch works; Home service (published from 150 s; earlier presses held); virtual Home strip; chin key polled but its line stays latched |
+| Input | `OP2I2C.cpp`, `OP2Digitizer.cpp`, `OP2Buttons.cpp` | touch works; Home service (published from 150 s; earlier presses held); virtual Home strip; touches that start within 48 px of an edge carry FromEdgeTip (0x800, `op2edge=<px>`, 0 = off); chin key polled but its line stays latched |
+| Battery and clock chip | `OP2Battery.cpp` (from `main`, 14 December) | PMI8994 fuel gauge and charger as an `IOPMPowerSource`: the status bar shows level and charging. Charger checked every 2 s (a plug or unplug shows within 2 s), full reading every 30 s. Voltage and battery temperature from the fuel gauge's memory read only sometimes; otherwise voltage is estimated from the level and the temperature is the CPU's. The PM8994 RTC is read and counts 1 s/s, not used for the date yet (`op2rtc=0` off) |
 | CPU | `OP2Framebuffer.cpp` (thermal, boost, governor), `bsd/dev/op2_rpm.c`, `osfmk/arm64/start.s`, `osfmk/arm/arm_init.c`, `pexpert/arm/pe_identify_machine.c`, `OP2CPU.cpp` | Up to 4 cores (`cpus=`), 768 MHz; the 1536 MHz step is off by default; thermal cap 70 °C, cutoff 90 °C |
 | Storage | `bsd/dev/op2_emmc.c`, `bsd/op2_hfs/` | journaled HFS+, Apple owners kept; writes are single-block PIO (a profiler hot spot) |
 | iOS compatibility | `bsd/kern/op2_amfi.c` (sandbox call 4), `osfmk/kern/work_interval.c`, `osfmk/ipc/ipc_kmsg.c` | widget containers, CA_CLIENT work interval soft-fail, mediaserverd 'aiav' rewrite |
@@ -436,11 +437,13 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
    1080x1920 IOSurface. The log shows it empty when freed (`SURF PROBE ... nz 0/256`), and backboardd logs no GPU texture for
    it. Next: find how backboardd fills that surface (read on from 0x1b18ad524, then QuartzCore's render server).
    `tools/dsc15/objc15.py` lists and disassembles Objective-C methods.
-   - **Control Center and Notification Center do not open** (user, and swipes from y=2 and y=1918 over USB). Likely cause:
-     `OP2Digitizer.cpp` sends event mask 0x07/0x03 only. backboardd knows FromEdgeFlat (bit 10), FromEdgeTip (bit 11) and
-     FromCorner (bit 12), which Apple's touch hardware sets. Not proven that `setSystemGesturesPossible:` depends on them
-     (it is set at 0x100076f5c from [sp,#204] in the function at 0x100076628). Test: set bit 10 or 11 for touches that start
-     at an edge. Also, x 330..750 at y >= 1885 is our Home strip, so swipe up beside it.
+   - **Control Center and Notification Center do not open** (user, and swipes from y=2 and y=1918 over USB). Since 14
+     December, 21:20 boot, touches that start at an edge carry FromEdgeTip (0x800): UIKit's
+     `_UIEventHIDTouchEdgeTypeForHIDEvent` (0x1827fa9f0) reads the finger event's mask (0x800 = edge type 1, 0x1000 = 2,
+     0x2000 = 3, bit 18 = 4) for `-[UITouch _setEdgeType:]`. The mark arrives (log `touch from the top edge`), but neither
+     panel opens, by hand or over USB. Next lead: backboardd's `setSystemGesturesPossible:` (0x100076f5c) comes from a byte
+     filled by 0x10007abdc from its own objects (byte 11 == 1 of the first active one), and once from a time check at
+     0x10003ddec, not from the event. Also, x 330..750 at y >= 1885 is our Home strip, so swipe up beside it.
    - The Maps widget turned solid yellow in the 20:47 boot (was dark). Cause unknown.
    - Wish (user): a Power command in `op2remote`, to end a boot early with iOS's power-off slider. The kernel reads no
      Power key today. Check first that a shutdown lands in TWRP.
