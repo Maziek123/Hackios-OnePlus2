@@ -635,8 +635,45 @@ op2_h264_register(void)
 	return (int)(st ? st : s2 ? s2 : s3);
 }
 
+/*
+ * VideoToolbox converts a decoded picture's colours with a Metal kernel, VTMTSComputeFunction, for every full-size
+ * wallpaper (Settings) and wallpaper preview (SpringBoard). Mesa's ir3 does not get it compiled (over 24 s in its
+ * register allocator, 2026-12-14): Settings stayed on "Loading...". VideoToolbox reads a preference first
+ * (CFPreferencesCopyValue, com.apple.coremedia, current user; 0x194ee2f98 in 15.6): the STRING "false" here makes it
+ * convert on the CPU. Set from Settings and SpringBoard, off the constructor (cfprefsd is asked); it is kept in
+ * mobile's preferences, so it counts for every app. File /private/var/tmp/op2vtgpu: take it out again.
+ */
+static void *
+vt_on_cpu(void *arg)
+{
+	(void)arg;
+	CFStringRef app = CFSTR("com.apple.coremedia"), key = CFSTR("allowMetalTransferSession");
+	CFStringRef hosts[] = { kCFPreferencesAnyHost, kCFPreferencesCurrentHost };
+	CFTypeRef want = access("/private/var/tmp/op2vtgpu", F_OK) == 0 ? NULL : CFSTR("false");
+	int now[2];
+	for (int i = 0; i < 2; i++) {
+		CFPropertyListRef v = CFPreferencesCopyValue(key, app, kCFPreferencesCurrentUser, hosts[i]);
+		if (want ? !(v && CFEqual(v, want)) : v != NULL)
+			CFPreferencesSetValue(key, want, app, kCFPreferencesCurrentUser, hosts[i]);
+		if (v)
+			CFRelease(v);
+		v = CFPreferencesCopyValue(key, app, kCFPreferencesCurrentUser, hosts[i]);
+		now[i] = v && CFEqual(v, CFSTR("false"));
+		if (v)
+			CFRelease(v);
+	}
+	log_line("colour conversion on the %s (preference: any host %d, this host %d)", now[0] || now[1] ? "CPU" : "GPU",
+	    now[0], now[1]);
+	return NULL;
+}
+
 __attribute__((constructor)) static void
 op2_h264_init(void)
 {
 	op2_h264_register();
+	const char *me = getprogname();
+	pthread_t t;
+	if (me && (strcmp(me, "Preferences") == 0 || strcmp(me, "SpringBoard") == 0) &&
+	    pthread_create(&t, NULL, vt_on_cpu, NULL) == 0)
+		pthread_detach(t);
 }
