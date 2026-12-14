@@ -705,9 +705,9 @@ AppleCLCD::drawProgressBar(uint32_t percent)
 	int32_t bar_w = 440;
 	int32_t bar_h = 12;
 	int32_t bx0 = (int32_t)(fWidth / 2) - (bar_w / 2); /* 540 - 220 = 320 */
-	int32_t by0 = 1030;
+	int32_t by0 = 1090;   /* 60 px below the logo (logo 780..1030); was 1030 under the 237 px Apple logo */
 	int32_t bx1 = bx0 + bar_w;                          /* 760 */
-	int32_t by1 = by0 + bar_h;                          /* 1042 */
+	int32_t by1 = by0 + bar_h;                          /* 1102 */
 	if (percent > 100) percent = 100;
 	int32_t fill_x = bx0 + (bar_w * (int32_t)percent) / 100;
 
@@ -1514,21 +1514,24 @@ AppleCLCD::start(IOService *provider)
 		/* 1. Deep pitch-black background */
 		bzero(fb, (size_t)fHeight * fRowBytes);
 
-		/* 2. Official Apple Retina Boot Logo from ProgressUI (194x237 @3x) */
+		/* 2. Boot logo (tools/mklogo.py, from tools/logo/; the same picture iOS shows next, in ProgressUI) */
 		int32_t lx0 = (int32_t)(fWidth / 2) - (APPLE_LOGO_WIDTH / 2);   /* 540 - 97 = 443 */
-		int32_t ly0 = 850 - (APPLE_LOGO_HEIGHT / 2);                    /* 850 - 118 = 732 */
+		/* Centred at y=905, where iOS's boot UI (ProgressUI apple-logo@3x) puts the same picture, so it does not jump
+		 * when iOS takes over (measured on the phone, 14 December; was 850). */
+		int32_t ly0 = 905 - (APPLE_LOGO_HEIGHT / 2);                    /* 905 - 125 = 780 */
 
 		for (int32_t ly = 0; ly < APPLE_LOGO_HEIGHT; ly++) {
 			int32_t y = ly0 + ly;
 			if (y < 0 || y >= (int32_t)fHeight) continue;
 			uint32_t *row = (uint32_t *)(void *)(fb + (uint32_t)y * fRowBytes);
-			const uint8_t *alpha_row = &apple_logo_alpha[ly * APPLE_LOGO_WIDTH];
+			/* apple_logo.h (tools/mklogo.py): RGB already blended over black; the panel's BGRA word is 0xAARRGGBB */
+			const uint8_t *rgb_row = &apple_logo_rgb[ly * APPLE_LOGO_WIDTH * 3];
 			for (int32_t lx = 0; lx < APPLE_LOGO_WIDTH; lx++) {
-				uint8_t a = alpha_row[lx];
-				if (a != 0) {
+				const uint8_t *c = &rgb_row[lx * 3];
+				if ((c[0] | c[1] | c[2]) != 0) {
 					int32_t x = lx0 + lx;
 					if (x >= 0 && x < (int32_t)fWidth) {
-						row[x] = (0xFFu << 24) | ((uint32_t)a << 16) | ((uint32_t)a << 8) | (uint32_t)a;
+						row[x] = (0xFFu << 24) | ((uint32_t)c[0] << 16) | ((uint32_t)c[1] << 8) | (uint32_t)c[2];
 					}
 				}
 			}
