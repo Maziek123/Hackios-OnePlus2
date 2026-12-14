@@ -32,6 +32,30 @@
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" int op2_temp_max;
 
+/*
+ * One lock for SPMI channel 0 (2026-12-14): the fuel gauge/charger here and the WLED backlight in OP2Framebuffer.cpp
+ * (op2_bl_*) both drive the arbiter's channel 0 (each through its own mapping). A command is "write CMD, poll STATUS,
+ * read RDATA"; two of them interleaved would mix up the status and the data. Statically allocated, so it is usable
+ * before OP2Battery starts (the display sets the backlight first). Thread context only (a mutex).
+ */
+LCK_GRP_DECLARE(op2_spmi_lck_grp, "op2_spmi");
+LCK_MTX_DECLARE(op2_spmi_mtx, &op2_spmi_lck_grp);
+
+extern "C" void op2_spmi_lock(void);
+extern "C" void op2_spmi_unlock(void);
+
+extern "C" void
+op2_spmi_lock(void)
+{
+	lck_mtx_lock(&op2_spmi_mtx);
+}
+
+extern "C" void
+op2_spmi_unlock(void)
+{
+	lck_mtx_unlock(&op2_spmi_mtx);
+}
+
 #define OP2_BATTERY_NOMINAL_MAH     3300u   /* OnePlus 2 battery nominal capacity */
 
 /* Qualcomm SPMI Arbiter v1 Hardware (MSM8994) */
@@ -103,13 +127,12 @@ public:
 	virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	/* Other drivers (OP2Wifi: PM8994 GPIO 9 and LDO status) use the PMICs through these, so every SPMI command
-	 * goes through the one arbiter channel under the one lock. */
+	 * goes through the one arbiter channel under the one lock (op2_spmi_mtx, shared with the backlight). */
 	static bool sharedRead(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);
 	static bool sharedWrite(uint8_t sid, uint16_t addr, const uint8_t *buf, uint32_t len);
 
 private:
 	volatile uint32_t  *fCore;
-	IOLock             *fSpmiLock;
 	IOWorkLoop         *fLoop;
 	IOTimerEventSource *fTimer;
 	bool                fTimerAdded;
@@ -187,7 +210,6 @@ OP2Battery::init(OSDictionary *dictionary)
 	}
 
 	fCore = NULL;
-	fSpmiLock = IOLockAlloc();
 	fLoop = NULL;
 	fTimer = NULL;
 	fTimerAdded = false;
@@ -224,10 +246,6 @@ OP2Battery::free(void)
 {
 	OSSafeReleaseNULL(fTimer);
 	OSSafeReleaseNULL(fLoop);
-	if (fSpmiLock) {
-		IOLockFree(fSpmiLock);
-		fSpmiLock = NULL;
-	}
 	IOPMPowerSource::free();
 }
 
@@ -237,7 +255,7 @@ OP2Battery::spmiRead(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len)
 	if (len == 0 || len > 8 || fCore == NULL || buf == NULL)
 		return false;
 
-	IOLockLock(fSpmiLock);
+	op2_spmi_lock();
 
 	volatile uint32_t *ch = (volatile uint32_t *)((uintptr_t)fCore + OP2_SPMI_CH0_OFFSET);
 	uint32_t bc = (len - 1) & 0x7;
@@ -265,7 +283,7 @@ OP2Battery::spmiRead(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len)
 		IODelay(1);
 	}
 
-	IOLockUnlock(fSpmiLock);
+	op2_spmi_unlock();
 	return ok;
 }
 
@@ -275,7 +293,7 @@ OP2Battery::spmiWrite(uint8_t sid, uint16_t addr, const uint8_t *buf, uint32_t l
 	if (len == 0 || len > 8 || fCore == NULL || buf == NULL)
 		return false;
 
-	IOLockLock(fSpmiLock);
+	op2_spmi_lock();
 
 	volatile uint32_t *ch = (volatile uint32_t *)((uintptr_t)fCore + OP2_SPMI_CH0_OFFSET);
 	uint32_t bc = (len - 1) & 0x7;
@@ -309,7 +327,7 @@ OP2Battery::spmiWrite(uint8_t sid, uint16_t addr, const uint8_t *buf, uint32_t l
 		IODelay(1);
 	}
 
-	IOLockUnlock(fSpmiLock);
+	op2_spmi_unlock();
 	return ok;
 }
 
@@ -722,9 +740,7 @@ OP2Battery::start(IOService *provider)
 
 	uint32_t ver = fCore[0];
 	IOLog("OP2Battery: SPMI arbiter VERSION=0x%08x\n", ver);
-	if (fSpmiLock != NULL) {
-		gOP2SpmiOwner = this;
-	}
+	gOP2SpmiOwner = this;
 
 	int enable = 1;
 	(void)PE_parse_boot_argn("op2battery", &enable, sizeof(enable));
