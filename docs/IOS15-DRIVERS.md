@@ -22,8 +22,8 @@ Useful facts about xnu-8020:
 |---|---|
 | `bsd/dev/op2_emmc.c` (1492 lines) | plain block device; that kernel interface barely changed |
 | `bsd/dev/op2_rpm.c`, `iokit/Kernel/arm/OP2Battery.cpp` (with RTC) | register access only. OP2Battery ported 2026-12-14 |
-| `OP2Ath10k.cpp`, `OP2Wifi.cpp` (~7300 lines) | hardware code; allocation and lock calls to update |
-| `bsd/dev/op2_wlan.c` | network-interface (ifnet) KPI is stable |
+| `OP2Ath10k.cpp`, `OP2Wifi.cpp` (~7300 lines) | hardware code. Ported 2026-12-14 with no API change needed (built, not booted yet): [IOS15-WIFI.md](IOS15-WIFI.md) |
+| `bsd/dev/op2_wlan.c` | network-interface (ifnet) KPI is stable. Ported 2026-12-14 unchanged |
 | `bsd/dev/op2_keeplog.c`, `OP2Watchdog.cpp`, `OP2CPU.cpp` (PSCI CPU_ON) | small, little dependence on iOS |
 | `OP2I2C.cpp` | the touch chip's hardware part; the part feeding iOS is group 2 |
 | `bsd/dev/op2_usb.c` | hardware plus tty and ifnet APIs; probably fine, may need small fixes |

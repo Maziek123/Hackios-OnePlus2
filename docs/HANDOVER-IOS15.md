@@ -152,7 +152,7 @@ They come in when Wi-Fi, networking or a shell are ported. None of them has been
 | Files | What they are |
 |---|---|
 | `userland/op2netd/`, `tools/op2netd-test/` | The service with the Wi-Fi page, and its test on the Mac |
-| `tools/wifi-sim/`, `tools/gen-wifi-fw.py` | A simulated Wi-Fi chip and access point, and the firmware headers. The driver they need (`OP2Wifi.cpp`, `OP2Ath10k.cpp`) is on `main` |
+| `tools/wifi-sim/`, `tools/gen-wifi-fw.py` | A simulated Wi-Fi chip and access point, and the firmware headers. They now point at the iOS 15 copy of the driver (`OP2Wifi.cpp`, `OP2Ath10k.cpp`, ported 2026-12-14, see [IOS15-WIFI.md](IOS15-WIFI.md)); `build-ios15.sh` runs `gen-wifi-fw.py` |
 | `userland/op2shell/`, `tools/build-op2shell.sh`, `build-toybox.sh`, `build-dropbear.sh`, `usb-console-watch.sh` | Root shell over USB, and SSH |
 | `userland/op2tools/` | Small programs to run on the phone: thread stacks, network tests, opening a link |
 | `userland/op2gpu/`, `tools/deploy-probe.sh` | The GPU self-test program |
@@ -188,6 +188,7 @@ Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 | Storage | `bsd/dev/op2_emmc.c`, `bsd/op2_hfs/` | journaled HFS+, Apple owners kept; writes are single-block PIO (a profiler hot spot) |
 | iOS compatibility | `bsd/kern/op2_amfi.c` (sandbox call 4), `osfmk/kern/work_interval.c`, `osfmk/ipc/ipc_kmsg.c` | widget containers, CA_CLIENT work interval soft-fail, mediaserverd 'aiav' rewrite |
 | GPU | `iokit/Kernel/arm/OP2GPU.cpp`, `op2_a430_fw.h` | Draws the whole UI and apps with `metal=3` |
+| Wi-Fi | `iokit/Kernel/arm/OP2Wifi.cpp`, `OP2Ath10k.cpp`, `OP2Wifid.cpp`, `bsd/dev/op2_wlan.c` (from `main`, 14 December) | Built, **never booted**. Off unless boot-arg `wifi=1..12` (main's step numbers). Firmware from the gitignored `firmware/qca6174/`. Hardware it touches, userland still missing and the test plan: [IOS15-WIFI.md](IOS15-WIFI.md) |
 | Diagnostics | `osfmk/kern/op2_psnap.c`, `op2_prof.c`, `bsd/kern/op2_sectrace.c`, `iokit/Kernel/IOUserClient.cpp` (`op2iolog`), `bsd/kern/kern_exec.c` (`op2noexec`) | see section 3 |
 
 Userdata (flashed 2026-12-05 from `tools/mkop2root15.py`): Accessibility prefs (AssistiveTouch off, Reduce
@@ -456,7 +457,8 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
 6. **Steady 60 fps.** One backboardd thread limits it. See "The 57 fps ceiling".
 7. **`VTMTSComputeFunction`** keeps the shader compiler busy for over 24 s. Switched off through a preference for now.
 8. **Storage writes** go one block at a time. Multi-block writes would save kernel time.
-9. **From `main`:** Wi-Fi, the clock chip, Bluetooth. [IOS15-DRIVERS.md](IOS15-DRIVERS.md) lists what each needs.
+9. **From `main`:** the clock chip, Bluetooth. [IOS15-DRIVERS.md](IOS15-DRIVERS.md) lists what each needs. Wi-Fi's kernel
+   part is ported (14 December, untested): first boot `wifi=7`, then op2netd on the phone ([IOS15-WIFI.md](IOS15-WIFI.md)).
 10. **The phone's Home key.** Its line stays latched; only TrustZone can clear it.
 
 ---
