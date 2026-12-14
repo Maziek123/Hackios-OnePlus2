@@ -97,7 +97,7 @@ Not in the repository: logs, backups, Wi-Fi firmware, Apple's files and most bui
 
 - **Apple**: XNU, under the Apple Public Source License 2.0.
 - **[hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)** and hakios-metal (MIT): the Metal shader front end for
-  Mesa, the libdrm stand-in, and the GPU layer `userland/op2gpu` started from.
+  Mesa, and the libdrm stand-in.
 - **[Mesa](https://mesa3d.org)** (MIT): freedreno, ir3 and NIR. Fetched and patched when building.
 - **[FFmpeg](https://ffmpeg.org)** (LGPL): the H.264 and HEVC decoders in `userland/op2video`.
 - **Linux and Qualcomm kernel sources** (GPL): read as references for register values. The code here is our own.

@@ -16,8 +16,7 @@ Branch `ios15`. iOS 15.6 (19G71) on xnu-8020.140.41, OnePlus 2 (MSM8994, Adreno 
 - Never write the whole userdata partition: it holds the iOS 15 install. Single files only, with `tools/op2hfsw.py`.
 - Ask before each boot and before each write to the phone. One yes covers one action.
 - Never patch or inject code into SpringBoard.
-- iOS 12 tools that must not run here: `tools/round.sh`, `rootfs-journal.sh`, `build-daily.sh`, `build-xnu.sh`,
-  `mkop2root.py`, `rootfs_*.py`. Keep the file `tools/round.sh`: `tools/env.sh` finds the repository by it.
+- The iOS 12 tools are on `main` and `oldios15`. Never run their `rootfs-journal.sh`: it overwrites iOS 15.
 
 ## Working rules
 

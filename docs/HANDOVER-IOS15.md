@@ -19,7 +19,7 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
 | Area | State |
 |---|---|
 | Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps |
-| Games | Flappy Bird at 47 to 58 fps. Whether its glitches and freezes are gone has not been checked by a player yet |
+| Games | Flappy Bird at 47 to 58 fps. Played for several minutes on 14 December without a freeze in the log |
 | Input | Touch, Home strip at the bottom centre, and remote control over USB |
 | CPU | 3 of the 4 small cores at 768 MHz. Peaks of 50 to 60 °C |
 | Wallpapers | HEIC wallpapers open and can be set |
@@ -145,10 +145,7 @@ python3 tools/op2hfsw.py --adb <serial> write /usr/local/lib/op2mtl.dylib 0 <fil
 | `tools/prof/` | Turns profiler lines into function names |
 | `tools/camgrab/` | Films the screen with an iPhone, see below |
 
-**iOS 12 only. Do not run these on this branch:** `tools/round.sh`, `tools/rootfs-journal.sh` (it would overwrite iOS 15),
-`tools/build-daily.sh`, `tools/build-xnu.sh`, `tools/mkop2root.py`, `tools/rootfs_*.py`.
-
-`tools/round.sh` must stay in the folder all the same: `tools/env.sh` finds the repository by it.
+The iOS 12 tools are on `main` and `oldios15`. Never run their `rootfs-journal.sh` on this phone: it overwrites iOS 15.
 
 ### Camera (camgrab)
 
@@ -417,7 +414,8 @@ From the first days, when the CPU drew the screen. What the GPU work taught is i
 The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.md).
 
 1. **Maps widget.** Empty, with only its background colour. Find out if it only misses a network and a location.
-2. **Flappy Bird.** Have a person play a few rounds: glitches, freezes, the red X in place of the medal.
+2. **Flappy Bird.** The flash and fade are fixed. In one start the bird rose less and fell slower than usual, cause unknown:
+   see ARCTURUS-PORT.md. The silver medal (it was a red X) has not been seen by a player yet.
 3. **App Library.** Black background instead of a blurred one, and a reddish strip at the bottom. Check first whether the
    black is simply iOS's "Reduce Transparency" setting, which our install turns on.
 4. **Wallpaper colours.** iOS computes magenta from its saved copy of the wallpaper. `tools/colorboxes.py` is a way round for
@@ -447,42 +445,37 @@ its `source.patch` to the commit named in `NOTE.txt` and unpack `new-files.tar.g
 | Branch | What it is |
 |---|---|
 | `ios15` | This port |
-| `oldios15` | `ios15` before the clean-up: old plans, milestone reports, iOS 12 scripts |
+| `oldios15` | `ios15` before the clean-up: old plans, milestone reports, all iOS 12 tools and notes |
 | `main` | The iOS 12 port, with Wi-Fi (its `WIFI.md`) and the clock (its `BLUETOOTH-AND-RTC.md`) |
 
 Not in git: `logs/`, `reference/` (the hakios checkout), `backup/`, Wi-Fi firmware, most of `out/`, and Apple's files.
 
 ---
 
-## 11. What still holds from the iOS 12 knowledge base
+## 11. Hardware facts and older lessons
 
-[HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md) is the previous agent's iOS 12 handover. A note at its top
-lists its wrong and outdated claims. These parts still apply to iOS 15:
+From the iOS 12 port, still valid here.
 
-* **Hardware** (its section 2.1): MSM8994 v2.1, 4× A53 (MPIDR 0x0–0x3) and 4× A57 (0x100–0x103; never started),
+* **Hardware**: MSM8994 v2.1, 4× A53 (MPIDR 0x0–0x3) and 4× A57 (0x100–0x103; never started),
   Adreno 430, 4 GB LPDDR4, GICv2 (distributor 0xf9000000, CPU interface 0xf9002000), generic timer at 19.2 MHz,
   touch on I2C bus 4 (0xf9927000, address 0x20).
-* **Memory map** (2.2): the reserved regions below 0x10200000 (TrustZone, modem, peripherals, QSEE) must never be
+* **Memory map**: the reserved regions below 0x10200000 (TrustZone, modem, peripherals, QSEE) must never be
   touched. ramoops is at 0xac000000 (1 MB) and MMIO from 0xf8000000.
-* **Device memory and `dc zva`** (2.3): `bzero` uses `dc zva`, which faults on Device-nGnRnE memory (ESR 0x96000061).
+* **Device memory and `dc zva`**: `bzero` uses `dc zva`, which faults on Device-nGnRnE memory (ESR 0x96000061).
   Never back surfaces or general buffers with memory mapped as Device; use cached or write-combined DRAM.
-* **Boot chain** (3): LK → `shim/` (watchdog off, unpacks the OP2XNU01 payload from the ramdisk, places XNU at
+* **Boot chain**: LK → `shim/` (watchdog off, unpacks the OP2XNU01 payload from the ramdisk, places XNU at
   0x10200000+, builds boot_args and the ADT) → XNU. The payload's command line is a 256-byte field
   (`shim/loader.c`), which is why `build-ios15-i2.sh` refuses 250 bytes or more.
-* **Secondary cores** (4.2): MSM8994's TrustZone has no PSCI `CPU_ON`. Cores are started through SCM calls (boot
+* **Secondary cores**: MSM8994's TrustZone has no PSCI `CPU_ON`. Cores are started through SCM calls (boot
   address, then the ACC power-up sequence). On iOS 15 this is in `OP2CPU.cpp` and `osfmk/arm64/start.s`.
-* **Partitions** (5.1): `boot` is never written, `recovery` is TWRP, `misc` holds the BCB cookie
+* **Partitions**: `boot` is never written, `recovery` is TWRP, `misc` holds the BCB cookie
   (`boot-recovery\0`, 14 bytes) and `userdata` is the iOS root. Use the `/dev/block/bootdevice/by-name/` paths;
   the `mmcblk0pNN` numbers and sizes there are as read at the time.
-* **The Home/consumer button rule** (8.2): only backboardd may register the buttons' notification port. Otherwise a
+* **The Home/consumer button rule**: only backboardd may register the buttons' notification port. Otherwise a
   SpringBoard restart takes Home presses away.
-* **Wallpaper `.cpbitmap` format** (9.1): pixels, then a 28-byte trailer ending in magic 0xdcb543a2. It was worked out
-  for iOS 12's AppSupport and has not been checked on iOS 15.
-* **Crash causes worth checking first on iOS 15** (10): a missing serial number in MobileGestalt (ADT
+* **Wallpaper `.cpbitmap` format**: pixels, then a 28-byte trailer ending in magic 0xdcb543a2. That is
+  iOS 12. The copies iOS 15 saves in `MappedImageCache/Wallpaper` are ASTC: header `AAPL`, data from byte 16384.
+* **Crash causes worth checking first on iOS 15**: a missing serial number in MobileGestalt (ADT
   `serial-number` and similar, from `tools/mkadt.py`); a nil audio routing context in ControlCenter's now-playing
   module; `IOGLESBundleName` missing from the registry (libGFXShared); a missing `MediaLibrary.sqlitedb`; jetsam
   limits on daemons.
-
-Not to take from it: the SpringBoard and shared-cache binary patches, the 1242×2208 display path and downsampler,
-`metal=0` as the goal, the iOS 12 build commands (`build-xnu.sh`, `mkop2root.py`) and its
-"verified" figures.

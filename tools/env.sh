@@ -3,7 +3,6 @@
 #
 # Source from any script (any depth under the repo):
 #   source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"/../tools/env.sh
-#   # from tools/games/: .../../../tools/env.sh
 #
 # Where to place things (defaults, all overridable via environment):
 #   $HOME/xcode-10.3/Xcode.app ......... Xcode 10.3 (period toolchain + iPhoneOS 12.4 SDK)
@@ -15,7 +14,7 @@
 OP2_ENV_LOADED=1
 
 _op2_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-while [ "$_op2_here" != "/" ] && [ ! -f "$_op2_here/tools/round.sh" ]; do
+while [ "$_op2_here" != "/" ] && [ ! -f "$_op2_here/setup.sh" ]; do
 	_op2_here="$(dirname "$_op2_here")"
 done
 REPO_ROOT="${REPO_ROOT:-$_op2_here}"

@@ -4,7 +4,7 @@
 /xnu/xnu-4903.270.47/iokit/Kernel/arm/op2_wifi_net.h
 /xnu/xnu-8020.140.41/iokit/Kernel/arm/op2_wifi_fw.h
 /xnu/xnu-8020.140.41/iokit/Kernel/arm/op2_wifi_net.h
-# op2shell built into the kernel (tools/build-xnu.sh)
+# generated headers of the iOS 12 build
 /xnu/xnu-4903.270.47/bsd/kern/op2_shell_blob.h
 /xnu/xnu-4903.270.47/bsd/kern/op2_netd_blob.h
 /xnu/xnu-4903.270.47/bsd/kern/op2_gpu_blob.h
@@ -20,7 +20,6 @@
 /out/mesa-host/
 /out/mesa-ios/
 /out/mesa-ios15/
-/out/op2netd/
 /out/xnu-boot.img
 /out/ios15-test-rd.img
 /out/ios15-userdata.dmg
@@ -47,10 +46,9 @@
 # from the first commit), nor the build log, Python caches, or todo/ (a 2026-12-05 copy of work committed since)
 /out/*
 # 2026-12-13: except these builds, so the tools find them after a clone (sources in userland/, tools/mkadt.py):
-# the hardware device tree, the silent audio device, op2netd, the H.264 decoder, and the System Check app build
+# the hardware device tree, the silent audio device, the H.264 decoder, and the System Check app build
 !/out/op2-hardware.adt
 !/out/op2audio-ios15/
-!/out/op2netd/
 !/out/op2video/
 !/out/systemcheck/
 /out/systemcheck/src/

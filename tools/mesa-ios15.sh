@@ -124,13 +124,13 @@ if ninja -C build src/gallium/drivers/freedreno/air_run > ninja.log 2>&1; then
 	cp build/src/gallium/drivers/freedreno/air_run out/air_run
 	strip -x out/air_run
 	codesign -s - -i com.apple.tzinit --force out/air_run
-	echo "mesa-ios.sh: $B/out/air_run ($(stat -f %z out/air_run) bytes)"
+	echo "mesa-ios15.sh: $B/out/air_run ($(stat -f %z out/air_run) bytes)"
 else
-	echo "mesa-ios.sh: air_run did not build (ninja.log); going on to op2mtl" >&2
+	echo "mesa-ios15.sh: air_run did not build (ninja.log); going on to op2mtl" >&2
 fi
 # the phone's copy is rewritten in place (tools/op2hfsw.py write), which cannot grow a file: say when it would not fit
 ONDEV=9414816
-[ ! -f out/air_run ] || [ "$(stat -f %z out/air_run)" -le $ONDEV ] || echo "mesa-ios.sh: WARNING: bigger than the phone's /usr/local/bin/op2-air-run ($ONDEV bytes)"
+[ ! -f out/air_run ] || [ "$(stat -f %z out/air_run)" -le $ONDEV ] || echo "mesa-ios15.sh: WARNING: bigger than the phone's /usr/local/bin/op2-air-run ($ONDEV bytes)"
 
 # G5: op2mtl.dylib (-> /usr/local/lib/op2mtl.dylib, a 24 MiB slot: tools/rootfs_g5.py) and its test
 ninja -C build src/gallium/drivers/freedreno/op2mtl.dylib src/gallium/drivers/freedreno/op2mtl_test \
@@ -140,5 +140,5 @@ cp build/src/gallium/drivers/freedreno/op2mtl_test out/op2mtl_test
 strip -x out/op2mtl.dylib out/op2mtl_test
 codesign -s - --force out/op2mtl.dylib
 codesign -s - -i com.apple.tzinit --force out/op2mtl_test
-echo "mesa-ios.sh: $B/out/op2mtl.dylib ($(stat -f %z out/op2mtl.dylib) bytes), op2mtl_test ($(stat -f %z out/op2mtl_test) bytes)"
-[ "$(stat -f %z out/op2mtl.dylib)" -le 25165824 ] || echo "mesa-ios.sh: WARNING: op2mtl.dylib is bigger than its 24 MiB slot"
+echo "mesa-ios15.sh: $B/out/op2mtl.dylib ($(stat -f %z out/op2mtl.dylib) bytes), op2mtl_test ($(stat -f %z out/op2mtl_test) bytes)"
+[ "$(stat -f %z out/op2mtl.dylib)" -le 25165824 ] || echo "mesa-ios15.sh: WARNING: op2mtl.dylib is bigger than its 24 MiB slot"

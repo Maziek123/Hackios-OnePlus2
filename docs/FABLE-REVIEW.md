@@ -377,8 +377,8 @@ Open, in order:
 |---|---|---|
 | 24 | every draw traced from boot (`metal=2`) | every frame of the boot is the same 5 draws (wallpaper + status bar): under `metal=2` CA's GPU renderer never draws SpringBoard's main window (icons, dock, lock-screen clock) |
 | 25 | `metal=3` with today's fixes | backboardd draws the lock-screen content (clock and date text, a 550x135 offscreen pass); the 192 MB pool runs out (28 MB and 12 MB refused) and SpringBoard crashes after its 2592x2592 pass begins |
-| 26 | pool 384 MB under `metal=3`; refusal log with pool free/largest | no refusals; **lock screen fully correct** (`docs/img-fable26-lockscreen.png`); backboardd and SpringBoard crash in `stateOf` (`_op2State` ivar lookup) on a freed texture: the round-23 frame trace kept texture pointers across frames |
-| 27 | frame trace off and reset per pass | **home screen fully correct and stable for 15 min** (`docs/img-fable27-homescreen.png`): icons, labels, live Clock icon, wallpaper, page dots, status bar, dock icons; 3900+ commits, 0 hangs, 0 failed draws, 0 crashes, ~2.8 ms GPU per commit |
+| 26 | pool 384 MB under `metal=3`; refusal log with pool free/largest | no refusals; **lock screen fully correct**; backboardd and SpringBoard crash in `stateOf` (`_op2State` ivar lookup) on a freed texture: the round-23 frame trace kept texture pointers across frames |
+| 27 | frame trace off and reset per pass | **home screen fully correct and stable for 15 min**: icons, labels, live Clock icon, wallpaper, page dots, status bar, dock icons; 3900+ commits, 0 hangs, 0 failed draws, 0 crashes, ~2.8 ms GPU per commit |
 
 So **`metal=3` is the mode to develop** (phase 3 of section D turned out to be required for phase 1). Open:
 1. The dock's material is a flat grey-blue band, not frosted glass: the blur passes (compile fixed in round 15) are not
@@ -396,7 +396,7 @@ So **`metal=3` is the mode to develop** (phase 3 of section D turned out to be r
 - Round 29: Reduce Transparency off (the phone's `com.apple.Accessibility.plist`, a same-size reference edit, original
   in `backup/rootfs/com.apple.Accessibility.plist.g5c-orig`). CA builds `downsample_blur_vert + narrow_blur_11_frag`
   and the dock is the iOS 12 material: the wallpaper beneath it, blurred and tinted, the right way up
-  (`docs/img-fable29-homescreen-blur.png`). 0 hangs, 0 failed draws, 0 crashes; ~2.8 ms GPU per commit.
+  0 hangs, 0 failed draws, 0 crashes; ~2.8 ms GPU per commit.
 - `tools/rootfs_prefs.py`: `OP2_BLUR=1` (inside the `sudo`) leaves Reduce Transparency off on a rebuilt rootfs; the
   default stays on for CPU boots.
 
