@@ -613,7 +613,7 @@ static int sdhc_read_multi_block(uint32_t lba, uint8_t *buf, uint32_t nblk)
  * topped out at 16.7 MB/s sequential, ~640 us per 16 KB page, holding a CPU throughout -- the root of the lag on the
  * CPU and GPU builds alike. Here the controller writes into a physically contiguous bounce buffer through a 32-bit
  * ADMA2 descriptor table (two 64 KB descriptors: up to 256 sectors per CMD18), the CPU waits for DATA_END, invalidates
- * the buffer and copies it out (a cached memcpy, GB/s). Writes stay PIO. A boot self-test compares DMA with PIO reads
+ * the buffer and copies it out (a cached memcpy, GB/s). Writes: sdhc_write_dma below. A boot self-test compares DMA with PIO reads
  * byte for byte (op2_emmc_dma_ok); boot-arg op2_emmc_dma=0 turns it off; any DMA failure falls back to PIO.
  */
 #define SDHCI_DMA_ADDRESS       0x00
@@ -759,9 +759,194 @@ sdhc_read_dma(uint32_t lba, uint8_t *buf, uint32_t nblk)
 	op2_dma_select(false);   /* PIO paths (single block, writes) expect no DMA selected */
 	if (rc == 0) {
 		op2_dma_civac(op2_dma_data, bytes);   /* drop anything speculatively fetched during the transfer */
-		memcpy(buf, op2_dma_data, bytes);
+		if (buf != NULL) {                    /* NULL: the caller looks at op2_dma_data itself */
+			memcpy(buf, op2_dma_data, bytes);
+		}
 	}
 	return rc;
+}
+
+/*
+ * ADMA2 writes (2026-12-15, slow start): every write went out one 512-byte sector at a time (CMD24), the CPU spinning
+ * for each one with the driver's lock held. Until the lock screen that was ~75000 commands and about 9 s in which
+ * nobody else could read the disk either. Now a run of 2..256 sectors is one CMD25 from the bounce buffer the reads
+ * use, with the same registers as the reads. An error, or a card status with an error bit, means "not written": the
+ * caller writes the run again sector by sector, the old way.
+ * The first OP2_WDMA_CHECK_FIRST runs and then one in OP2_WDMA_CHECK_EVERY are read back and compared; one difference
+ * turns this path off for the boot. Boot-arg op2_emmc_wdma=0: off, writes as before.
+ */
+#define OP2_WDMA_CHECK_FIRST    64
+#define OP2_WDMA_CHECK_EVERY    128
+#define OP2_WDMA_MAX_FAILS      3
+/* R1 card status: out of range, address, block length, write protection, controller, general error */
+#define OP2_R1_WRITE_ERRORS     0xe4180000u
+
+static uint8_t op2_wdma_copy[OP2_DMA_DATA_BYTES] __attribute__((aligned(64)));   /* what was sent */
+static int op2_emmc_wdma_ok = -1;           /* -1 boot-arg not read yet, 0 off, 1 on */
+static uint64_t op2_emmc_wdma_cmds = 0, op2_emmc_wdma_checks = 0, op2_emmc_wdma_fails = 0;
+
+static int
+sdhc_write_dma(uint32_t lba, const uint8_t *buf, uint32_t nblk)
+{
+	uint64_t start = ml_get_timebase();
+	uint64_t ticks = 500000ULL * 192ULL / 10ULL;
+
+	if (op2_emmc_dat0_wait() != 0) {
+		op2_emmc_card_abort();
+		return -1;
+	}
+	while (sdhc_rd32(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) {
+		if (ml_get_timebase() - start >= ticks) {
+			sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
+			op2_emmc_card_abort();
+			return -1;
+		}
+		__asm__ volatile("isb");
+	}
+
+	uint32_t bytes = nblk * EMMC_SECTOR_SIZE, ndesc = 0;
+	uint32_t *d = (uint32_t *)(void *)op2_dma_desc;
+	for (uint32_t off = 0; off < bytes; off += 65536) {
+		uint32_t len = MIN(65536u, bytes - off);
+		uint32_t attr = 0x21 | (off + len >= bytes ? 0x2 : 0);
+		d[ndesc * 2] = attr | ((len & 0xffff) << 16);
+		d[ndesc * 2 + 1] = op2_dma_data_pa + off;
+		ndesc++;
+	}
+	/* through op2_wdma_copy: a mapped page may change while it is written, the comparison needs what was sent */
+	memcpy(op2_wdma_copy, buf, bytes);
+	memcpy(op2_dma_data, op2_wdma_copy, bytes);
+	op2_dma_civac(op2_dma_desc, ndesc * 8);
+	op2_dma_civac(op2_dma_data, bytes);   /* the controller reads RAM, not the cache */
+
+	op2_dma_select(true);
+	sdhc_wr32(SDHCI_ADMA_ADDRESS, op2_dma_desc_pa);
+	sdhc_wr32(SDHCI_INT_STATUS, 0xFFFFFFFF);
+	sdhc_wr16(SDHCI_BLOCK_SIZE, 512 | (7u << 12));
+	sdhc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)nblk);
+	sdhc_wr32(SDHCI_ARGUMENT, lba);
+	sdhc_wr16(SDHCI_TRANSFER_MODE, SDHCI_TRNS_DMA | SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_MULTI |
+	    SDHCI_TRNS_AUTO_CMD12);
+	uint16_t cmd_flags = SDHCI_CMD_DATA_PRESENT | SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT;
+	sdhc_wr16(SDHCI_COMMAND, (25 << 8) | cmd_flags);   /* CMD25: WRITE_MULTIPLE_BLOCK */
+
+	uint32_t is = 0;
+	start = ml_get_timebase();
+	ticks = 1000000ULL * 192ULL / 10ULL;   /* 1 s: the card may tidy up in the middle of a long run */
+	while (ml_get_timebase() - start < ticks) {
+		is = sdhc_rd32(SDHCI_INT_STATUS);
+		if (is & (SDHCI_INT_DATA_END | SDHCI_INT_ERROR))
+			break;
+		__asm__ volatile("isb");
+	}
+	if ((is & SDHCI_INT_ERROR) || !(is & SDHCI_INT_DATA_END)) {
+		printf("OP2 eMMC: DMA write lba %u n %u: int 0x%08x adma_err 0x%02x\n", lba, nblk, is,
+		    sdhc_rd8(SDHCI_ADMA_ERROR));
+		sdhc_wr32(SDHCI_INT_STATUS, is);
+		sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
+		op2_emmc_card_abort();
+		op2_dma_select(false);
+		return -4;
+	}
+	uint32_t stop = sdhc_rd32(SDHCI_RESPONSE + 12);   /* the card's answer to the automatic CMD12 */
+	sdhc_wr32(SDHCI_INT_STATUS, 0xFFFFFFFF);
+	op2_dma_select(false);
+
+	/* written: the card is done (DAT0 high) and reports no error */
+	uint32_t st = 0;
+	if (op2_emmc_dat0_wait() != 0) {
+		op2_emmc_card_abort();
+		return -1;
+	}
+	int rc = sdhc_send_cmd(13, 0x00010000,
+	    SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT, &st);
+	if (rc != 0 || ((st | stop) & OP2_R1_WRITE_ERRORS) != 0) {
+		printf("OP2 eMMC: DMA write lba %u n %u: card status 0x%08x, stop 0x%08x (rc %d)\n", lba, nblk, st, stop, rc);
+		return -5;
+	}
+
+	op2_emmc_wdma_cmds++;
+	if (op2_emmc_wdma_cmds <= OP2_WDMA_CHECK_FIRST || op2_emmc_wdma_cmds % OP2_WDMA_CHECK_EVERY == 0) {
+		op2_emmc_wdma_checks++;
+		rc = sdhc_read_dma(lba, NULL, nblk);
+		if (rc != 0) {
+			printf("OP2 eMMC: DMA write lba %u n %u: read-back failed (rc %d)\n", lba, nblk, rc);
+			return -6;
+		}
+		if (memcmp(op2_dma_data, op2_wdma_copy, bytes) != 0) {
+			op2_emmc_wdma_ok = 0;
+			printf("OP2 eMMC: DMA write lba %u n %u: READ BACK DIFFERENT: DMA writes off, written again one by one\n",
+			    lba, nblk);
+			return -7;
+		}
+		if (op2_emmc_wdma_cmds == OP2_WDMA_CHECK_FIRST) {
+			printf("OP2 eMMC: DMA writes: the first %u runs read back the same\n", OP2_WDMA_CHECK_FIRST);
+		}
+	}
+	return 0;
+}
+
+/*
+ * Before the first real write (2026-12-15): DMA writes must prove themselves 32 MB before the end of the partition, where
+ * no file system is. Different sizes are written there and read back the old way (PIO, sector by sector); the sectors
+ * right before and after each run must not change. Returns 1 when everything matches. 0, and writes stay as before: a
+ * difference, or the volume reaches into that place (its header says how long it is), or there is no HFS volume.
+ */
+#define OP2_WDMA_TEST_FROM_END  (32ULL << 20)
+static uint8_t op2_wdma_pattern[OP2_DMA_DATA_BYTES] __attribute__((aligned(64)));
+
+static int
+op2_emmc_wdma_selftest(void)
+{
+	static const uint16_t sizes[] = { 2, 8, 33, 128, OP2_DMA_MAX_SECTORS };
+	uint64_t part = op2_emmc.nblocks * op2_emmc.secsize;
+
+	if (part <= OP2_WDMA_TEST_FROM_END || sdhc_read_single_block((uint32_t)(op2_emmc.first_block + 2), op2_sector_buf) != 0) {
+		return 0;
+	}
+	const uint8_t *h = op2_sector_buf;   /* HFS+ volume header: signature, then big-endian block size and count */
+	uint64_t bs = ((uint64_t)h[40] << 24) | (h[41] << 16) | (h[42] << 8) | h[43];
+	uint64_t nb = ((uint64_t)h[44] << 24) | (h[45] << 16) | (h[46] << 8) | h[47];
+	uint64_t at = part - OP2_WDMA_TEST_FROM_END;
+	if (h[0] != 'H' || (h[1] != 'X' && h[1] != '+') || bs == 0 || bs * nb + (1ULL << 20) > at) {
+		printf("OP2 eMMC: DMA write test: no free place at the end of the partition (volume %llu MB of %llu)\n",
+		    (unsigned long long)((bs * nb) >> 20), (unsigned long long)(part >> 20));
+		return 0;
+	}
+	uint32_t lba = (uint32_t)(op2_emmc.first_block + at / EMMC_SECTOR_SIZE);
+	for (unsigned int t = 0; t < sizeof(sizes) / sizeof(sizes[0]); t++) {
+		uint32_t n = sizes[t];
+		uint8_t guard[2][16];
+		for (uint32_t g = 0; g < 2; g++) {
+			if (sdhc_read_single_block(g ? lba + n : lba - 1, op2_sector_buf) != 0) {
+				return 0;
+			}
+			memcpy(guard[g], op2_sector_buf + (g ? 0 : EMMC_SECTOR_SIZE - 16), 16);
+		}
+		for (uint32_t i = 0; i < n * EMMC_SECTOR_SIZE; i++) {   /* differs per byte, sector, size and boot */
+			op2_wdma_pattern[i] = (uint8_t)(i * 7 + (i >> 9) * 13 + t * 31 + ml_get_timebase());
+		}
+		int rc = sdhc_write_dma(lba, op2_wdma_pattern, n);
+		for (uint32_t i = 0; rc == 0 && i < n; i++) {
+			rc = sdhc_read_single_block(lba + i, op2_sector_buf);
+			if (rc == 0 && memcmp(op2_sector_buf, op2_wdma_pattern + i * EMMC_SECTOR_SIZE, EMMC_SECTOR_SIZE) != 0) {
+				rc = 1000 + (int)i;
+			}
+		}
+		for (uint32_t g = 0; rc == 0 && g < 2; g++) {
+			rc = sdhc_read_single_block(g ? lba + n : lba - 1, op2_sector_buf);
+			if (rc == 0 && memcmp(guard[g], op2_sector_buf + (g ? 0 : EMMC_SECTOR_SIZE - 16), 16) != 0) {
+				rc = 2000 + (int)g;
+			}
+		}
+		if (rc != 0) {
+			printf("OP2 eMMC: DMA write test FAILED: %u sectors, rc %d\n", n, rc);
+			return 0;
+		}
+		lba += n + 8;
+	}
+	printf("OP2 eMMC: DMA write test PASS (2 to %u sectors, read back by PIO, outside the volume)\n", OP2_DMA_MAX_SECTORS);
+	return 1;
 }
 
 /* once: DMA must read what PIO reads, over two sizes, or it stays off this boot */
@@ -1123,6 +1308,33 @@ op2_emmc_write_retry(uint32_t lba, const uint8_t *buf)
 	return rc;
 }
 
+/*
+ * Where the disk's time goes (2026-12-15): commands, sectors and time per direction, and the time callers waited for
+ * the driver's lock. Changed with the lock held; printed every 50000 sectors written.
+ */
+static uint64_t op2_emmc_write_blocks = 0;
+static uint64_t op2_emmc_io_n[2], op2_emmc_io_sect[2], op2_emmc_io_tk[2], op2_emmc_lock_tk;   /* 0 read, 1 write */
+
+static void
+op2_emmc_wrote(uint32_t n, uint64_t lba)
+{
+	uint64_t before = op2_emmc_write_blocks;
+	op2_emmc_write_blocks += n;
+	if (before != 0 && before / 50000 == op2_emmc_write_blocks / 50000) {
+		return;
+	}
+	printf("OP2 eMMC: blocks written=%llu (last LBA=%llu) at %llu s: reads %llu (%llu MB, %llu ms), "
+	    "writes %llu (%llu MB, %llu ms), waiting for the lock %llu ms; DMA writes %llu, checked %llu, failed %llu%s\n",
+	    (unsigned long long)op2_emmc_write_blocks, (unsigned long long)lba,
+	    (unsigned long long)(ml_get_timebase() / 19200000ULL),
+	    (unsigned long long)op2_emmc_io_n[0], (unsigned long long)(op2_emmc_io_sect[0] >> 11),
+	    (unsigned long long)(op2_emmc_io_tk[0] / 19200), (unsigned long long)op2_emmc_io_n[1],
+	    (unsigned long long)(op2_emmc_io_sect[1] >> 11), (unsigned long long)(op2_emmc_io_tk[1] / 19200),
+	    (unsigned long long)(op2_emmc_lock_tk / 19200), (unsigned long long)op2_emmc_wdma_cmds,
+	    (unsigned long long)op2_emmc_wdma_checks, (unsigned long long)op2_emmc_wdma_fails,
+	    op2_emmc_wdma_ok > 0 ? "" : " (off)");
+}
+
 static void op2_emmc_strategy(buf_t bp)
 {
 	int error = 0;
@@ -1162,7 +1374,11 @@ static void op2_emmc_strategy(buf_t bp)
 		goto done;
 	}
 
+	uint64_t t_ask = ml_get_timebase();
 	if (op2_emmc_lock) lck_mtx_lock(op2_emmc_lock);
+	uint64_t t_got = ml_get_timebase();
+	int io_dir = (buf_flags(bp) & B_READ) ? 0 : 1;
+	op2_emmc_lock_tk += t_got - t_ask;
 	for (uint32_t done_bytes = 0; done_bytes < count; done_bytes += EMMC_SECTOR_SIZE) {
 		uint64_t lba = op2_emmc.first_block + ((off + done_bytes) / EMMC_SECTOR_SIZE);
 		uint32_t chunk = MIN(EMMC_SECTOR_SIZE, count - done_bytes);
@@ -1240,6 +1456,32 @@ static void op2_emmc_strategy(buf_t bp)
 			}
 			/* fall through: this sector via the proven single-block path */
 		}
+		if (!(buf_flags(bp) & B_READ) && op2_emmc_wdma_ok != 0 && op2_emmc_dma_ok > 0 &&
+		    chunk == EMMC_SECTOR_SIZE && (count - done_bytes) >= 2 * EMMC_SECTOR_SIZE) {
+			if (op2_emmc_wdma_ok < 0) {
+				int en = 1;
+				PE_parse_boot_argn("op2_emmc_wdma", &en, sizeof(en));
+				op2_emmc_wdma_ok = en && op2_emmc_wdma_selftest();
+				printf("OP2 eMMC: DMA writes %s\n", op2_emmc_wdma_ok ? "on" : en ? "off (self-test)" : "off (boot-arg)");
+			}
+			if (op2_emmc_wdma_ok > 0) {
+				uint32_t nblk = MIN((count - done_bytes) / EMMC_SECTOR_SIZE, OP2_DMA_MAX_SECTORS);
+				if (sdhc_write_dma((uint32_t)lba, (const uint8_t *)vaddr + done_bytes, nblk) == 0) {
+					done_bytes += (nblk - 1) * EMMC_SECTOR_SIZE; /* loop adds the last one */
+					buf_setresid(bp, count - (done_bytes + EMMC_SECTOR_SIZE));
+					op2_emmc_wrote(nblk, lba + nblk - 1);
+					continue;
+				}
+				op2_emmc_wdma_fails++;
+				if (op2_emmc_wdma_ok > 0 && op2_emmc_wdma_fails >= OP2_WDMA_MAX_FAILS) {
+					op2_emmc_wdma_ok = 0;
+					printf("OP2 eMMC: DMA writes DISABLED (%llu failures in %llu)\n",
+					    (unsigned long long)op2_emmc_wdma_fails,
+					    (unsigned long long)op2_emmc_wdma_cmds);
+				}
+				/* fall through: the first sector the old way; the rest comes back here, or not when disabled */
+			}
+		}
 		if (buf_flags(bp) & B_READ) {
 			uint8_t *dst = (chunk == EMMC_SECTOR_SIZE && (((uintptr_t)vaddr + done_bytes) & 3) == 0) ?
 			    (uint8_t *)vaddr + done_bytes : op2_sector_buf;
@@ -1297,15 +1539,13 @@ static void op2_emmc_strategy(buf_t bp)
 				error = EIO;
 				break;
 			}
-			static uint64_t op2_emmc_write_blocks = 0;
-			op2_emmc_write_blocks++;
-			if (op2_emmc_write_blocks == 1 || (op2_emmc_write_blocks % 50000) == 0) {
-				printf("OP2 eMMC: blocks written=%llu (last LBA=%llu)\n",
-				    (unsigned long long)op2_emmc_write_blocks, (unsigned long long)lba);
-			}
+			op2_emmc_wrote(1, lba);
 		}
 		buf_setresid(bp, count - (done_bytes + chunk));
 	}
+	op2_emmc_io_n[io_dir]++;
+	op2_emmc_io_sect[io_dir] += count / EMMC_SECTOR_SIZE;
+	op2_emmc_io_tk[io_dir] += ml_get_timebase() - t_got;
 	if (op2_emmc_lock) lck_mtx_unlock(op2_emmc_lock);
 	buf_unmap(bp);
 
