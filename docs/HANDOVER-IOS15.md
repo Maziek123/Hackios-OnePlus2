@@ -188,7 +188,7 @@ Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 | Storage | `bsd/dev/op2_emmc.c`, `bsd/op2_hfs/` | journaled HFS+, Apple owners kept; writes are single-block PIO (a profiler hot spot) |
 | iOS compatibility | `bsd/kern/op2_amfi.c` (sandbox call 4), `osfmk/kern/work_interval.c`, `osfmk/ipc/ipc_kmsg.c` | widget containers, CA_CLIENT work interval soft-fail, mediaserverd 'aiav' rewrite |
 | GPU | `iokit/Kernel/arm/OP2GPU.cpp`, `op2_a430_fw.h` | Draws the whole UI and apps with `metal=3` |
-| Wi-Fi | `iokit/Kernel/arm/OP2Wifi.cpp`, `OP2Ath10k.cpp`, `OP2Wifid.cpp`, `bsd/dev/op2_wlan.c` (from `main`, 14 December) | Built, **never booted**. Off unless boot-arg `wifi=1..12` (main's step numbers). Firmware from the gitignored `firmware/qca6174/`. Hardware it touches, userland still missing and the test plan: [IOS15-WIFI.md](IOS15-WIFI.md) |
+| Wi-Fi | `iokit/Kernel/arm/OP2Wifi.cpp`, `OP2Ath10k.cpp`, `OP2Wifid.cpp`, `bsd/dev/op2_wlan.c` (from `main`, 14 December) | **Steps 1-4 pass on iOS 15** (15 December, `wifi=7`): PCIe link, firmware boots (HTC ready, MAC read), listen-only scan finds the nearby networks in ~5.7 s; 56 C peak, lock screen as usual. Not tried: `wifi=8` and up. Off unless boot-arg `wifi=1..12` (main's step numbers). Firmware from the gitignored `firmware/qca6174/`. Hardware it touches, userland still missing and the test plan: [IOS15-WIFI.md](IOS15-WIFI.md) |
 | Diagnostics | `osfmk/kern/op2_psnap.c`, `op2_prof.c`, `bsd/kern/op2_sectrace.c`, `iokit/Kernel/IOUserClient.cpp` (`op2iolog`), `bsd/kern/kern_exec.c` (`op2noexec`) | see section 3 |
 
 Userdata (flashed 2026-12-05 from `tools/mkop2root15.py`): Accessibility prefs (AssistiveTouch off, Reduce
@@ -427,7 +427,10 @@ From the first days, when the CPU drew the screen. What the GPU work taught is i
   (`__DisplaySetPhysicalBrightnessLegacyOnThread`, 0x1c7acd8d0). `OP2Framebuffer.cpp` publishes that service.
   `op2blios=1` (default) only logs (`OP2 BL: iOS ...`), `op2blios=2` writes the WLED4 brightness registers (new
   register writes: the user's OK first), and `op2blios=0` turns it off. `op2blmin` (default 200, at least 32) and
-  `op2blmax` (default 4095) set the WLED range.
+  `op2blmax` (default 4095) set the WLED range. Tested 15 December: backboardd finds the service and sends iOS's saved
+  level, its dimming (0/18/28 when the screen sleeps) and every slider move; with `op2blios=2` the writes succeed
+  (no SPMI failures) and follow the slider. WLED4 check on both strings: MOD_EN 0x80, SYNC_DLY 4, BRIGHT 767.
+  Whether the panel visibly follows is for the user to confirm; the default is still `op2blios=1`.
 * **Read what iOS asks before guessing.** Most missing features were one unanswered or wrongly numbered call. iOS 15 changed
   numbers and layouts against iOS 12: swap record 792 bytes with its id at 0x50, `IOSurfaceCreateMachPort` 34/35 (was 33/34),
   plane records at 0x60 and 0x78 bytes apart.
@@ -459,6 +462,18 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
      panel opens, by hand or over USB. Next lead: backboardd's `setSystemGesturesPossible:` (0x100076f5c) comes from a byte
      filled by 0x10007abdc from its own objects (byte 11 == 1 of the first active one), and once from a time check at
      0x10003ddec, not from the event. Also, x 330..750 at y >= 1885 is our Home strip, so swipe up beside it.
+     15 December (diagnostic boots, `op2sbtrace` in `ipc_kmsg.c`, not committed): UIKit in SpringBoard gives up in
+     `-[__UISystemGestureManager _handleTooMuchMovementWithLastTouchTimestamp:]` ("hysteresis reached with no gestures
+     still recognizing"): none of SpringBoard's system gestures has begun by then. The same failure hits apps: the
+     back swipe from the left edge in Settings does not work either, so it is UIKit's screen-edge pan in general.
+     On a home-button iPhone, SpringBoard registers Control Center with recognition event 1 (iPad: 3, which also
+     enables UIKit's pending-swipe recogniser), so the edge pan's own features decide: per edge type, type 1 uses
+     `_UISEBackProjectEdgesFailGestureFeature`, type 4 `_UISEFirmwareEdgesFailGestureFeature`; type 1 or 4 should then
+     recognise at the first move. Tried without effect: the mark on the parent collection too (backboardd rebuilds
+     the parent's mask), and type 4 (bit 18) with the aim bit. backboardd keeps the finger's mask (it even adds
+     0x823 when it hands a touch to a new client). It delivers events through shared memory, not messages, so the
+     kernel cannot see what SpringBoard gets. Next: find which feature fails (velocity, idle timer, teleport, or no
+     edge type at all).
    - The Maps widget turned solid yellow in the 20:47 boot (was dark). Cause unknown.
    - Wish (user): a Power command in `op2remote`, to end a boot early with iOS's power-off slider. The kernel reads no
      Power key today. Check first that a shutdown lands in TWRP.
@@ -469,7 +484,7 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
 7. **`VTMTSComputeFunction`** keeps the shader compiler busy for over 24 s. Switched off through a preference for now.
 8. **Storage writes** go one block at a time. Multi-block writes would save kernel time.
 9. **From `main`:** the clock chip, Bluetooth. [IOS15-DRIVERS.md](IOS15-DRIVERS.md) lists what each needs. Wi-Fi's kernel
-   part is ported (14 December, untested): first boot `wifi=7`, then op2netd on the phone ([IOS15-WIFI.md](IOS15-WIFI.md)).
+   part is ported and steps 1-4 pass (15 December, `wifi=7`); next op2netd on the phone ([IOS15-WIFI.md](IOS15-WIFI.md)).
 10. **The phone's Home key.** Its line stays latched; only TrustZone can clear it.
 
 ---
