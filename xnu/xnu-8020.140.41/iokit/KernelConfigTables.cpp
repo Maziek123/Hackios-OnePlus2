@@ -117,6 +117,13 @@ const char * gIOKernelConfigTables =
     "     'IOProviderClass' = IOResources;"
     "     'IOMatchCategory' = OP2Battery;"
     "   },"
+    /* OP2 (from main, 2026-12-14): QCA6174 Wi-Fi (iokit/Kernel/arm/OP2Wifi.cpp, OP2Ath10k.cpp, bsd/dev/op2_wlan.c).
+     * Starts only with boot-arg wifi=1..12 (default off: start() fails and nothing touches the hardware). */
+    "   {"
+    "     'IOClass'         = OP2Wifi;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = OP2Wifi;"
+    "   },"
     /* OP2 (from main, I9 step D3, 2026-12-04): IOSurfaceAccelerator scaler (iokit/Kernel/arm/OP2Scaler.cpp) */
     "   {"
     "     'IOClass'         = AppleM2ScalerCSCDriver;"

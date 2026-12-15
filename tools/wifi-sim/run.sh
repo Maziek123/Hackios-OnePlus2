@@ -9,7 +9,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-ARM="$REPO/xnu/xnu-4903.270.47/iokit/Kernel/arm"
+ARM="$REPO/xnu/xnu-8020.140.41/iokit/Kernel/arm"   # ios15 (main: xnu-4903.270.47)
 FW="${OP2_WIFI_FW_DIR:-$REPO/firmware/qca6174}"
 if [ ! -f "$FW/firmware-6.bin" ] || [ ! -f "$FW/bdwlan30.bin" ]; then
 	echo "wifi-sim: needs $FW/firmware-6.bin and bdwlan30.bin (see the README, Wi-Fi firmware files)" >&2
