@@ -57,7 +57,7 @@
 > **READ BEFORE TOUCHING HARDWARE OR RUNNING SCRIPTS.** Violating these rules can result in permanent device bricking or stranding the phone in an unrecoverable state.
 
 1. **BROKEN BUTTONS RULE (NEVER RELY ON PHYSICAL BUTTONS):**
-   - The physical **Volume Up, Volume Down, and Power buttons** on this test phone are **physically broken / unresponsive**.
+   - The physical **Volume Up, Volume Down, and Power buttons** on this test phone are **physically broken / unresponsive**. **Wrong, measured 2026-12-15:** all three send presses in TWRP (HANDOVER-IOS15.md, section 7).
    - **NEVER** instruct the user or a test harness to hold key combinations (e.g., `Power + VolDown` or `VolUp + USB`).
    - Every reboot must be programmatic or autonomous via software watchdogs/deadlines.
 2. **EPHEMERAL BOOT ONLY (NEVER FLASH `boot` PARTITION):**

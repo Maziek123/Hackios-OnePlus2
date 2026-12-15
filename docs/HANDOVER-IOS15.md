@@ -20,7 +20,7 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
 |---|---|
 | Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps |
 | Games | Flappy Bird at 47 to 58 fps. Played for several minutes on 14 December without a freeze in the log |
-| Input | Touch, Home strip at the bottom centre, and remote control over USB |
+| Input | Touch, Power and Volume buttons, Home strip at the bottom centre, and remote control over USB |
 | CPU | 3 of the 4 small cores at 768 MHz. Peaks of 50 to 60 °C |
 | Wallpapers | HEIC wallpapers open and can be set |
 | Widgets | The Calendar widget draws since the 19:46 boot. Maps shows only its background |
@@ -416,6 +416,24 @@ From the first days, when the CPU drew the screen. What the GPU work taught is i
   'aiav' listener requests are rewritten.
 * **The chin key** (FPC1150, GPIO 90) reads high whatever the pull, also after a power cycle: its interrupt is
   latched and only the TrustZone side clears it over SPI.
+* **Power and Volume work on our unit** (15 December; older notes say they are broken). TWRP's `/proc/interrupts` counted
+  every press. They are on the PM8994: Power is bit 0 of 0x810 (1 = pressed), Volume Down bit 0 of 0xc110 (GPIO 2) and
+  Volume Up bit 0 of 0xc210 (GPIO 3), both 0 = pressed. `OP2Buttons.cpp` reads them and sends them to iOS (snapshot
+  `hw-buttons`; `op2keys=0` = off). Booted 21:31: iOS shows the volume bar, a short Power press locks, a long one opens
+  "slide to power off", and that shutdown lands in TWRP. The power chip's own long-press reset is on in TWRP (0x840:
+  0f 06 07 80).
+* **Screen really off** (`op2screenoff=0` = off): a Power press sets the WLED brightness to 0 (`OP2Framebuffer.cpp`) and
+  sends no wake. The light returns after iOS's first new frame (Power, Home, a touch), or 2 s after a Power press that iOS
+  does not answer. The panel itself stays on. Booted 21:39 (snapshot `screen-off`): works. Booted 21:52, works too (snapshot
+  `screen-idle-light`): iOS's idle timer turns the screen off too once someone has touched the phone, and the
+  touch keys' lights (PMI8994, slave 2, MPP4 0xa300, enable register 0x46) go off and on with it.
+* **Notification light works** (`OP2Light.cpp`, booted 22:13, snapshot `light-sync`; `op2light=0` = off): PMI8994 slave 3, red
+  0xb300, green 0xb200, blue 0xb100, switch 0xd046. Lesson: after the level, write 1 to channel register 0x47 (PWM sync,
+  Linux `leds-qcom-lpg.c`). Without it the LED stays dark although every register reads back right.
+  Blue, green, red in turn while starting, orange charging, green full, red blink below 15 %. White blink:
+  iOS lit a dark screen without a key, a touch or the charger, taken as a notification (a guess, not iOS's own list). A
+  timer was noticed at 22:17, but the blink waited for a dark screen and the alert kept it lit; since snapshot
+  `light-notice` (booted 22:24, works) it blinks at once, until a touch or a key; orange stays on between the blinks.
 * **SMP** needed main's AP entry (`start.s`), the banked GIC/timer per core (`op2_secondary_cpu_init`) and kprintf
   in the per-CPU paths.
 * The Iriun camera's exposure only rises; the TWRP brightness setting does not survive the bootloader.
