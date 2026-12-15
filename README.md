@@ -31,13 +31,14 @@ Lock screen, home screen, App Library, Settings, wallpapers, Flappy Bird and the
 | **Storage** | iOS runs from the phone's own storage and keeps its changes |
 | **Wallpapers** | HEIC wallpapers open and can be set |
 | **Widgets** | The Calendar widget draws. The Maps widget stays empty |
+| **Wi-Fi** | Joins from Settings or by itself, about 3 minutes after the start, with internet in apps (boot setting `wifi=12`) |
 | **USB** | Live kernel log. Taps, swipes and screenshots from the Mac |
 
 **Not working yet**
 
 - The App Library has a black background instead of a blurred one.
 - The two previews in Settings > Wallpaper are grey.
-- No Wi-Fi, Bluetooth, mobile network, sound, camera or clock chip. iOS starts with a fixed date.
+- No Bluetooth, mobile network, sound, camera or clock chip. iOS starts with a fixed date until the internet sets it.
 - The phone's own Home key does not respond.
 
 Details and the next steps: [docs/HANDOVER-IOS15.md](docs/HANDOVER-IOS15.md).

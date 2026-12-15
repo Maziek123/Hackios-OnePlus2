@@ -24,14 +24,15 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
 | CPU | 3 of the 4 small cores at 768 MHz. Peaks of 50 to 60 °C |
 | Wallpapers | HEIC wallpapers open and can be set |
 | Widgets | The Calendar widget draws since the 19:46 boot. Maps shows only its background |
-| Missing | Wi-Fi, Bluetooth, mobile network, sound, camera, clock chip. iOS starts at 13 November 2026 |
+| Wi-Fi | Works since 15 December, 20:55 boot (`wifi=12`): joins by itself about 3 minutes after the start, internet in apps |
+| Missing | Bluetooth, mobile network, sound, camera, clock chip. iOS starts at 13 November 2026 until the internet sets the clock |
 
 ---
 
 ## 2. The phone and the hard rules
 
 * OnePlus 2 `ONE A2003`, MSM8994; JDI JD35695 command-mode panel 1080×1920; Synaptics S3320 touch; FPC1150 chin key;
-  QCA6174 Wi-Fi/BT (not ported to iOS 15); eMMC with a 59 GB userdata partition (the iOS volume is the first 12.9 GB).
+  QCA6174 Wi-Fi/BT (not ported to iOS 15); eMMC with a 59 GB userdata partition (the iOS volume was the first 12.9 GB, since 15 December 59.0 GB).
 * Commands below use `SERIAL=<serial>`: your phone's adb/fastboot serial (`adb devices`). Never commit a real one.
 * **Rules (the user's, all still in force):**
   * Test boots are RAM boots only: `fastboot boot` through `tools/boot-daily.sh`. Flashing userdata is a separate,
@@ -140,7 +141,9 @@ python3 tools/op2hfsw.py --adb <serial> write /usr/local/lib/op2mtl.dylib 0 <fil
 | `tools/colorboxes.py` | Computes a wallpaper's colours on the Mac, see ARCTURUS-PORT.md |
 | `tools/op2cap-pull.sh` | Fetches captured GPU frames |
 | `tools/scaler-test.sh` | Tests the picture scaler on the Mac |
-| `tools/op2applist.py`, `tools/op2hfsgrow.py` | Lists installed apps; makes the iOS volume larger. **The second has never been run on the phone** |
+| `tools/op2applist.py`, `tools/op2hfsgrow.py` | Lists installed apps; makes the iOS volume larger (12.9 to 59.0 GB). Run on the phone 15 December 19:36 (`op2hfsw.py replay` first), `fsck_hfs` clean, booted since. To make it bigger again it needs changes: it refuses a volume whose bitmap does not end exactly with the volume |
+| `tools/op2addapp.py` | Puts an app folder into `/Applications`, then run `op2applist.py`. First use 15 December: TrollStore 2.1.1 (official release, kept in git-ignored `out/trollstore`); it opens, installing an IPA is untested |
+| `tools/op2netprefs.py` | Adds the missing Wi-Fi network service to iOS's `preferences.plist` |
 | `tools/dsc15/` | Reads iOS 15's shared library cache ([README](../tools/dsc15/README.md)) |
 | `tools/prof/` | Turns profiler lines into function names |
 | `tools/camgrab/` | Films the screen with an iPhone, see below |
@@ -432,6 +435,22 @@ From the first days, when the CPU drew the screen. What the GPU work taught is i
   (no SPMI failures) and follow the slider. WLED4 check on both strings: MOD_EN 0x80, SYNC_DLY 4, BRIGHT 767.
   Confirmed by eye the same day: the panel gets brighter and darker with the slider. Default since then:
   `op2blios=2` (in the source; first image with it is the next build).
+* **iOS's own log can be read from TWRP.** Copy the newest `/private/var/db/diagnostics/Persist/*.tracev3` (plus `Special`,
+  `timesync`, `version.plist`) and `/private/var/db/uuidtext/dsc/<shared cache UUID>` with `tools/op2hfsread.py` (reads only)
+  into a `.logarchive` folder with an `Info.plist` (`OSArchiveVersion` 4), then `/usr/bin/log show --archive ... --info
+  --debug`. Debug messages are kept only for categories named in `/private/var/preferences/Logging/Subsystems/<subsystem>.plist`.
+  Since 15 December the phone has two such files (`com.apple.UIKit`, `com.apple.SpringBoard`) for the edge-swipe search:
+  delete them when it is done.
+* **Edge swipes, from that log (15 December):** UIKit prints each gesture's state only with `LogGesture`,
+  `LogGestureEnvironment`, `LogTouch` = YES in `/private/var/mobile/Library/Preferences/com.apple.UIKit.plist` (set on the
+  phone since 15 December, 161 bytes; the original 92 bytes are in `kernel-backup/uikit-loggesture-20261215/pre`: put it back
+  with `op2hfsw.py rewrite` when done; it slows touches a lot). Seen with it:
+  * SpringBoard's gesture gets the right positions (window 360x640 points, 639 -> 627 -> 615 -> 602 for a bottom swipe) and
+    is not rejected at touch-down. By the code, a touch with edge type 0 would be, so the mark very likely reaches UIKit.
+  * It is never approved on the moves either. Control Center's gesture (edge pan type 2) has an idle timer, which fails it
+    about 0.5 s after touch-down. The top edge (type 1) and Settings' back swipe (25 moves) stay undecided until the lift.
+  * By the code the approval needs, in this order: OrthogonalHysteresis (10 points), VelocityDirection, EdgeTypeRecognize
+    (edge type 1 or 4). Factory 0x182aedd9c, All 0x182bc4ee8, Mux 0x182cfd87c. Which one waits is not known yet.
 * **Read what iOS asks before guessing.** Most missing features were one unanswered or wrongly numbered call. iOS 15 changed
   numbers and layouts against iOS 12: swap record 792 bytes with its id at 0x50, `IOSurfaceCreateMachPort` 34/35 (was 33/34),
   plane records at 0x60 and 0x78 bytes apart.
@@ -540,3 +559,33 @@ From the iOS 12 port, still valid here. The old handover itself: [HANDOVER_KNOWL
   `serial-number` and similar, from `tools/mkadt.py`); a nil audio routing context in ControlCenter's now-playing
   module; `IOGLESBundleName` missing from the registry (libGFXShared); a missing `MediaLibrary.sqlitedb`; jetsam
   limits on daemons.
+
+## Storage full (found 15 December, 18:54 boot)
+
+SpringBoard quit twice with "Exiting due to SQLITE_FULL": the iOS volume (12 GB) had about 123 MB free, and over 1,000
+"No space left on device" errors were logged. The second SpringBoard then waited for `wifid` and showed the spinner until
+about 330 s. The same exit (code 1) is in nine earlier logs of 14 and 15 December; their cause was not checked. Largest
+removable item: iOS's own logs in `/private/var/db/diagnostics` (649 MB), fed by the extra UIKit and SpringBoard logging
+of the edge-swipe search.
+
+**Fixed 15 December 19:36:** the volume was grown to 59.0 GB (46.2 GB free) with `tools/op2hfsgrow.py`. Booted 19:39: iOS shows 59 GB,
+no disk-full error, SpringBoard did not quit.
+
+## Start time (15 December)
+
+"Lock screen is drawing" comes at 78-101 s of uptime in nearly all boots (112 and 127 s once each). The boot after
+`op2applist.py` needed 261 s: iOS rebuilds its app list once. Where a normal start goes, from the logs:
+- **CPU at 768 MHz:** busy from about 40 to 100 s. Probably the largest cost; seconds not measured.
+- **Disk:** busy 55 s of the first 81 s (measured 20:11): reads 33.8 s for 1051 MB, writes 21.2 s for only 24 MB, because
+  they go out one 512-byte sector at a time.
+- **mediaserverd:** a 9 s wait for an audio device that does not exist; backboardd, then SpringBoard, wait behind it.
+- **Programs restarting:** analyticsd, bluetoothd, fairplayd, callservicesd, corespeechd, 8-10 times each. Cost not measured.
+- **GPU self-tests:** about 1.2 s.
+
+**Fixed (20:23, snapshot `network-fast-writes`): multi-block DMA writes** (`op2_emmc.c sdhc_write_dma`), on by default,
+`op2_emmc_wdma=0` turns them off. 24 MB take 2.3 s instead of 21.2 s; lock screen at 89 s, and 73 s at the 20:41 boot (same image, Wi-Fi on). `fsck_hfs` clean after both.
+Before the first real write they are tested 32 MB before the end of the partition, outside the volume, and stay off after
+any difference; the first 64 real writes and then every 128th are read back.
+Median start 13-15 December: 99 s with Wi-Fi on (7 boots), 88 s without (45 boots, best 78 s). Reads are next: 40 s.
+Ideas: 1536 MHz only until the lock screen (needs the user's
+OK), shorten the 9 s wait.

@@ -12,8 +12,9 @@ and so is what iOS 15 userland still needs before Safari can use `wl0`.
 |---|---|---|---|
 | `iokit/Kernel/arm/OP2Wifi.cpp` | ~1450 | power, PCIe RC1, chip registers | started by an IOService (below); Bluetooth part compiled out (`OP2_WIFI_BT 0`) |
 | `iokit/Kernel/arm/OP2Ath10k.cpp` | 5949 | copy engines, firmware, WMI/HTT, scan, join, WPA2, DHCP, manager | none |
-| `iokit/Kernel/arm/OP2Wifid.cpp` | 76 | IO80211Interface stand-in (`op2wifid=2` only) | none |
+| `iokit/Kernel/arm/OP2Wifid.cpp` | 76 | `wlan` node, IO80211Controller and IO80211Interface stand-ins (`wifi=12`, or `op2wifid=2`) | none |
 | `iokit/Kernel/arm/op2_ath10k.h` | 52 | shared declarations | comments |
+| `bsd/dev/op2_a80211.c` | ~500 | answers Apple's `wifid` on `wl0` (new on iOS 15) | none |
 | `bsd/dev/op2_wlan.c` | ~460 | `wl0` (ifnet), sysctls `net.op2wlan*` | `op2_shell_status()` added (main had it in `op2_shell_sync.c`, not ported) |
 | `iokit/KernelConfigTables.cpp` | +7 | | `OP2Wifi` on `IOResources` |
 | `iokit/conf/files.arm64`, `bsd/conf/files` | +4 | | the four files |
@@ -56,6 +57,9 @@ own; it runs in one polled kernel thread.
 | 8-10 | join, WPA2, DHCP + ping (need `firmware/qca6174/wifi-network.txt`) |
 | 11 | `wl0` for iOS with the lease, stays connected |
 | 12 | steps 1-4, then the Wi-Fi manager driven by op2netd |
+
+From `wifi=10` up the test-only waits are skipped (15 December, booted, no join tried yet): no router pings in step 7, and
+step 6 listens 1.2 s instead of 5 s. `wifi=9` keeps the 5 s. No step is left out: each one needs the one before.
 
 `wifi=12` adds 8 bytes. With the 14 December command line (`--extra "gpu_wc=6 op2remote=1 op2caport=1"`) the line
 is 237 bytes, 244 with `wifi=12`: under the 250 limit, 5 bytes left. `op2wifid=2` (11 bytes) does not fit without
@@ -125,12 +129,86 @@ Facts from main's iOS 12 work, and what could be checked here without the phone:
    code as platform, so an ad-hoc signature is expected to be enough, as for the GPU driver files.
 3. **The Wi-Fi page** (`wifi=12`): op2netd serves `http://127.0.0.1:8080` and talks to the kernel through
    `net.op2wlan_cmd` / `_scan` / `_state` (all ported). Untried on iOS 15.
-4. **The status-bar icon and Settings' Wi-Fi switch** come from Apple's `wifid` and the MobileWiFi/WiFiManager
-   frameworks. On iOS 12 `wifid` waited for an `IO80211Interface`; the stand-in (`op2wifid=2`) froze that boot once
-   and was never finished. The class names `IO80211Interface` and `IO80211Controller` are still in iOS 15's shared
-   cache, so `wifid` probably waits the same way. What it asks next is unknown: main's trace hooks for `wifid`
-   (`sys_generic.c` ioctls, `kern_newsysctl.c` sysctls, `IOUserClient.cpp`) are not ported. Without them Safari can
-   still use Wi-Fi once op2netd publishes `wl0`, as on iOS 12.
+4. **First blocker for Settings (found 15 December): launchd never starts `wifid`.** Its job
+   (`com.apple.wifid.plist`) has `_LimitLoadToDeviceTree` = `wlan` or `marconi-wifi`, and our device tree
+   (`tools/mkadt.py`) has neither, so every client logs "bootstrap_look_up of WiFiManager server failed". A `wlan` node is
+   the first step; after it `wifid` will want the 802.11 driver interface below.
+   **Booted 15 December 18:04** (snapshot `wifid-hookup`, `wifi=12`): the kernel adds `/arm-io/wlan` at start
+   (`OP2Wifid.cpp op2_wifi_dt_wlan`) and launchd starts `wifid`. No freeze, lock screen at the usual time, peak 50 C.
+   `wifid` finds `wl0`, then stops: "WiFiDeviceCreate: Error: IOServiceGetMatchingService failed" (no
+   `IO80211Controller` service). Settings > Wi-Fi opens, the switch is grey. One request came: type 12.
+   **Booted 15 December 18:28** (snapshot `wifid-answers`): **Settings > Wi-Fi works as a list**: switch on, all 5 nearby
+   networks with signal and lock. An `IO80211Controller` stand-in is the interface's parent, and `bsd/dev/op2_a80211.c`
+   answers `wifid` on `wl0`. Each scan `wifid` asked for was run and read back (10 logged at the last look). No freeze,
+   peak 52 C, reset by the 480 s deadline. Open points:
+   - **Slow start, explained:** `wifid` (and everyone who calls `SCNetworkInterfaceCopyAll`) waits until configd's
+     InterfaceNamer knows the interfaces. It needs a service `IONetworkStack`, which this kernel lacks, so it waits for its
+     300 s timeout (`WaitStackTimeout`; measured 300.00 s, until 325 s after the kernel started). Found with the
+     `OP2 TSTACK wifid` lines (`op2_psnap.c op2_psnap_task`) and configd's code.
+   - The switch was not tried.
+   - Set 51 (country) is version + code, 8 bytes; that boot stored it wrongly (fixed in `wifid-join`).
+   - Refused without visible harm: Get 6, 8, 18, 57, 96, 115, 254; Set 25, 383.
+
+   **Booted 15 December 18:54** (snapshot `wifid-join`): **a WPA2 network was joined from Settings**, password typed on the
+   phone: handshake, DHCP lease, and the phone answered ARP from the Mac (ping from the Mac: no reply). Set 20 goes to the
+   manager (`op2_a80211_take_join`, steps 5-8 with the driver's own DHCP); once `wl0` is up `wifid` gets events 2, 3, 4
+   (link up) and 9 (join done). A failed join sends event 9 with -3924 (wrong key), -3905 (not heard) or -3906 (not tried
+   on the phone). Set 22 and the switch disconnect; the radio stays on. WEP, WPA3-only and company logins are refused.
+   Settings saved the network under My Networks but showed no check mark: `wifid` reads the current network with
+   request 103, which was refused.
+   **Booted 15 December 19:39** (snapshot `wifid-current`): request 103 (one scan result for the connected access point) and
+   an `IONetworkStack` stand-in (`OP2Wifid.cpp`). The 300 s wait is gone: `wifid` scanned within two minutes, the Wi-Fi page
+   was open at three. After the join Settings and SpringBoard know the current network and the phone answers ping from the
+   Mac, but Settings shows a **spinner instead of the check mark**: probably because no IP service exists for `wl0`.
+   `wifid` also tried to **join by itself** at start and failed only because the password was not in the keychain (-25300).
+   **Why the password is lost:** not the full disk (it was lost again on the 59 GB volume, 19:58 boot). `OP2KeyStore.cpp`
+   answered key wrap and unwrap (selectors 10, 11) with "done" but gave no key back: the keychain held six all-zero class
+   keys. Fixed in snapshot `keystore-wrap` (booted 20:11, six real class keys stored): keys are stored with a mark and a constant mask (no
+   protection), old blanks answer `kIOReturnError`, which makes `securityd` create new class keys. The password was
+   typed once more there; at the next boot `wifid` **joined by itself**, about 2.5 minutes after the start.
+   **For internet in apps and the check mark** (booted 20:23, snapshot `network-fast-writes`; not enough yet): configd and
+   `SCNetworkInterfaceCopyAll` only know services of class `IONetworkInterface` (type 6, Wi-Fi when the provider is an
+   `IO80211Controller`), so `IO80211Interface` now has that parent and those properties (`OP2Wifid.cpp`); `wl0` has bpf,
+   which IPConfiguration's DHCP uses, and sends link on/off events (`op2_wlan.c`). The driver's own DHCP still runs first.
+   Result: configd lists `wl0` as built-in Wi-Fi (`NetworkInterfaces.plist`), but `preferences.plist` has no network set.
+   iOS makes the first set once, early in the start, when `wl0` does not exist yet; `wifid` only adds its service to
+   existing sets (`InsertWiFiServiceToNetworkSetsIfNotPresent: commitChanges 0`). `tools/op2netprefs.py` writes that set
+   and service into the file (on the phone since 20:41).
+   **Booted 20:41 with that set:** `wifid` joins by itself, IPConfiguration and IPMonitor run on `wl0` and see the SSID,
+   but "wl0 link ACTIVE" never comes: no DHCP, no address, no check mark. Cause: our `SIOCGIFMEDIA` answer had
+   `ifm_count` 0, and both configd and IPConfiguration ignore `ifm_status` then. `op2_wlan.c` now reports one media type
+   (snapshot `link-count`).
+   **Booted 20:55, it works:** "wl0 link ACTIVE", iOS's own DHCP binds in 10 s, check mark, address and router in Settings,
+   Wi-Fi symbol in the status bar, google.com loads in Safari, and the clock sets itself from the internet (time zone
+   still US Pacific). iOS left the network once by itself, 28 s after the first join: its private-address check ("quick
+   probe") ends in `WiFiDeviceManagerDisassociate`; it rejoined 20 s later and stayed. Not tested: the switch, forgetting a
+   network, other networks, speed, long use. To read IPConfiguration's messages, `log show` needs a text file made from
+   the bundle's program: the phone has none for it.
+   The Wi-Fi switch is gray until `wl0` exists, about two minutes after the start.
+
+   Requests (read from `wifid`'s code; 12, 19, 106, 207, 27, 10 and 11 were used in that boot): ioctl `0xc02869c9` Get /
+   `0x802869c8` Set, name[16], type, value, length, 4 bytes, data address.
+
+   | Type | Data |
+   |---|---|
+   | 12 capabilities | 12 bytes of bits; an error makes `wifid` look for `IO80211SkywalkInterface` and give up |
+   | 19 power | version, radio count, state per radio (24 bytes) |
+   | 106 signal limits | version, min, max, threshold |
+   | 27 channels | version, count, then version/channel/flags each (1560 bytes) |
+   | 207 hardware channels | 2064 bytes: count at 12, channel at 270, indoor 398, DFS 526, passive 654, flags 1552 |
+   | 10 scan (Set, 2184 bytes) | then `wifid` waits for kernel event 10 (vendor 1, class 6, subclass 1; data = name[16]) |
+   | 11 scan result | 1164 bytes per network, elements at 140; EIO after the last |
+   | 20 join (Set) | 580 bytes: mode 4 (2 = normal), auth 6 and 8 (8 = WPA2-PSK), name length 12, name 16, BSSID 48, key length 60, key type 64 (6 = 32-byte key), key 72 |
+   | 21 join status | value field: 0xffff joining, 1 joined, 2 failed, 9 timeout, 21 wrong key |
+   | 22 disconnect (Set) | no data |
+   | 103 current network | as 11, for the connected access point |
+   | event 4 link | 32 bytes: down 0, signal 4, involuntary 16, reason 20 |
+   | event 9 join done | 4 bytes: 0 or a negative error |
+   | 4 channel, 9 BSSID, 1 SSID, 16/17 signal/noise | 16, 6, 32, 52 bytes; ENXIO while not connected |
+
+5. **The status-bar icon and Settings' Wi-Fi switch** come from Apple's `wifid` and the MobileWiFi/WiFiManager
+   frameworks, so both wait for item 4. On iOS 12 the same stand-in (`op2wifid=2`) froze a boot once; on iOS 15 the
+   first boot with it did not freeze. Safari can use Wi-Fi without `wifid` once op2netd brings `wl0` up, as on iOS 12.
 
 ## Test plan (main session, one image)
 
