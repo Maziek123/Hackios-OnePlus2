@@ -31,6 +31,9 @@
 #include <net/if.h>
 #include <net/if_types.h>
 #include <net/if_media.h>
+#include <net/bpf.h>
+#include <net/net_kev.h>
+#include <sys/kern_event.h>
 #include <pexpert/pexpert.h>
 #include <net/ethernet.h>
 #include <net/if_ether.h>
@@ -123,9 +126,39 @@ op2_wlan_take_cmd(char *out, uint32_t n)
 	return 1;
 }
 
+/*
+ * What IONetworkingFamily does for a real driver and iOS's own network service needs (2026-12-15): packet access (bpf:
+ * configd's IPConfiguration sends its DHCP requests and ARP checks through it) and the link events that tell it to start
+ * and to stop. Only with wl_wifi_look(), as everything else meant for iOS.
+ */
+static int wl_wifi_look(void);
+
+static void
+wl_link_event(int up)
+{
+	struct {
+		struct kern_event_msg header;
+		uint32_t unit;
+		char name[IFNAMSIZ];
+	} ev;
+
+	bzero(&ev, sizeof(ev));
+	ev.header.total_size = sizeof(ev);
+	ev.header.vendor_code = KEV_VENDOR_APPLE;
+	ev.header.kev_class = KEV_NETWORK_CLASS;
+	ev.header.kev_subclass = KEV_DL_SUBCLASS;
+	ev.header.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
+	ev.header.event_data[0] = ifnet_family(wl_ifp);
+	ev.unit = ifnet_unit(wl_ifp);
+	strlcpy(ev.name, ifnet_name(wl_ifp), sizeof(ev.name));
+	errno_t err = ifnet_event(wl_ifp, &ev.header);
+	KLOG("OP2 WIFI: 8: wl0: link %s told to iOS (%d)\n", up ? "up" : "down", err);
+}
+
 static errno_t
 wl_if_output(ifnet_t ifp, mbuf_t m)
 {
+	bpf_tap_out(ifp, DLT_EN10MB, m, NULL, 0);
 	lck_mtx_lock(wl_lock);
 	if (wl_txq_count == WL_TXQ || !wl_running) {
 		wl_drops++;
@@ -141,26 +174,32 @@ wl_if_output(ifnet_t ifp, mbuf_t m)
 	return 0;
 }
 
-/* boot-arg op2wifid=2: wl0 looks like a Wi-Fi interface to Apple's wifid (README "The status-bar Wi-Fi icon") */
+/* wifi=12 (or op2wifid=2): wl0 looks like a Wi-Fi interface to Apple's wifid (OP2Wifid.cpp op2_wifid_on) */
+int op2_wifid_on(void);
 static int
 wl_wifi_look(void)
 {
-	static int v = -1;
-	if (v < 0) {
-		int b = 1;
-		(void)PE_parse_boot_argn("op2wifid", &b, sizeof(b));
-		v = b >= 2;
-	}
-	return v;
+	return op2_wifid_on();
 }
+
+/* Apple's 802.11 requests from wifid: bsd/dev/op2_a80211.c answers them */
+#define OP2_SIOCSA80211 0x802869c8UL   /* _IOW('i', 200, 40 bytes) */
+#define OP2_SIOCGA80211 0xc02869c9UL   /* _IOWR('i', 201, 40 bytes) */
+int op2_a80211_ioctl(int set, void *data);
 
 static errno_t
 wl_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 {
+	if (cmd == OP2_SIOCGA80211 || cmd == OP2_SIOCSA80211) {
+		return wl_wifi_look() ? op2_a80211_ioctl(cmd == OP2_SIOCSA80211, data) : EOPNOTSUPP;
+	}
 	switch (cmd) {
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64: {   /* the fields used here sit at the same offsets in both layouts */
 		struct ifmediareq32 *ifmr = (struct ifmediareq32 *)data;
+		int media = IFM_IEEE80211 | IFM_AUTO, room = ifmr->ifm_count;
+		user_addr_t list = cmd == SIOCGIFMEDIA64 ? CAST_USER_ADDR_T(((struct ifmediareq64 *)data)->ifmu_ulist) :
+		    CAST_USER_ADDR_T(ifmr->ifmu_ulist);
 		if (!wl_wifi_look()) {
 			return EOPNOTSUPP;
 		}
@@ -168,8 +207,9 @@ wl_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 		ifmr->ifm_mask = 0;
 		ifmr->ifm_status = IFM_AVALID | (wl_running ? IFM_ACTIVE : 0);
 		ifmr->ifm_active = IFM_IEEE80211 | IFM_AUTO;
-		ifmr->ifm_count = 0;
-		return 0;
+		/* never 0: iOS's configd and IPConfiguration ignore ifm_status without a media type (no link, no DHCP) */
+		ifmr->ifm_count = 1;
+		return list != USER_ADDR_NULL && room > 0 ? copyout(&media, list, sizeof(media)) : 0;
 	}
 	case SIOCSIFADDR:
 	case SIOCAIFADDR:
@@ -242,6 +282,7 @@ op2_wlan_attach(const uint8_t mac[6])
 		return err;
 	}
 	ifnet_set_lladdr(wl_ifp, mac, ETHER_ADDR_LEN);
+	bpfattach(wl_ifp, DLT_EN10MB, sizeof(struct ether_header));
 	err = proto_plumb(PF_INET, wl_ifp);
 	if (err != 0 && err != EEXIST) {
 		KLOG("OP2 WIFI: 8: wl0: proto_plumb(PF_INET) failed (%d)\n", err);
@@ -313,6 +354,9 @@ op2_wlan_up(uint32_t ip, uint32_t mask, uint32_t router, uint32_t dns)
 	ip_text(t[3], sizeof(t[3]), dns != 0 ? dns : router);
 	snprintf(wl_lease, sizeof(wl_lease), "wl0 %s %s %s %s", t[0], t[1], t[2], t[3]);
 	KLOG("OP2 WIFI: 8: wl0 up: net.op2wlan = \"%s\"\n", wl_lease);
+	if (wl_wifi_look()) {
+		wl_link_event(1);
+	}
 	return 0;
 }
 
@@ -339,6 +383,9 @@ op2_wlan_down(void)
 	}
 	lck_mtx_unlock(wl_lock);
 	ifnet_set_flags(wl_ifp, 0, IFF_RUNNING);
+	if (ip != 0 && wl_wifi_look()) {
+		wl_link_event(0);
+	}
 	if (ip != 0 && sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so) == 0) {
 		bzero(&ifr, sizeof(ifr));
 		snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "wl0");
@@ -399,6 +446,7 @@ op2_wlan_input(const uint8_t *frame, uint32_t len)
 		mbuf_pkthdr_setheader(m, frame_header);
 		mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
 		(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
+		bpf_tap_in(wl_ifp, DLT_EN10MB, m, frame_header, ETHER_HDR_LEN);
 		stats.packets_in = 1;
 		stats.bytes_in = len;
 		ifnet_input(wl_ifp, m, &stats);

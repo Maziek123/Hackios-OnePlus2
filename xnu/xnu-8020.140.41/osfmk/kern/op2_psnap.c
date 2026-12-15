@@ -573,4 +573,87 @@ op2_psnap_called_by(uint64_t via_lo, uint64_t via_hi, uint64_t lo, uint64_t hi)
 	}
 	return 0;
 }
+
+/*
+ * 2026-12-15: the user stacks of one process's waiting threads, by name ("OP2 TSTACK" lines), also with several CPUs:
+ * only threads that are not running, read through the page tables (no faults). Frames in the shared cache are unslid;
+ * those in the program itself are printed relative to its first mapping ("+offset").
+ */
+void op2_psnap_task(const char *name);
+
+#define TSTACK_THREADS 16
+
+void
+op2_psnap_task(const char *name)
+{
+	static struct { uint64_t tid; int hint; int n; uint64_t fr[16]; } st[TSTACK_THREADS];
+	task_t task, found = TASK_NULL;
+	thread_t thread;
+	int nt = 0;
+
+	lck_mtx_lock(&tasks_threads_lock);
+	queue_iterate(&tasks, task, task_t, tasks) {
+		struct proc *p = get_bsdtask_info(task);
+		if (p != NULL && task != kernel_task && task->map != VM_MAP_NULL && strcmp(proc_best_name(p), name) == 0) {
+			found = task;
+			task_reference(found);
+			break;
+		}
+	}
+	if (found != TASK_NULL) {
+		pmap_t pmap = vm_map_pmap(found->map);
+		queue_iterate(&found->threads, thread, thread_t, task_threads) {
+			if (nt >= TSTACK_THREADS || (thread->state & TH_RUN) || !(thread->state & TH_WAIT)) {
+				continue;
+			}
+			arm_saved_state_t *ss = get_user_regs(thread);
+			if (ss == NULL || !is_saved_state64(ss)) {
+				continue;
+			}
+			st[nt].tid = thread_tid(thread);
+			st[nt].hint = thread->block_hint;
+			int n = 0;
+			st[nt].fr[n++] = get_saved_state_pc(ss);
+			st[nt].fr[n++] = get_saved_state_lr(ss);
+			uint64_t fp = get_saved_state_fp(ss), next = 0, lr = 0;
+			while (n < 16 && fp != 0 && psnap_read_user(pmap, fp, &next) && psnap_read_user(pmap, fp + 8, &lr) &&
+			    (lr &= 0x0000000fffffffffULL) != 0) {
+				st[nt].fr[n++] = lr;
+				if (next <= fp) {
+					break;
+				}
+				fp = next;
+			}
+			st[nt++].n = n;
+		}
+	}
+	lck_mtx_unlock(&tasks_threads_lock);
+	if (found == TASK_NULL) {
+		printf("OP2 TSTACK: no process %s\n", name);
+		return;
+	}
+	uint64_t slide = op2_shared_region_slide(found), base = 0;
+	vm_map_lock_read(found->map);
+	if (vm_map_first_entry(found->map) != vm_map_to_entry(found->map)) {
+		base = vm_map_first_entry(found->map)->vme_start;
+	}
+	vm_map_unlock_read(found->map);
+	task_deallocate(found);
+	for (int i = 0; i < nt; i++) {
+		char line[400];
+		int len = snprintf(line, sizeof(line), "OP2 TSTACK %s: %llu wait %s:", name, (unsigned long long)st[i].tid,
+		    psnap_hint((uint8_t)st[i].hint));
+		for (int k = 0; k < st[i].n && len < (int)sizeof(line) - 20; k++) {
+			uint64_t a = st[i].fr[k];
+			if (a >= 0x180000000ULL + slide && a < 0x280000000ULL + slide) {
+				len += snprintf(line + len, sizeof(line) - len, " %llx", (unsigned long long)(a - slide));
+			} else if (a >= base && a < base + 0x4000000ULL) {
+				len += snprintf(line + len, sizeof(line) - len, " +%llx", (unsigned long long)(a - base));
+			} else {
+				len += snprintf(line + len, sizeof(line) - len, " ?%llx", (unsigned long long)a);
+			}
+		}
+		printf("%s\n", line);
+	}
+}
 #endif

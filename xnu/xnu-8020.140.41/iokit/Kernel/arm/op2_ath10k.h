@@ -40,6 +40,19 @@ extern "C" void op2_wlan_set_scan(const char *text);           /* sysctl net.op2
 extern "C" int op2_wlan_take_cmd(char *out, uint32_t n);       /* the newest net.op2wlan_cmd, once: 1, else 0 */
 /* bsd/dev/op2_wlan.c on iOS 15 (main: bsd/kern/op2_shell_sync.c): whether op2netd / op2-air-run run to publish wl0 */
 extern "C" void op2_shell_status(char *out, size_t n);
+/* bsd/dev/op2_a80211.c: the scan list for Apple's wifid (one call per network between begin and end; end posts the
+ * "scan done" event when wifid waits for it), and whether wifid asked for a scan */
+extern "C" void op2_a80211_scan_begin(void);
+extern "C" void op2_a80211_scan_net(const uint8_t bssid[6], const uint8_t *ssid, uint32_t ssid_len, uint32_t chan,
+    int32_t dbm, uint32_t cap, uint32_t bintval, const uint8_t *ie, uint32_t ie_len);
+extern "C" void op2_a80211_scan_end(void);
+extern "C" int op2_a80211_take_scan(void);
+/* the same for joining from Settings: what wifid wants (once each), and what became of it */
+extern "C" int op2_a80211_take_join(uint8_t ssid[32], uint32_t *ssid_len, uint8_t pmk[32], int *open);
+extern "C" int op2_a80211_take_leave(void);
+extern "C" void op2_a80211_link_up(const uint8_t *ssid, uint32_t ssid_len, const uint8_t bssid[6], uint32_t chan,
+    int32_t dbm, int open);
+extern "C" void op2_a80211_ended(int wrong_key, int not_found, uint32_t reason);
 /* OP2Wifid.cpp: with boot-arg op2wifid=2, an IO80211Interface for Apple's wifid (it waits for one); one line why not */
 extern "C" void op2_wifi_publish_80211(const uint8_t mac[6], char *out, size_t n);
 /* bsd/dev/op2_keeplog.c: the line also into the kept log (a ramoops zone of its own, safe from console floods) */

@@ -1390,6 +1390,16 @@ wifi_thread(__unused void *param, __unused wait_result_t wr_)
 	}
 }
 
+/* boot-arg wifi as armed (0: Wi-Fi not armed); OP2Wifid.cpp asks it */
+extern "C" uint32_t op2_wifi_mode(void);
+extern "C" uint32_t
+op2_wifi_mode(void)
+{
+	return gMode;
+}
+
+extern "C" void op2_wifi_dt_wlan(void);   /* OP2Wifid.cpp */
+
 extern "C" bool
 op2_wifi_start(void)
 {
@@ -1408,6 +1418,7 @@ op2_wifi_start(void)
 	}
 	gMode = mode;
 	gBtMode = bt;
+	op2_wifi_dt_wlan();   /* wifi=12: /arm-io/wlan, so launchd starts Apple's wifid (needs gMode) */
 	thread_t th;
 	if (kernel_thread_start(wifi_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_deallocate(th);

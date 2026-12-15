@@ -1428,6 +1428,7 @@ static uint8_t gEpWmi = 0xFFu, gEpHtt = 0xFFu;
 static uint32_t gWmiCredits, gCreditReports, gOtherMsgs, gDebugMsgs;
 static bool gFwDown;                /* fw_down() saw a crash or a dead link */
 static uint8_t gMac[6];             /* from WMI ready (step 3), for step 4's interface */
+static bool gQuick;                 /* wifi=10 and up: no test-only waits (step 6's 5 s, step 7's pings); wifi=9 keeps them */
 static uint32_t gEepromRd;          /* from WMI service ready: the board's regulatory domain */
 static uint8_t gHtcSeq[HTC_EP_COUNT];
 static uint8_t gRx[HTC_RX_SIZE];   /* the message htc_rx_one delivered: payload without header and trailer */
@@ -2281,6 +2282,8 @@ struct bss {
 	uint8_t rates[8], xrates[16];
 	bool wmm, ht, have_ies;
 	bool probed;            /* answered one of our probe requests (a probe response addressed to us) */
+	uint16_t ie_len;        /* all elements of that frame, for Apple's wifid (op2_a80211.c) */
+	uint8_t ie[600];
 };
 static struct bss gBss[SCAN_MAX_BSS];
 static uint32_t gNumBss, gScanFrames, gScanDropped, gScanForeign, gScanEvent, gScanReason;
@@ -2898,6 +2901,15 @@ add_frame(const uint8_t *f, uint32_t flen, uint32_t chan, int32_t dbm, bool from
 		}
 		b->wmm = wmm;
 		b->ht = ht;
+		b->ie_len = 0;
+		for (uint32_t o = 36u; o + 2u <= flen && o + 2u + f[o + 1u] <= flen; o += 2u + f[o + 1u]) {   /* whole ones */
+			uint32_t l = 2u + f[o + 1u];
+			if (b->ie_len + l > sizeof(b->ie)) {
+				break;
+			}
+			memcpy(b->ie + b->ie_len, f + o, l);
+			b->ie_len = (uint16_t)(b->ie_len + l);
+		}
 	}
 	if (ssid != NULL && ssid_len > 0 && b->ssid_len == 0) {
 		bool hidden = true;
@@ -4262,6 +4274,8 @@ ssid_print(char *out, size_t n)   /* the configured name, printable */
 	out[i] = 0;
 }
 
+static bool gWrongKey, gNotHeard;   /* why the last join failed, for wifid */
+
 static bool
 join_fail(char *res, size_t len, const char *what)
 {
@@ -4318,6 +4332,7 @@ run5(char *res, size_t len)
 		b = find_target();
 	}
 	if (b == NULL) {
+		gNotHeard = true;
 		return join_fail(res, len, "not heard in 2 listen-only scans, and no answer to probe requests on 2.4 GHz "
 		    "(4 rounds); is the Personal Hotspot screen open on the iPhone?");
 	}
@@ -4655,6 +4670,7 @@ run6(char *res, size_t len)
 	uint32_t took = ms_since_power_on() - t0;
 	if (!done) {
 		bzero(ptk, sizeof(ptk));
+		gWrongKey = msg1s > (gDeauth ? 1u : 0u);   /* as the texts below say */
 		if (gDeauth) {
 			snprintf(why, sizeof(why), "it sent %s, reason %u (%s) after %u message 1(s)%s", gDeauthSubtype == 0xC0u ?
 			    "a deauthentication" : "a disassociation", gDeauthReason, reason_name(gDeauthReason), msg1s,
@@ -4696,12 +4712,14 @@ run6(char *res, size_t len)
 	}
 	gAuthorized = true;
 	uint32_t confirmed = gSecInd - sec0;
-	A_LOG("keys installed (firmware confirmed %u of 2), port open; listening 5 s", confirmed);
+	/* gQuick: 1.2 s, enough for an access point's repeated message 3 (hostapd repeats after 0.1 s, then every 1 s) */
+	const uint32_t listen_ms = gQuick ? 1200u : 5000u;
+	A_LOG("keys installed (firmware confirmed %u of 2), port open; listening %u ms", confirmed, listen_ms);
 
-	/* 5 s connected: data from the network (decrypted by the chip), no deauthentication; a repeated message 3
+	/* 5 s (or 1.2 s) connected: data from the network (decrypted by the chip), no deauthentication; a repeated message 3
 	 * means our message 4 was lost: answered again */
 	uint32_t msg3_repeats = 0;
-	for (uint32_t t = 0; t < 5000u && !gDeauth && !gKickout; t++) {
+	for (uint32_t t = 0; t < listen_ms && !gDeauth && !gKickout; t++) {
 		pump();
 		if (t % 10u == 0 && fw_down("the connection", res, len)) {
 			bzero(kck, sizeof(kck));
@@ -4733,8 +4751,8 @@ run6(char *res, size_t len)
 	}
 	snprintf(res, len, "STEP 6 PASS: WPA2 connected to %s: 4-way handshake in %u ms (message 1 seen %u time(s)%s), "
 	    "pairwise and group key %u installed (firmware confirmed %u of 2), port open; %u data frames from the network "
-	    "in 5 s%s, no deauthentication", name, took, msg1s, msg3_repeats ? ", message 3 repeated" : "", gtk_idx,
-	    confirmed, gDataAfterKeys, gRoam ? ", firmware reported beacon loss" : "");
+	    "in %u ms%s, no deauthentication", name, took, msg1s, msg3_repeats ? ", message 3 repeated" : "", gtk_idx,
+	    confirmed, gDataAfterKeys, listen_ms, gRoam ? ", firmware reported beacon loss" : "");
 	return true;
 }
 
@@ -5007,7 +5025,7 @@ run7(char *res, size_t len)
 		A_LOG("DHCP ack: %s/%u, router %s, DNS %s, server %s, lease %u s (%u ms)", a, prefix, b, c, d, gLease, dhcp_ms);
 	}
 
-	/* ARP for the router, then ping it 3 times, 1 s apart */
+	/* ARP for the router, then ping it 3 times, 1 s apart (gQuick: ARP only) */
 	uint32_t replies = 0, rmin = 0xFFFFFFFFu, rmax = 0, rsum = 0;
 	if (gRouterIp != 0) {
 		for (uint32_t i = 0; i < 3u && !gRouterMacKnown; i++) {
@@ -5027,7 +5045,7 @@ run7(char *res, size_t len)
 				return false;
 			}
 		}
-		for (uint32_t seq = 1; gRouterMacKnown && seq <= PING_COUNT; seq++) {
+		for (uint32_t seq = 1; !gQuick && gRouterMacKnown && seq <= PING_COUNT; seq++) {
 			uint8_t icmp[8u + 32u], pkt[20u + sizeof(icmp)];
 			bzero(icmp, sizeof(icmp));
 			icmp[0] = 8u;                             /* echo request */
@@ -5069,6 +5087,8 @@ run7(char *res, size_t len)
 	char ping[96];
 	if (!gRouterMacKnown) {
 		snprintf(ping, sizeof(ping), "no ARP reply from the router %s", b);
+	} else if (gQuick) {
+		snprintf(ping, sizeof(ping), "router %s answered ARP, ping skipped", b);
 	} else if (replies == 0) {
 		snprintf(ping, sizeof(ping), "ping %s: 0 of %u replies", b, PING_COUNT);
 	} else {
@@ -5322,6 +5342,7 @@ run8(char *res, size_t len, uint32_t stay_ms)
 		char addr[24];
 		snprintf(addr, sizeof(addr), "%s/%u", a, prefix);
 		mgr_state_net("connected", addr);
+		op2_a80211_link_up(gWantSsid, gWantSsidLen, gBssid, gAp.chan, gAp.dbm, gJoinOpen);
 	}
 	/* op2shell publishes wl0 to configd: without it iOS has no route or DNS on wl0. Its boot-time line is long out of
 	 * the ramoops ring by now, so say here (and again whenever it changes) what the kernel's check did. */
@@ -5584,6 +5605,12 @@ mgr_publish_scan(void)
 		o += (size_t)w;
 	}
 	op2_wlan_set_scan(list);
+	op2_a80211_scan_begin();
+	for (uint32_t i = 0; i < gNumBss; i++) {
+		const struct bss *b = &gBss[i];
+		op2_a80211_scan_net(b->bssid, b->raw_ssid, b->ssid_len, b->chan, b->dbm, b->cap, b->bintval, b->ie, b->ie_len);
+	}
+	op2_a80211_scan_end();
 }
 
 static uint32_t gScanRound = 10;
@@ -5594,7 +5621,23 @@ mgr_take(void)
 {
 	char c[200];
 	if (!op2_wlan_take_cmd(c, sizeof(c))) {
-		return MGR_NONE;
+		/* nothing from op2netd: Settings (wifid) */
+		uint8_t s[32], k[32];
+		uint32_t n = 0;
+		int open = 0;
+		if (op2_a80211_take_join(s, &n, k, &open)) {
+			memcpy(gWantSsid, s, sizeof(s));
+			gWantSsidLen = n;
+			memcpy(gWantPmk, k, sizeof(k));
+			bzero(k, sizeof(k));
+			gWantOpen = open != 0;
+			gWantStatic = false;
+			return MGR_JOIN;
+		}
+		if (op2_a80211_take_leave()) {
+			return MGR_LEAVE;
+		}
+		return op2_a80211_take_scan() ? MGR_SCAN : MGR_NONE;
 	}
 	if (strncmp(c, "scan", sizeof("scan")) == 0) {
 		return MGR_SCAN;
@@ -5740,6 +5783,7 @@ run_manager(char *res, size_t len, uint32_t limit_ms)
 			pending = false;
 			gMgrNext = MGR_NONE;
 			join_reset();
+			gWrongKey = gNotHeard = false;
 			mgr_state_net("joining", NULL);
 			char st[200];
 			bool ok = run5(res, len);
@@ -5761,6 +5805,7 @@ run_manager(char *res, size_t len, uint32_t limit_ms)
 				snprintf(st, sizeof(st), "%.150s", res);
 				mgr_state_net("failed", st);
 			}
+			op2_a80211_ended(gWrongKey, gNotHeard, gDeauth ? gDeauthReason : 0u);
 			leave();
 			gStep = "mgr";
 			if (gFwDown) {
@@ -5890,6 +5935,7 @@ op2_ath10k_step2b(const struct op2_ath10k_bus *bus, char *result, size_t len)
 	gDbi = bus->dbi;
 	gPowerOnAbs = bus->power_on_abs;
 	gColdReset = bus->cold_reset;
+	gQuick = bus->data || bus->manager;
 	want_from_build();
 	bool ok = run(result, len);
 	if (ok && bus->boot_firmware) {
