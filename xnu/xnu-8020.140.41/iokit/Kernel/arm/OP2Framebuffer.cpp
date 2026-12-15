@@ -1380,13 +1380,16 @@ op2_backlight_setup(void)
  *    "IOMFBBrightnessLevel" on the IOMobileFramebuffer (_SetIOMFBBrightness 0x1c7a3ff50).
  * So: an AppleARMBacklight service under AppleCLCD with backlight-control and IODisplayParameters brightness
  * {min 0, max 4095, value}, and setProperties mapping value linearly to the WLED level between a floor and a ceiling
- * (boot-args op2blmin, default 200, never below 32: the screen must never go black, the buttons cannot bring it back;
+ * (boot-args op2blmin, default 200, never below 32: iOS alone must not make the screen black, only the Power key does;
  * op2blmax, default 4095). FadePeriod is ignored (the level changes at once).
  * Boot-arg op2blios: 0 = no service (as before); 1 = service published, iOS's values logged and mapped, the WLED NOT
  * written; 2 (default) = also write the WLED4 brightness registers (op2_bl_write_wled4_locked; the panel visibly
  * follows the slider, user-confirmed 2026-12-15). The first 16 changes are logged ("OP2 BL: iOS ..."), then every 100th.
  */
 #define OP2_BL_IOS_MAX 4095u
+
+/* The Power key turned the screen off: WLED at 0, the level to come back to stays in fLevel (see op2_screen_off) */
+static volatile bool op2_bl_dark;
 
 class AppleARMBacklight : public IOService {
 	OSDeclareDefaultStructors(AppleARMBacklight);
@@ -1516,7 +1519,9 @@ AppleARMBacklight::setProperties(OSObject *properties)
 	bool ok = true, wrote = false;
 	op2_spmi_lock();
 	uint32_t prev = fLevel;
-	if (fWrite && level != fLevel && op2_bl_spmi != NULL) {
+	if (op2_bl_dark) {
+		fLevel = level;   /* kept for the wake */
+	} else if (fWrite && level != fLevel && op2_bl_spmi != NULL) {
 		ok = op2_bl_write_wled4_locked(level);
 		wrote = true;
 		if (ok) {
@@ -1536,6 +1541,203 @@ AppleARMBacklight::setProperties(OSObject *properties)
 		    n == 16 ? "; from now on every 100th change" : "");
 	}
 	return ok ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+/*
+ * The screen really off (2026-12-15). Until now a display-sleep request was always answered with a wake, because nothing
+ * was known to bring a dark screen back; the Power key works (OP2Buttons.cpp op2_keys). So when iOS asks for display sleep
+ * within 5 s of a Power press that began with the display on, the WLED goes to 0 and no wake is sent. iOS asking for the
+ * display again (Power, Home, a touch: tap-to-wake) brings the light back 50 ms after its first new frame, at the latest
+ * after 400 ms. A Power press on a dark screen that iOS does not answer within 2 s brings it back as well. The WLED
+ * registers are those of the brightness slider. Only with op2blios=2; boot-arg op2screenoff=0: off.
+ * Second step, same day: once someone has touched the phone or pressed a key, iOS's idle timer (the lock screen) turns the
+ * screen off as well; before that a request is answered with a wake, so a phone nobody has touched shows its lock screen.
+ * Touches and presses sent over USB (op2remote) do not count.
+ */
+static AppleARMBacklight *op2_bl_ios;                       /* published, never freed */
+static volatile uint64_t op2_screen_key_abs;                /* the last Power press with the display on */
+static volatile bool op2_screen_light_wait;                 /* iOS wants the display: light after its next frame */
+static thread_call_t op2_screen_light_call, op2_screen_force_call;
+static volatile bool op2_screen_user;                       /* a finger or a key since boot */
+
+extern "C" void op2_light_seen(void);     /* OP2Light.cpp: the notification light */
+extern "C" void op2_light_woken(void);
+
+/* OP2I2C, OP2Buttons: real input */
+extern "C" void op2_screen_user_input(void);
+void
+op2_screen_user_input(void)
+{
+	op2_screen_user = true;
+	op2_light_seen();
+}
+
+/*
+ * The touch keys' lights ("button-backlight" in Linux, leds-qpnp on the PMI8994, SPMI slave 2). Its two pins that can sink
+ * a LED current are MPP2 (0xa100) and MPP4 (0xa300); in TWRP, with the lights off, all registers of both read 0, so the one
+ * the bootloader left enabled as an output is the lights'. Only its enable register (0x46) is written: 0 with the screen
+ * off, the value found with the screen on. Caller holds op2_spmi_lock().
+ */
+static void
+op2_keylight_locked(bool on)
+{
+	static const uint16_t kPin[2] = { 0xa100, 0xa300 };
+	static uint8_t sSaved[2];
+	static uint32_t sLogs;
+	for (int i = 0; i < 2; i++) {
+		uint8_t mode = 0, en = 0, zero = 0;
+		if (on) {
+			if (sSaved[i] != 0 && op2_bl_spmi_cmd(0, 2, kPin[i] + 0x46, &sSaved[i])) {
+				sSaved[i] = 0;
+			}
+			continue;
+		}
+		if (sSaved[i] != 0 || !op2_bl_spmi_cmd(1, 2, kPin[i] + 0x40, &mode) ||
+		    !op2_bl_spmi_cmd(1, 2, kPin[i] + 0x46, &en)) {
+			continue;
+		}
+		uint8_t kind = (mode >> 4) & 7;   /* 0 and 4: inputs */
+		bool light = (en & 0x80) != 0 && kind != 0 && kind != 4;
+		bool ok = light && op2_bl_spmi_cmd(0, 2, kPin[i] + 0x46, &zero);
+		if (ok) {
+			sSaved[i] = en;
+		}
+		if (sLogs < 6) {
+			sLogs++;
+			IOLog("OP2 SCREEN: key lights: PMI8994 MPP%d mode 0x%02x en 0x%02x -> %s\n", i == 0 ? 2 : 4, mode, en,
+			    !light ? "not a light, left alone" : (ok ? "off" : "WRITE FAILED"));
+		}
+	}
+}
+
+static bool
+op2_screen_set_dark(bool dark)
+{
+	bool ok = true;
+	uint32_t level = 0;
+	op2_spmi_lock();
+	bool change = dark != op2_bl_dark;
+	if (change) {
+		level = dark ? 0 : op2_bl_ios->fLevel;
+		ok = false;
+		for (int i = 0; i < 3 && !ok; i++) {
+			ok = op2_bl_write_wled4_locked(level);
+		}
+		if (ok) {
+			op2_bl_dark = dark;
+			op2_keylight_locked(!dark);
+		} else if (dark) {
+			op2_bl_write_wled4_locked(op2_bl_ios->fLevel);   /* half written: back to the light */
+		}
+	}
+	op2_spmi_unlock();
+	if (change) {
+		IOLog("OP2 SCREEN: %s (WLED %u)%s\n", dark ? "off" : "on", level, ok ? "" : " SPMI WRITE FAILED");
+	}
+	return ok;
+}
+
+static void
+op2_screen_light_run(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	op2_screen_light_wait = false;
+	if (!op2_fb_ios_off) {
+		op2_screen_set_dark(false);
+	}
+}
+
+static void
+op2_screen_force_run(__unused thread_call_param_t a, __unused thread_call_param_t b)
+{
+	if (op2_bl_dark) {
+		IOLog("OP2 SCREEN: Power pressed 2 s ago and still dark: light on anyway\n");
+		op2_screen_set_dark(false);
+	}
+}
+
+static void
+op2_screen_delay(thread_call_t call, uint32_t ms)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+	thread_call_enter_delayed(call, deadline);
+}
+
+/* OP2Buttons: the physical Power key went down (before iOS hears of it) */
+extern "C" void op2_screen_power_key(void);
+void
+op2_screen_power_key(void)
+{
+	if (op2_screen_force_call == NULL) {
+		return;
+	}
+	if (op2_bl_dark) {
+		op2_screen_key_abs = 0;
+		op2_screen_delay(op2_screen_force_call, 2000);
+	} else {
+		op2_screen_key_abs = op2_fb_ios_off ? 0 : mach_absolute_time();
+	}
+}
+
+extern "C" bool op2_buttons_published(void);   /* OP2Buttons.cpp */
+
+/* iOS asks for display sleep. True: the screen is dark now; false: the caller answers with a wake */
+static bool
+op2_screen_off(void)
+{
+	uint64_t at = op2_screen_key_abs, now = mach_absolute_time();
+	if (op2_bl_dark) {   /* asked again: a second press before the light was back */
+		thread_call_cancel(op2_screen_force_call);
+		return true;
+	}
+	if (op2_screen_force_call == NULL || !op2_buttons_published() ||   /* no key could wake it yet */
+	    (!op2_screen_user && (at == 0 || now - at > 5ULL * 19200000ULL))) {
+		return false;
+	}
+	op2_screen_key_abs = 0;
+	return op2_screen_set_dark(true);
+}
+
+/* iOS wants the display again */
+static void
+op2_screen_on(void)
+{
+	if (op2_bl_dark) {
+		thread_call_cancel(op2_screen_force_call);   /* iOS answered the press */
+		if (mach_absolute_time() - op2_ui_activity_abs > 3ULL * 19200000ULL) {   /* no key, no touch: iOS by itself */
+			op2_light_woken();
+		}
+		op2_screen_light_wait = true;
+		op2_screen_delay(op2_screen_light_call, 400);
+	}
+}
+
+/* a new frame from iOS */
+static inline void
+op2_screen_frame(void)
+{
+	if (op2_screen_light_wait) {
+		op2_screen_light_wait = false;
+		op2_screen_delay(op2_screen_light_call, 50);
+	}
+}
+
+static void
+op2_screen_start(AppleARMBacklight *bl)
+{
+	int on = 1;
+	PE_parse_boot_argn("op2screenoff", &on, sizeof(on));
+	if (!on || !bl->fWrite) {
+		IOLog("OP2 SCREEN: the Power key does not turn the screen off (op2screenoff=%d, op2blios=%d)\n", on,
+		    bl->fWrite ? 2 : 1);
+		return;
+	}
+	op2_bl_ios = bl;
+	op2_screen_light_call = thread_call_allocate(op2_screen_light_run, NULL);
+	thread_call_t force = thread_call_allocate(op2_screen_force_run, NULL);
+	if (op2_screen_light_call != NULL) {
+		op2_screen_force_call = force;   /* set last: the others check it */
+	}
 }
 
 /* Publishes AppleARMBacklight under the display (AppleCLCD::start). op2blios=0: not published. */
@@ -1561,6 +1763,8 @@ op2_backlight_publish(IOService *parent)
 		if (bl->op2Setup() && bl->attach(parent)) {
 			if (bl->start(parent)) {
 				bl->registerService();
+				bl->retain();
+				op2_screen_start(bl);
 			} else {
 				bl->detach(parent);
 			}
@@ -2115,8 +2319,8 @@ static uint32_t op2_fb_nosleep_count;
 static void
 op2_fb_nosleep_run(__unused thread_call_param_t a, __unused thread_call_param_t b)
 {
-	if (!op2_fb_ios_off) {
-		return;   /* iOS woke by itself (a touch, a Home press) */
+	if (!op2_fb_ios_off || op2_bl_dark) {
+		return;   /* iOS woke by itself (a touch, a Home press), or the user's Power key turned the screen off */
 	}
 	/*
 	 * Home again (2026-12-05). Power was tried: two Power presses brought up iOS's "slide to power off / Medical ID /
@@ -3655,6 +3859,7 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 			op2_psnap_ustack("SwapEnd");   /* D3: the path that does reach SwapEnd */
 		}
 		fFB->swap(rec);
+		op2_screen_frame();
 		break;
 	}
 	case kOP2FBGetID:
@@ -3680,7 +3885,13 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 				PE_parse_boot_argn("op2fb_keepon", &sKeepOn, sizeof(sKeepOn));
 			}
 			op2_fb_ios_off = off;   /* what iOS believes, even while op2fb_keepon keeps the panel lit */
+			if (!off) {
+				op2_screen_on();
+			}
 			if (sKeepOn != 0 && off) {
+				if (op2_screen_off()) {
+					break;   /* the user's Power key or the idle timer: stay dark, no wake */
+				}
 				IOLog("OP2 FB: userland display sleep requested (op2fb_keepon active, panel stays on)\n");
 				op2_fb_nosleep_arm();
 				break;

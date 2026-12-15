@@ -39,6 +39,7 @@
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" void op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw);
 extern "C" void op2_home_button_post(uint32_t down);
+extern "C" void op2_screen_user_input(void);    /* OP2Framebuffer: a real touch, the idle timer may turn the screen off */
 extern "C" bool op2_fb_is_power_off(void);
 extern "C" bool op2_fb_ios_asleep(void);   /* OP2Framebuffer: iOS asked for display sleep (op2fb_keepon keeps it lit) */
 extern "C" uint64_t op2_fb_get_last_kick(void);
@@ -753,6 +754,7 @@ OP2I2C::pollLoop(void)
 							if (homeNow) {
 								capWake = (op2_fb_is_power_off() || op2_fb_ios_asleep()) && unlockState == 0;
 								capPresses++;
+								op2_screen_user_input();
 							}
 							op2_home_button_post(homeNow ? 1 : 0);
 							IOLog("OP2I2C: cap Home %s (keys %02x, press #%u%s)\n", homeNow ? "DOWN" : "UP",
@@ -866,6 +868,7 @@ OP2I2C::pollLoop(void)
 			 * Home. Old code: any y>1820 was BOTH a tap and a Home press.
 			 */
 			if (down && !prevDown) {
+				op2_screen_user_input();
 				bool is_idle = op2_fb_is_power_off() || op2_fb_ios_asleep();
 				wokeByTap = false;
 				if (is_idle && unlockState == 0) {

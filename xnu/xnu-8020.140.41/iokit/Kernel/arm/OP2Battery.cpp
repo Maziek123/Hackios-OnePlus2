@@ -41,6 +41,8 @@ extern "C" int op2_temp_max;
 LCK_GRP_DECLARE(op2_spmi_lck_grp, "op2_spmi");
 LCK_MTX_DECLARE(op2_spmi_mtx, &op2_spmi_lck_grp);
 
+extern "C" void op2_light_start(void);   /* OP2Light.cpp: the notification light */
+extern "C" void op2_light_battery(uint32_t percent, bool external, bool charging, bool full);
 extern "C" void op2_spmi_lock(void);
 extern "C" void op2_spmi_unlock(void);
 
@@ -460,6 +462,7 @@ OP2Battery::publish(unsigned percent, unsigned mv, int ma, int temp_hundredths,
 	setCurrentCapacity(capacity);
 	setMaxCapacity(OP2_BATTERY_NOMINAL_MAH);
 	setExternalConnected(external);
+	op2_light_battery(percent, external, charging, full);
 	setExternalChargeCapable(capable);
 	setIsCharging(charging);
 	setAtWarnLevel(!external && percent <= 20);
@@ -776,6 +779,7 @@ OP2Battery::start(IOService *provider)
 
 	registerService();
 	IOLog("OP2Battery: registered battery power source successfully\n");
+	op2_light_start();
 	return true;
 }
 

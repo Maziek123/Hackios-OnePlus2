@@ -517,6 +517,104 @@ op2_homekey_start(void)
 	}
 }
 
+/*
+ * Power, Volume Up and Volume Down (2026-12-15). They sit on the PM8994 (SPMI slave 0), as TWRP's kernel shows: Power on
+ * the power-on block (0x800, "qpnp_kpdpwr_status"), Volume Down on its GPIO 2 and Volume Up on its GPIO 3 (both inputs with
+ * a pull-up, 0 while pressed). Only the real-time status bytes are read, nothing is written. iOS gets them on the Consumer
+ * page as the Home key: Power 0x30, Volume Up 0xe9, Volume Down 0xea. A change counts after two equal samples. Presses
+ * before the button service is published are ignored. Boot-arg op2keys=0: off.
+ */
+extern "C" bool op2_spmi_read(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);   /* OP2Battery.cpp */
+extern "C" void op2_screen_power_key(void);   /* OP2Framebuffer.cpp: this press may turn the screen off */
+extern "C" void op2_screen_user_input(void);
+
+static const struct {
+	const char *name;
+	uint16_t status;     /* interrupt real-time status, bit 0 = the line */
+	uint8_t pressed;     /* bit 0 while pressed */
+	uint32_t usage;
+} op2_keys[] = {
+	{ "Power", 0x0810, 1, 0x30 },
+	{ "Volume Down", 0xc110, 0, 0xea },
+	{ "Volume Up", 0xc210, 0, 0xe9 },
+};
+#define OP2_KEYS (sizeof(op2_keys) / sizeof(op2_keys[0]))
+
+static void op2_keys_thread(void *param, wait_result_t wr) __attribute__((noreturn));
+
+static void
+op2_keys_thread(__unused void *param, __unused wait_result_t wr)
+{
+	bool last[OP2_KEYS] = {}, down[OP2_KEYS] = {}, sent[OP2_KEYS] = {};
+	uint32_t presses = 0, fails = 0;
+	uint8_t v = 0, cfg2[7] = {}, cfg3[7] = {};
+
+	while (!op2_spmi_read(0, op2_keys[0].status, &v, 1)) {   /* until OP2Battery has mapped the bus */
+		IOSleep(500);
+	}
+	/* a key that reads "pressed" now is a wrong setup or a stuck key: it counts once it has been released */
+	bool usable[OP2_KEYS] = {};
+	op2_spmi_read(0, 0xc140, cfg2, 7);
+	op2_spmi_read(0, 0xc240, cfg3, 7);
+	IOLog("OP2 KEYS: polling Power and Volume every 25 ms; GPIO 2 mode %02x pull %02x en %02x, GPIO 3 mode %02x pull %02x "
+	    "en %02x\n", cfg2[0], cfg2[2], cfg2[6], cfg3[0], cfg3[2], cfg3[6]);
+	for (;;) {
+		IOSleep(25);
+		for (uint32_t i = 0; i < OP2_KEYS; i++) {
+			if (!op2_spmi_read(0, op2_keys[i].status, &v, 1)) {
+				if (++fails <= 5) {
+					IOLog("OP2 KEYS: %s: status read failed (#%u)\n", op2_keys[i].name, fails);
+				}
+				continue;
+			}
+			bool now = (v & 1) == op2_keys[i].pressed;
+			bool stable = now == last[i];
+			last[i] = now;
+			if (!stable) {
+				continue;
+			}
+			if (!usable[i]) {
+				usable[i] = !now;
+				continue;
+			}
+			if (now == down[i]) {
+				continue;
+			}
+			down[i] = now;
+			if (now) {
+				presses++;
+				sent[i] = op2_buttons_published();
+			}
+			if (presses <= 100 || (presses % 50) == 0) {
+				IOLog("OP2 KEYS: %s %s (press #%u)%s\n", op2_keys[i].name, now ? "DOWN" : "UP", presses,
+				    sent[i] ? "" : ", ignored: the button service is not up yet");
+			}
+			if (sent[i]) {
+				op2_screen_user_input();
+				if (now && op2_keys[i].usage == 0x30) {
+					op2_screen_power_key();
+				}
+				op2_button_post(op2_keys[i].usage, now ? 1 : 0);
+			}
+		}
+	}
+}
+
+static void
+op2_keys_start(void)
+{
+	int on = 1;
+	thread_t th;
+	PE_parse_boot_argn("op2keys", &on, sizeof(on));
+	if (!on) {
+		IOLog("OP2 KEYS: off (op2keys=0)\n");
+		return;
+	}
+	if (kernel_thread_start(op2_keys_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	}
+}
+
 bool
 OP2Buttons::start(IOService *provider)
 {
@@ -591,6 +689,7 @@ OP2Buttons::start(IOService *provider)
 	fSenderID = getRegistryEntryID();
 	gOP2Buttons = this;
 	op2_homekey_start();
+	op2_keys_start();
 	/*
 	 * iOS 15 (2026-12-04): registered only when the first Home press is needed (op2_home_button_post). Visible from
 	 * boot, it sent SpringBoard into CoreMedia, where it waited on the crash-looping mediaserverd and the UI never
