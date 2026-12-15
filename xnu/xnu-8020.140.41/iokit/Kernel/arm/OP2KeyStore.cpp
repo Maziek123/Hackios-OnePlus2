@@ -148,6 +148,63 @@ op2_aks_struct_out_size(IOExternalMethodArguments *args)
 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
 }
 
+/*
+ * Wrap and unwrap (2026-12-15). securityd has each keychain item's key wrapped here before it stores it, and unwrapped to
+ * read the item again: in {keybag, class} + key, out {class} + key and 8 more bytes; unwrap the other way round. Both used
+ * to answer "done" without giving a key back: the keychain held six all-zero class keys, and no saved password could be
+ * read again (Settings asked for the Wi-Fi password at every boot).
+ * This only puts a mark in front and masks the key with a constant. It is NOT protection: the real chip's secret does not
+ * exist here, the phone has no passcode, and whoever reads the disk can undo it.
+ * A blob without the mark (the old zeros) answers kIOReturnError. securityd takes that as "can never be decrypted"
+ * (errSecDecode): it makes new class keys and drops the unreadable items.
+ */
+#define OP2_AKS_WRAP_EXTRA    8
+#define OP2_AKS_KEY_MAX       128
+static const uint8_t op2_aks_mark[OP2_AKS_WRAP_EXTRA] = { 'O', 'P', '2', 'W', 'R', 'A', 'P', '1' };
+
+static void
+op2_aks_mask(uint8_t *p, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++) {
+		p[i] ^= (uint8_t)(0xa5 + 29 * i);
+	}
+}
+
+static IOReturn
+op2_aks_wrap(IOExternalMethodArguments *args, bool wrap)
+{
+	uint8_t buf[OP2_AKS_KEY_MAX + OP2_AKS_WRAP_EXTRA];
+	uint32_t n = args->structureInputSize;
+	IOReturn ret;
+
+	if (args->structureInput == NULL || args->scalarInputCount < 2) {
+		return kIOReturnBadArgument;
+	}
+	if (wrap) {
+		if (n == 0 || n > OP2_AKS_KEY_MAX || args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		memcpy(buf, op2_aks_mark, OP2_AKS_WRAP_EXTRA);
+		memcpy(buf + OP2_AKS_WRAP_EXTRA, args->structureInput, n);
+		op2_aks_mask(buf + OP2_AKS_WRAP_EXTRA, n);
+		ret = op2_aks_struct_out(args, buf, n + OP2_AKS_WRAP_EXTRA);
+		args->scalarOutput[0] = args->scalarInput[1];   /* the class used: the one asked for */
+		args->scalarOutputCount = 1;
+	} else {
+		if (n <= OP2_AKS_WRAP_EXTRA || n > sizeof(buf) ||
+		    memcmp(args->structureInput, op2_aks_mark, OP2_AKS_WRAP_EXTRA) != 0) {
+			return kIOReturnError;
+		}
+		n -= OP2_AKS_WRAP_EXTRA;
+		memcpy(buf, (const uint8_t *)args->structureInput + OP2_AKS_WRAP_EXTRA, n);
+		op2_aks_mask(buf, n);
+		ret = op2_aks_struct_out(args, buf, n);
+		args->scalarOutputCount = 0;
+	}
+	bzero(buf, sizeof(buf));
+	return ret;
+}
+
 IOReturn
 AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
@@ -194,6 +251,10 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case 35: /* kAKSGetExtendedDeviceState */
 		args->scalarOutputCount = 0;
 		ret = op2_aks_device_state(args);
+		break;
+	case kAKSWrapKey:
+	case kAKSUnwrapKey:
+		ret = op2_aks_wrap(args, selector == kAKSWrapKey);
 		break;
 	case 34:
 		if (out_scalars >= 1) {
