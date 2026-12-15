@@ -1382,9 +1382,9 @@ op2_backlight_setup(void)
  * {min 0, max 4095, value}, and setProperties mapping value linearly to the WLED level between a floor and a ceiling
  * (boot-args op2blmin, default 200, never below 32: the screen must never go black, the buttons cannot bring it back;
  * op2blmax, default 4095). FadePeriod is ignored (the level changes at once).
- * Boot-arg op2blios: 0 = no service (as before); 1 (default) = service published, iOS's values logged and mapped, the
- * WLED NOT written; 2 = also write the WLED4 brightness registers (op2_bl_write_wled4_locked; new register writes, the
- * user's OK first). The first 16 changes are logged ("OP2 BL: iOS ..."), then every 100th.
+ * Boot-arg op2blios: 0 = no service (as before); 1 = service published, iOS's values logged and mapped, the WLED NOT
+ * written; 2 (default) = also write the WLED4 brightness registers (op2_bl_write_wled4_locked; the panel visibly
+ * follows the slider, user-confirmed 2026-12-15). The first 16 changes are logged ("OP2 BL: iOS ..."), then every 100th.
  */
 #define OP2_BL_IOS_MAX 4095u
 
@@ -1542,7 +1542,7 @@ AppleARMBacklight::setProperties(OSObject *properties)
 static void
 op2_backlight_publish(IOService *parent)
 {
-	uint32_t on = 1;
+	uint32_t on = 2;
 	PE_parse_boot_argn("op2blios", &on, sizeof(on));
 	if (on == 0) {
 		IOLog("OP2 BL: iOS brightness path off (op2blios=0)\n");
