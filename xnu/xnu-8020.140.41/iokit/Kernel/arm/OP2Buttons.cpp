@@ -144,6 +144,7 @@ public:
 	IOSharedDataQueue *getQueue(void) const { return fQueue; }
 	bool hasNotificationPort(void) const { return fHasNotificationPort; }
 	void setHasNotificationPort(bool v) { fHasNotificationPort = v; }
+	void connect(mach_port_t port);
 	void key(uint32_t usage, uint32_t down);
 };
 
@@ -190,6 +191,7 @@ public:
 OSDefineMetaClassAndStructors(OP2ButtonsUserClient, IOUserClient);
 
 extern "C" void op2_home_button_post(uint32_t down);
+extern "C" uint64_t op2_kernel_secs(void);   /* pexpert: since the kernel's start, without the boot menu's time */
 extern "C" void op2_ui_activity(int press);   /* OP2Framebuffer.cpp */
 
 /* A Home press (down + up) 3 s after the service was first published, once backboardd has connected to it */
@@ -232,7 +234,7 @@ op2_buttons_late_press(__unused thread_call_param_t a, __unused thread_call_para
 	}
 	uint32_t usage = op2_buttons_late_usage;
 	if (!gOP2Buttons->fPublished) {   /* a press queued before the UI was up: publish now, the press 3 s later */
-		uint64_t now_s = mach_absolute_time() / 19200000ULL;
+		uint64_t now_s = op2_kernel_secs();
 		bool ui = op2_buttons_ui_ready();
 		if (!ui && now_s < 150) {
 			/* 2026-12-08: not yet; look again in 0.5 s (publishes when the UI draws, at 150 s at the latest) */
@@ -325,7 +327,7 @@ op2_button_post(uint32_t usage, uint32_t down)
 		 * the service is published at once instead of waiting for 150 s: with cpus=3 the user pressed Home from 123 s
 		 * and every press but the first was dropped until 150 s. 150 s stays the latest.
 		 */
-		uint64_t now_s = mach_absolute_time() / 19200000ULL;
+		uint64_t now_s = op2_kernel_secs();
 		uint32_t delay_ms = 3000;
 		if (now_s < 150 && !op2_buttons_ui_ready()) {
 			/*
@@ -409,6 +411,7 @@ static void op2_homekey_thread(void *param, wait_result_t wr) __attribute__((nor
 static void
 op2_homekey_thread(__unused void *param, __unused wait_result_t wr)
 {
+	thread_set_thread_name(current_thread(), "op2.homekey");
 	/* the level at start is "not pressed" (a high idle level read as a press published the service before the UI
 	 * was up, 2026-12-04); a change counts after two equal samples (40 ms) */
 	uint32_t idle = op2_hk_rd(OP2_HK_INOUT(90)) & 1, last = idle;
@@ -545,6 +548,7 @@ static void op2_keys_thread(void *param, wait_result_t wr) __attribute__((noretu
 static void
 op2_keys_thread(__unused void *param, __unused wait_result_t wr)
 {
+	thread_set_thread_name(current_thread(), "op2.keys");
 	bool last[OP2_KEYS] = {}, down[OP2_KEYS] = {}, sent[OP2_KEYS] = {};
 	uint32_t presses = 0, fails = 0;
 	uint8_t v = 0, cfg2[7] = {}, cfg3[7] = {};
@@ -558,8 +562,24 @@ op2_keys_thread(__unused void *param, __unused wait_result_t wr)
 	op2_spmi_read(0, 0xc240, cfg3, 7);
 	IOLog("OP2 KEYS: polling Power and Volume every 25 ms; GPIO 2 mode %02x pull %02x en %02x, GPIO 3 mode %02x pull %02x "
 	    "en %02x\n", cfg2[0], cfg2[2], cfg2[6], cfg3[0], cfg3[2], cfg3[6]);
+	uint32_t upTicks = 0;
 	for (;;) {
 		IOSleep(25);
+		/*
+		 * 2026-12-16: after a power-off by the user iOS starts on the home screen, and the automatic Home press that
+		 * used to publish the service never comes: Volume and Power were dead until the user pressed Home (182 s in
+		 * the 19:18 boot). So publish it without a press once iOS has been drawing for 10 s more.
+		 */
+		if (upTicks != ~0U && gOP2Buttons != NULL) {
+			if (gOP2Buttons->fPublished) {
+				upTicks = ~0U;
+			} else if (op2_buttons_ui_ready() && !op2_buttons_late_wait && ++upTicks >= 400) {
+				upTicks = ~0U;
+				gOP2Buttons->fPublished = true;
+				gOP2Buttons->registerService();
+				IOLog("OP2 Buttons: published at %llu s, iOS is up and no Home press came\n", op2_kernel_secs());
+			}
+		}
 		for (uint32_t i = 0; i < OP2_KEYS; i++) {
 			if (!op2_spmi_read(0, op2_keys[i].status, &v, 1)) {
 				if (++fails <= 5) {
@@ -779,6 +799,23 @@ OP2Buttons::key(uint32_t usage, uint32_t down)
 	}
 }
 
+/* a reader connects: start with an empty queue, or no later key is announced (OP2Digitizer::connect has the story) */
+void
+OP2Buttons::connect(mach_port_t port)
+{
+	uint32_t old = 0;
+	IOLockLock(fLock);
+	while (fQueue->dequeue(NULL, NULL)) {
+		old++;
+	}
+	fQueue->setNotificationPort(port);
+	fHasNotificationPort = true;
+	IOLockUnlock(fLock);
+	if (old != 0) {
+		IOLog("OP2 Buttons: %u key records from before backboardd connected thrown away\n", old);
+	}
+}
+
 void
 OP2Buttons::drainCheck(void)
 {
@@ -883,8 +920,7 @@ OP2ButtonsUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io
 		proc_selfname(name, sizeof(name));
 		if (fIsBackboardd) {
 			IOLog("OP2 Buttons: backboardd set notification port %p (refCon %llu)\n", (void *)port, refCon);
-			fOwner->setHasNotificationPort(true);
-			fOwner->getQueue()->setNotificationPort(port);
+			fOwner->connect(port);
 		} else {
 			if (fPrivate != NULL) {
 				fPrivate->setNotificationPort(port);   /* its own empty queue: never backboardd's events */

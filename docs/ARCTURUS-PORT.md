@@ -97,6 +97,47 @@ about 90 % of the time in Effects. The GPU is only about half busy.
 - So each frame must get shorter first. Part of it is the render thread waiting for the GPU after each frame: 2 to 3 ms.
 - So it is off by default again. `op2tick60=1` turns it on.
 
+### What limits Flappy Bird (2026-12-16, from the 20:12 and 20:25 logs)
+
+- **The slow sink from 57 to 31 fps is the game's own bug.** After Game Over `pipeSpawner` (GameScene.swift) keeps adding an
+  invisible pipe every second, and nothing removes them while `moving.speed` is 0. A new round brings 57 fps back. CPU clock
+  and GPU time per job stay the same meanwhile. Judge fps during play, not on the Game Over screen.
+- **Each frame costs about 14 ms of GPU time**: two game jobs of about 6 ms and one of backboardd's, 1.8 ms. By the code
+  a colour clear is a job of its own, so the second game job is probably the full-screen clear.
+- **The GPU runs at 300 MHz** (`gpu_khz`, default 300000; 305 measured) with VDD_GFX voted to corner 2. Android's steps for
+  this chip (kgsl, read in TWRP): 180, 305, 390, 450, 510, 630 MHz.
+- **We never ask for memory speed.** Android pairs each GPU step with a memory clock (msm8994-v2.dtsi, `bus-freq`; v2.1
+  changes only the top step): 180 -> 300 MHz, 305 -> 460, 390 -> 691, 450 -> 777, 510 -> 1036, 630 -> 1296. The RPM
+  resource is `clk2` id 0 (bimc); `clk1` id 1 is snoc. What ours runs at under iOS is not measured. TWRP idle: 648 MHz.
+- **Not known:** whether the RPM raises VDD_GFX by itself for a faster GPU clock. Android's clock driver has no
+  voltage table for it, which suggests so.
+- **Tested: `gpu_khz=390000`** (20:45 boot, saved boot setting). Accepted, 390 MHz measured, no hang, peak 65 C. GPU time
+  per frame 12.2 -> 10.9 ms: 11 % less, where a job limited by the GPU clock alone would lose 22 %. So about half of the
+  time is waiting for memory. fps did not rise (median 50, max 57): the GPU is not the only limit.
+- **Tested: `op2ddr=1036`** (20:52 boot, kernel `ddr`, GPU still 390 MHz). The RPM accepted the memory clock; GPU time per
+  frame 10.8 ms against 10.9: no gain. So the memory clock is not the limit, or it was already high enough (not
+  measured). What the half of the time is that does not follow the GPU clock is open. Default stays off.
+- **The GPU alone does not explain the fps:** game + backboardd need about 12.5 ms, a 60 Hz frame has 16.7. The tick
+  (`OP2 FB TICK`) came 17.54 ms apart, which caps us at 57, and a frame that misses one waits for the next.
+- **Tested: `op2tick60=1`**, GPU 390 MHz (20:58 boot). Ticks 16.67 ms apart as meant. Same measure for all four runs, median fps
+  during play (without the Game Over screen) and GPU jobs out of 512 that touch the page being shown:
+
+  | Boot | Setting | fps | GPU ms per game frame | Overlap | Peak |
+  |---|---|---|---|---|---|
+  | 20:25 | 300 MHz | 53.0 | 12.2 | 2 | 67 C (8 min) |
+  | 20:45 | 390 MHz | 51.2 | 10.9 | 7 | 65 C (4 min) |
+  | 20:52 | 390 MHz, `op2ddr=1036` | 51.8 | 10.8 | 9 | 65 C (3 min) |
+  | 20:58 | 390 MHz, `op2tick60=1` | 53.8 | 10.7 | 11 | 64 C (2.5 min) |
+
+  One short run each, different play: 53.8 against 53.0 is no proven gain. **The GPU is not what limits the game's fps.** The
+  overlap grows with the faster GPU, which may make the black band worse. Next: log where a missed frame loses its time
+  (tick, game, GPU, backboardd, transfer) instead of trying more settings.
+- **What helped: fewer wake-ups** (21:08 boot, kernel `wake1`, same GPU and tick settings): 56.5 fps in play (53.8 before),
+  59.5 on a quiet game screen, up to 60.1. One run. See "Heat" in HANDOVER-IOS15.md.
+- The game's own counter can show 60.0 right after a pause (user, 20:52 boot). Trust `fps=` in the log.
+- **Black lines:** in remote screenshots they are rows lost on USB. On the panel: the GPU still sometimes draws into the
+  page being shown (40 of 96 TEARDIAG lines in the 20:25 boot are not zero), so the old band may still be there.
+
 ### Remote control over the cable (2026-12-14)
 
 - Kernel boot argument `op2remote=1` (off by default), code in `bsd/dev/op2_usb.c`.
@@ -532,3 +573,322 @@ The long version, with every measurement as it was written down:
 ```bash
 git show 63d4019:docs/ARCTURUS-PORT.md
 ```
+
+## Colour clears inside the pass's job (17 December 2026, on the phone since 16:54)
+
+- **Why:** `clear_render_target` (Gallium's blitter) sets a framebuffer of its own, so every colour clear was a GPU job of its own:
+  Flappy Bird made 602 jobs for 301 frames, all ended by "write" (`jobs` line, 16 December 22:08 boot). Two jobs of about 4.9 ms a frame.
+- **Change** (`op2mtl.c`, `pass_begin`): with one colour attachment and no integer format, `pipe->clear` draws the clear as the first
+  rectangle of the pass's job, as the depth clear already did. Everything else goes the old way. `OP2MTL_CLEARJOB=1`: the old way always.
+  The `jobs` line ends with `clears A+B`: inside the pass, as jobs of their own.
+- **Result (16:52 boot, swapped in over SSH without a reboot, GPU 390 MHz):** `cleartest`: 112 of 112 `pixels` lines the same; full-screen clear
+  plus draw 7.7 to 8.0 ms the old way, 2.7 and 3.5 ms the new way (one round of three 8.6). Flappy Bird's title screen: GPU busy **70 % -> 40 %**,
+  600 -> 300 jobs in 5 s, commit + wait 10.0 -> 5.9 ms on average, 60 fps. In play (short stretches) 281 to 295 frames per 5 s.
+- **Heat not measured:** the title screen ran for about 45 s only, after a cool start. backboardd's own clears still are jobs of their own
+  (`clears 0+232`): not the plain case, reason not looked up.
+- **SystemCheck's Metal tab, 98 tests:** none worse than on 9 and 14 December. `metal.mps` (matrix product) hangs the GPU for 2 s each run, as on
+  9 December; the kernel restarts it. SystemCheck aborted twice (also 9 December), noted at mps.histogram and metal.api.
+- **Test:** `userland/op2mtl/cleartest.c` (`out/cleartest/`), offscreen, run with and without `OP2MTL_CLEARJOB`: the `pixels` lines must be the
+  same. 7 formats, 4 sizes, with draws, a second pass and depth; then the time of a full-screen clear with a draw on top.
+- **How it was tried over SSH:** test first from `/private/var/tmp`; only if it passes replace `/usr/local/lib/op2mtl.dylib` and restart backboardd.
+  The old file: `out/cleartest/op2mtl-old.dylib`, also in `kernel-backup/clear-in-pass-20261217/pre` (without the padding).
+
+## Frames run ahead of the GPU (17 December 2026, tested on the phone, NOT installed)
+
+- **Off by default** since it fails `waittest` on the phone (`op2nowait=1` turns it on).
+- **Why:** every commit waited for the GPU, so a game's frame cost its CPU time plus its GPU time.
+- **Change** (`OP2Metal.m`, comment RUNNING AHEAD): a command buffer that presents its own drawable is not waited for. A serial
+  completion queue waits for its fence, presents, then runs the handlers in commit order. One frame ahead at most (`op2nowait=2`: two).
+  Uploads, read-back and blits by the CPU first wait for committed work (`gpuDrain`).
+- **Still waits:** a buffer that presents nothing or wrote another shared surface too, `presentsWithTransaction`, backboardd and SpringBoard.
+- **The old way again:** `op2nowait=0`, `OP2METAL_WAIT=1` in the environment, or a file `/usr/local/lib/op2metal.wait` when the app starts.
+- **Review fix:** `waitUntilCompleted` came back before the buffer's handlers had run. It now waits for them, one second at most.
+  Textures named as resolve targets count as written.
+- **Test:** `bash tools/waittest.sh host` (real `OP2Metal.m`, pretend GPU, then the thread checker): old way, one and two ahead give the same
+  `result` lines, no races; a driver that never waits fails 207 checks. `phone` builds `out/waittest/`.
+- **Open:** real fps and heat; whether QuartzCore takes `present` from another thread; `enqueue` order is still not kept (buffers run in
+  commit order; Flutter relies on it).
+
+## Six more Metal fixes (17 December 2026, on the phone since 17:53)
+
+In the tree on top of the change above; originals in `kernel-backup/metal-fixes-20261217/pre`, files for the phone in `out/metal-fixes/`.
+1. Colour clears inside the pass's job also with several attachments (backboardd's passes have two).
+2. Compute shaders that use register r24 or higher get the small thread size (`fd4-compute-threadsize.patch`): the likely cause of the
+   `metal.mps` hang. A dispatch that needs private memory is skipped with a log line.
+3. Encoder calls that were missing: indirect draws and dispatch, base vertex and instance, blend colour, the array setters (Maps uses some).
+4. ETC2 and EAC textures.
+5. Multisampled passes are drawn with one sample (jagged edges; before, nothing was drawn).
+6. A nil argument encoder no longer aborts (cause guessed).
+
+A seventh (optional buffer arrays) changes the shader cache id, so every shader would be compiled again: kept for later.
+The shader cache id is unchanged by these six.
+
+## A finished job was not all in memory (17 December 2026, OPEN: the flush below did not cure it)
+
+- **Found** by `waittest` on the phone (17:30 boot): with frames running ahead, 3 of 18 runs failed, all while the screen was busy or just had been;
+  waiting at every commit passed 12 of 12. In the run that measured it, 1 of 8 points of a finished frame kept the old picture for 37 ms.
+- **Likely cause:** Linux ends every a4xx job with `CACHE_FLUSH_TS`. Our kernel writes the fence with a plain `CP_MEM_WRITE` once the GPU is idle
+  (`emitFence`), and freedreno's fd4 adds no flush at the end of a sysmem job. The last pixels can stay in the colour cache.
+- **May also be the black lines on the panel:** the display reads memory, not that cache. Unproven; the old way has the same gap.
+- **Fix** (`tools/mesa-op2/fd4-sysmem-end-flush.patch`): HLSQ_FLUSH, CACHE_FLUSH and a wait at the end of each drawing job, as
+  `fd4_texture_barrier` does already. `OP2MTL_NOENDFLUSH=1`: the old way. No kernel change.
+- **Next test:** `waittest` now looks at 4080 points of every frame. `out/waittest/OP2Metal-try` loads `op2mtl-try.dylib` from the test folder,
+  so nothing is installed first: run it with and without `OP2MTL_NOENDFLUSH`, with and without `OP2METAL_WAIT`, while a video plays.
+
+**Result (17:48 boot):** with the flush 3 of 10 runs with frames ahead still failed, without it 3 of 4; waiting at every commit 6 of 6 passed. Stale
+spots: 1 to 95 of 4080 points, scattered, with the picture that surface held before. So the colour cache is not the whole story, or this
+flush does not empty it. Not looked at yet: how long they stay wrong with the flush, and whether the CPU's or the GPU's side is stale.
+The gain would be small for Flappy Bird: its commits take 4 ms, and it already runs at 58 to 60 fps.
+
+## The GPU draws into the page the panel is being sent (17 December 2026, measured)
+
+- `TEARPROOF` (log only, `OP2GPU.cpp`, `OP2Framebuffer.cpp`), 17:48 boot: 213 of 503 jobs that draw into the page last sent overlapped its transfer, by
+  the GPU's own clock; in the first two groups 760 and 691 rows of the 1920 went out meanwhile on average. Mostly while the interface
+  starts and during transitions; none in most groups of steady play.
+- A pass that begins with a clear makes the page black first, so the panel can show black or old strips. **The best explanation so far for
+  the black lines;** that the eye sees them there is not proven.
+- Why it happens: CoreAnimation polls SwapWait, and a poll is answered "free" while the page is still being sent. Answering "busy"
+  froze the welcome screen on 4 December.
+- **Fix, works** (18:01 boot, snapshot `hold1`: **0 of 953** jobs during a transfer, 284 waited, 24 ms at most, Flappy Bird still 60 fps; `op2hold=0`: off): such a job waits in the kernel (`gemSubmit`) until the page's rows are out,
+  32 ms at most. Up to about 29 ms when it comes right after the kick, since the transfer starts at the next refresh. Line `OP2 GPU HOLD`: how
+  many jobs waited and how long; with it `TEARPROOF` should count close to 0 jobs during a transfer. Its timing logic passed a simulation on the Mac.
+- **The user still sees black lines**, so this was not their cause (see "Black lines: what they are not"). And SpringBoard froze once (next section).
+- **Not covered:** a page presented but not yet being sent, when CoreAnimation draws into it again.
+
+## Results of the same boot
+
+- Six Metal fixes: `cleartest` (now also two colour attachments) 148 of 148 `pixels` lines the same, clear + draw 7.6 -> 2.5 ms. The map in iOS's
+  location question is drawn. `metal.mps` not run.
+- Flappy Bird's title screen: GPU busy 40 % -> 31-32 %, commit + wait 5.9 -> 4.1 ms. Fixes and clock gating came together: not separable.
+
+## SpringBoard froze once (17 December 2026, 18:01 boot, cause not known)
+
+- On the App Library page at about 130-138 s the picture stood still, the status bar's clock too. The 240 s snapshot: SpringBoard's main thread waits on
+  a pthread condition variable, in all other boots on its message port. backboardd went on presenting the same two pages and drew nothing.
+- `killall -11 SpringBoard` over SSH (our `killall` takes numbers only) brought it back in about 15 s; no crash report was written.
+- Just before, remote swipes and a tap arrived during the user's own finger swipes. Both go through the same single finger, so iOS
+  got a mixed-up touch. Not proven to be the cause. Rule until then: no remote touches while somebody uses the screen.
+- Not ruled out: the new waiting (`op2hold=0` to compare). If it comes back: the main thread's stack is needed, PSNAP prints none for it.
+- **18:25 to 19:28, seven boots:** remote swipes to the App Library in all but one or two (seen on a screenshot in three), hold on, nobody else touching: no freeze. Speaks for the mixed-up touch.
+- `python3 tools/op2remote.py send 'stack SpringBoard'` now prints the stacks of its waiting threads (`OP2 TSTACK`), also with three CPUs: use it
+  before restarting it, if it freezes again.
+
+## Black lines: what they are not (17 December 2026, evening)
+
+The user sees them on the glass, also with the hold. Checked with new remote commands, kernel `watch4`:
+
+| Question | How | Answer |
+|---|---|---|
+| Does a transfer start before the last one is over? | ping-pong 0 "done" bit (0xfd901014, bit 8) at each kick | 0 of 36,711 |
+| DSI FIFO errors, error reports from the panel, PHY errors? | DSI + 0x0c, 0x68, 0xb4 at each kick | 0 |
+| Does the display chip read the page right? | `lines N [1]`: same page sent N times, layer mixer checksum (LM0 + 0x380/0x384) | 420 sends, always the same, also with two threads copying memory |
+| Does the page change in memory while it is sent? | `watch SECS`: part of a page copied before and after its rows leave | 0 changes in over 1,900 checks (swipes, App Library, Flappy Bird, Effects, the video test) |
+| Thin black bars in the picture itself? | same copies, horizontal and vertical, 48 pixels or longer, up to 24 wide | none, but for the 24-pixel gaps between the tiles in Effects, which belong there |
+
+- So memory, display chip and link are right whenever they were checked. **Left:** the panel itself (or its settings), something shorter than 48 pixels,
+  or an app not looked at. Needed from the user: where, when, and a photo or slow-motion video; and whether TWRP shows them too.
+- **The user: only when something moves.** `watch1` to `watch4` never checked the top quarter at 60 fps (too late there) and looked for pure black only.
+  `watch5` (19:39 boot) covers all eight parts and dark seams of 1 to 4 pixels: 169 checks while swiping, no black bar; the 4 "dark rows" are the line
+  art of the Translate icon. But swiping ran at only about 19 fps with that watch on (it needs a lot of CPU), so 60 fps movement is still not proven clean.
+- **Seen by camera (19:54 boot, Settings, `logs/cam/settings-20261217.mov`):** while the list scrolls, in either direction, the row cut off by the
+  bottom edge of the screen is black for some refreshes; the black ends exactly at the row's border. Nothing like it in Flappy Bird. `watch` could
+  not find it: it wants a lit picture under the bar. So it is in what is drawn (or not drawn), not in the panel or the link.
+- **A cause found (20:07 boot, kernel `film1`):** `film SECS`, then `filmsend`, keeps every page sent to the panel, 270 x 240, in `logs/film/`. Closing
+  Settings: one page has the Home Screen icons over Settings' old picture, the wallpaper is missing; the next page is right. In the same seconds
+  OP2Metal logged `G pass skipped: another thread held the GPU pass lock for 100 ms` (backboardd): the whole render pass was thrown away. The
+  message is in 33 logs from 14 to 17 December, 2 to 4 skips a boot.
+- **Fix, on the phone since 17 December 20:26** (`out/deploy-20261217-passlock/`, sha256 37d6ee6a...; the one before: `/private/var/tmp/op2/OP2Metal-32`):
+  `passLock()` waits up to 3 s in backboardd, still 100 ms elsewhere (WebKit's deadlock of 17 November), and logs waits over 20 ms with what held the
+  lock. First boot: three apps closed, 0 skips, the one filmed closing is whole. Skips were rare (2 to 4 a boot), so one boot proves little.
+- **Open: the black bottom row in Settings.** Camera and film at the same time (20:28): the camera sees a dark band at the bottom, all 124 filmed pages
+  are whole. But `film` copies a page 1 to 2 ms after the kick, and the panel reads its bottom rows about 12 ms later.
+- For the next boot (kernel `film2`, NOT tried yet): `film SECS 1` copies 30 rows at a time when the panel reads them.
+- Rows lost on the cable were black in the first films: black bars in `logs/film/20261217-20*` do not count. Fixed in `tools/op2remote.py`: pages are
+  decoded after the transfer, a lost row is magenta.
+- The panel's on-command sets its TE signal at line 1280 (DCS 0x44), so a transfer starts there and never meets the line being shown: no tearing by design.
+- **Old error:** the XFER probe read 0xfd900114. The MDP's registers start at 0xfd901000 (device tree `qcom,mdss-mdp-reg-offset`).
+- LK gives the pipe one 8 KB line buffer block (24-bit splash); Android gives it two. `mdp smp 1` (four blocks, live) and `mdp qos 1` (Android's
+  memory priorities) changed nothing in the checksums; both off.
+- The first `watch` kernels (`watch1` to `watch3`) were too slow and reported changes that were not: ignore their "changed" lines.
+
+## App Library background: fixed (17 December 2026)
+
+- It was black at rest. SpringBoard asks for a picture of all its windows (`+[UIWindow createIOSurfaceWithContextIds:count:frame:]`) in a surface
+  with 1080 x 4 = 4320 bytes a row. QuartzCore asks our Metal device for `iosurfaceTextureAlignmentBytes` and drops surfaces that do
+  not fit (`CA::WindowServer::IOSurface::check_alignment`). We said 64; 4320 is a multiple of 32.
+- Now 32 (`OP2Metal.m`, `deviceIOSurfaceAlignment`); op2mtl already took such rows (`odd_row`). On the phone since 19:23, seen right there and after a
+  cold start. Driver: `out/deploy-20261217-align32` (ee91f87e), the one before: `/private/var/tmp/op2/OP2Metal-six` (0246ad62).
+- The grey wallpaper previews in Settings are something else: Settings asks for a surface of 0 x 0.
+
+## metal.mps no longer hangs (17 December 2026)
+
+- SystemCheck's 98 Metal tests: 39 pass, 52 fail, 2 crashed at an earlier launch, 7.1 s, no GPU restart (9 December: 31 pass). `metal.mps` used to hang the GPU;
+  it now finishes, but 250 of 256 values are wrong. Most other failures are one thing: no shader compiler on the phone.
+
+## Shaders as source: the phone's own compiler (17 December 2026)
+
+- 28 of the 44 tests that failed in the 18:46 run had one cause: `newLibraryWithSource:` gave an error, "no shader compiler on this device".
+- iOS has one: `GPUCompiler.framework` (clang's Metal front end) and the `metal_stdlib` headers. On an iPhone `MTLCompilerService` runs it, but only with the
+  GPU's own compiler plug-in. It does not need that for source -> metallib. `userland/OP2Metal/op2_msl.c` calls it in the process itself:
+  `MTLGPUCompilerBuildFromSourceToBuffer(compiler, LLVM context, source, 0, 0, 0, options, &log, &buffer)`; from there a library goes the usual way (AIR, Mesa).
+- Options as Metal.framework makes them (`sourceArguments` in `OP2Metal.m`); macros go in front of the source as `#define` lines.
+- On the Mac (same library, macOS 13.6): all 27 sources in SystemCheck compile, 19 MB at most; of their 71 functions 63 translate for the Adreno 430.
+  Left for the translator: compare-exchange (`k_cas`), constant arrays (`k_const`), cube read and write (`k_cube_read`, `k_cube`),
+  `thread_index_in_quadgroup` (`k_more`), `k_clz`, `simd_product` (`k_simd`), a second threadgroup buffer (`k_tg_multi`).
+- `functionType` was wrong for every function (the file's number, not Metal's: vertex 0, fragment 1, kernel 2). Right now.
+- Test: `bash tools/waittest.sh host` now also runs `userland/OP2Metal/srctest.m`. Driver: `out/deploy-20261217-msl` (e0fcb87d...), NOT on the phone yet.
+- Still missing besides these: heaps, shared events, user clip distances, multisampling, PVRTC, stitched functions, order of enqueued command buffers,
+  right results in `metal.mps`; OpenGL ES has no driver at all.
+
+## The translator's gaps for SystemCheck's sources (17 December 2026)
+
+- `tools/mesa-op2/op2-air-metal-gaps.patch` (the AIR front end): of the 71 functions in SystemCheck's 27 sources, 70 translate for the A430 (63 before).
+  New: compare-exchange (the old value back into `expected`, as Apple's compiler expects; the Adreno's own `atomic.cmpxchg`); a cube's read and write
+  (the face is an argument of its own); clz, popcount and ctz of 8, 16 and 64 bits (clz through `ufind_msb`, as ir3 has no `uclz`); asinh, acosh,
+  atanh; hadd and rhadd; the quad group's positions; every SIMD and quad reduction and scan (product, and, or, xor, inclusive scans).
+- Not checked on the phone yet: the cube read becomes `isaml.3d`, which may not address a cube's faces; and a SIMD group here is 64 or 128 lanes, not 32.
+- Left: a second threadgroup buffer (`k_tg_multi`). Its offset is known only at dispatch, and `setThreadgroupMemoryLength:atIndex:` does nothing in
+  `OP2Metal.m` yet: the driver, op2mtl and the front end all need it.
+- `userland/OP2Metal/srctest.m` / `tools/waittest.sh host`; AIR of a function readable with the Mac's GPUCompiler libLLVM (a 10-line
+  `LLVMParseBitcodeInContext2` + `LLVMPrintModuleToString`; the scratch tool was `airdis.c`).
+
+### First run on the phone (17 December 23:15, kernel film1)
+
+- Installed: `out/deploy-20261217-airgaps` (op2mtl.dylib 5353b59b, OP2Metal e0fcb87d); the ones before are on the phone as
+  `/private/var/tmp/op2/op2mtl-before-gaps.dylib` (6291f79a) and `OP2Metal-before-msl` (37d6ee6a). Shader cache id new (2a01a3f9...): cold.
+- 30 sources compiled on the phone, none refused. SystemCheck Metal: 49 pass, 37 fail, 2 crashed, 4 skipped (18:46: 39 pass, 44 fail).
+  New passes: atomic.cmpxchg, bitcast.repack, depth.clamp, engine, engine.screen, engine.screen2, mrt.clear, pointer.loop, vertex.texture, mps.probe.
+- Crash, twice: SystemCheck in `fd_bo_map` <- `fd_ringbuffer_sp_grow` <- `fd4_emit_state` / `fd4_program_emit`, after GPU restarts (fence timeouts
+  after metal.msaa.stencil), in metal.setbytes.many. A ring that cannot grow is not checked for.
+- Wrong on the phone: cube.read and cube.write (`isaml.3d` / `stib.3d` do not address the faces as written), simd (nothing written: 0xeeeeeeee),
+  quad_shuffle_down (nan), const.array (ctz/popcount of a uchar 3, not 2), point.coord, dispatch.nonuniform(.grid), occlusion, msaa.*, lod.clamp,
+  restart (primitive restart), enqueue order, status times, parallel encoder, swizzle views, cvtexture, scenekit, mps.scale, features (stencil).
+
+### The crash fixed, MPS's constants (18 December 00:20, kernel film1)
+
+- SystemCheck's crash in `fd_ringbuffer_sp_grow` was the kernel's 2048 GEM buffers running out ("gemNew 16384 bytes refused:
+  all 2048 buffer slots in use"): `op2mtl_set_bytes` made a buffer of its own per call, and metal.setbytes.many makes 4096
+  calls in one pass. The bytes now go into the context's upload buffers (`u_upload_alloc`, 64-aligned, unmapped before use).
+- ctz/popcount/clz of an 8- or 16-bit value: masked to its width before the 32-bit operation (`air_widen`); ir3 widens a
+  uchar with a plain cov.u16u32 that keeps bits 8-15.
+- Every MPS function had arrived with "constants yes (0 kept)": MPS keeps MTLFunctionConstantValues as dictionary keys, and a
+  copy lost what the setter hooks had recorded. `copyWithZone:` and `reset` are now hooked too (Mac test: before 0 kept on a
+  copy and a key, now 2). The `newFunction` log line lists the values.
+- `air.normalize_function_constant_predicate.i8` (MPS writes the type) was not understood, so every predicate in MPS was
+  "unknown"; and a buffer behind a false predicate is now absent like a texture. mps.histogram's kernel was refused, MPS
+  asserted (MPSLibrary.mm:504) and SystemCheck went down. The refusal now names the predicate and its value.
+- Result: no crash. 54 pass, 39 fail, 4 skipped (23:15: 49 / 37 / 2 crashed). New passes: setbytes.many, const.array, api,
+  msaa.chain, msaa.chain.screen, msaa.vsout. mps.histogram runs (wrong bins). **mps.blur now fails** (middle 0.0279, want
+  0.0398): with its real constants MPS takes another path, which is translated wrong -- next to look at.
+- Deployed: `out/deploy-20261218-mpsfc2` (op2mtl 7e6149f4, OP2Metal 8d686a02); the ones before are on the phone as
+  `/private/var/tmp/op2/op2mtl-before-mpsfc.dylib` and `OP2Metal-before-mpsfc`.
+
+## The MPS blur (18 December, morning)
+
+The blur that failed after MPS's constants arrived (middle 0.0279, want 0.0398) runs F13H/F13V, MPS's Gaussian passes.
+Their function constant 0 is `kUseSoftwareLinearFilter`, and MPS now asked for 1 on the R32Float test image: the
+sampler is read at whole-pixel spots four times and mixed by hand. MPS does that when the device says it cannot filter
+32-bit floats (MPSCore keeps `supports32BitFloatFiltering` as bit 0x80 of the device flags that it passes as
+constant 127; ours was 0x408, so the inherited NO). On Apple's GPUs of that class the linear sampler then reads as
+nearest; the Adreno filters, so each tap was blurred again and moved half a pixel per pass. A rough model of that
+(sigma^2 4 -> 4.5, shifted 1 pixel in x and y) gives 0.028, the measured value. The Adreno 430 does filter 32-bit floats
+(freedreno sets texture_float_linear for a4xx), so OP2Metal now answers YES and MPS should take the one-read path
+that passed before.
+
+On the phone (06:31 boot, kernel film1, OP2Metal 59607600): MPS now passes 127=0x488 and asks F13H/F13V for 0=0.
+**56 pass, 37 fail, 0 crashed, 5 skipped** (was 54/39/0/5). New passes: mps.blur (middle 0.0390, sum 1.000) and
+mps.scale (bilinear halving and Lanczos, the same software filter). Nothing else changed; only the old kbd crash.
+
+## Eight agents on the GPU (18 December, afternoon)
+
+Read-only agents compared HackiOS's Arcturus translator with ours and looked at our own failures; fixes were checked
+here before use. Theirs turned out almost identical to ours where both handle something (we already apply all their
+Mesa patches), so most fixes are our own:
+- **Loop pointers** (found twice, from the matrix product and from the colour histogram): `resolve_pointer_phi` dropped
+  the back edge of a loop of more than one block (its latch was not yet marked live), so a stepped pointer kept its
+  first value. MatrixMultiplyNN read the first 8 rows twice (C[0][0] 6, want -1; 250/256 wrong); the RGB histogram
+  counted all channels into red. Fix: a block's walk position decides. 268 of 4155 MPS modules change output; three
+  f16 unaligned matrix kernels now fail `ir3_ra` (they compiled only with wrong addresses).
+- **Compute gather**: `uses_texture_gather` was never set, so fd4 gave tg4 the texture's own swizzle (R8 -> r,0,0,1).
+- **Hangs**: metal.restart (restart index fetched as a vertex: SMMU fault 0x40 before the buffer) and metal.simd
+  (ir3's getone/shared-register scan loops need a5xx). SIMD reduce/scan is now refused; restart is enabled (with an OK).
+- **Others**: point coord y, cube write layers, cube read as a 2D array, sampler lod ranges, swizzled views, several
+  intrinsic semantics, more than one threadgroup argument (MPS mergeLines_parallel, k_tg_multi).
+- **Frame rate** (analysis only): the GPU is 8-15 % busy; backboardd's render thread spends ~17 ms CPU a frame and the
+  kernel's hold ~16 ms, so frames land on every other refresh. The same `fixed_frag_lph_cph` variants miss the shader
+  cache on every boot (1.3-1.6 s each): the new build logs each miss's key inputs to find why.
+Deploy: out/deploy-20261218-gpuagents.
+- **On the phone, 17:52** (film1, cold cache): **64 pass, 29 fail**, 0 crashed, 5 skipped (was 56/37). New passes: cube.read,
+  cube.write, lod.clamp, metal.mps, point.coord, restart, threadgroup.multi, mps.histogram; nothing worse; no SMMU faults.
+
+## Depth was off since 17 December (18 December, evening)
+
+- Every app's log said `L depth: off` from 17 December 18:46. `fd4-sysmem-end-flush.patch` (17:37 that day) gave fd4 an
+  `emit_sysmem_fini` of its own, and `depth_init` (op2mtl.c) took a set hook as a sign it could not add its own, so it
+  switched depth buffers off. metal.depth passed at 16:52 and failed after.
+- Fix: `depth_sysmem_fini` runs fd4's hook first, then unbinds the depth buffer; only a context already hooked by us is
+  left alone. Shader cache id unchanged. Deploy: out/deploy-20261218-depthfini (op2mtl 6fbf00b2).
+- Phone, 18:47 (film1): **72 pass, 21 fail**, 0 crashed, 5 skipped. New passes: depth, dontcare, features (stencil),
+  msaa.depth, msaa.depth.screen, msaa.many, msaa.many.screen, msaa.stencil. Nothing worse, no GPU faults, home screen normal.
+- Left of the "basic drawing" group: metal.clip (the translator takes `[[clip_distance]] float[2]` for one float) and the
+  two triangle tests, which expect the K40 driver's own habit (a pipeline with no vertex function gets a full-screen
+  quad; a real iPhone refuses it): not worth copying.
+
+## Clip distances (18 December, evening)
+
+- The translator refused `[[clip_distance]]` outputs ("an output (clip), declared float, that arrives as an array of N").
+  `tools/mesa-op2/op2-air-u-clip-distance.patch` declares them as Mesa's compact `CLIP_DIST0` float array (1 to 8) and
+  stores each element on return. op2mtl gives such a pipeline `clip_plane_enable` in its rasterizer state (`p->clip_mask`,
+  part of the rasterizer cache key); the A430 has no clip distances in hardware, so ir3 discards in the fragment shader
+  (`nir_lower_clip_fs`), as Mesa's GL does on a3xx-a5xx.
+- Mac: v_clip1 and v_clip2 translate; the 4155-module corpus unchanged (1399 compile, 0 outputs changed). Shader cache
+  id 18ad3235 (cold). Deploy: out/deploy-20261218-clip (op2mtl bb8f20cd).
+- Phone, 19:21 (film1, cold cache): **73 pass, 20 fail**, 0 crashed, 5 skipped; metal.clip passes ([1] right half, [2] top
+  right quarter), nothing else changed. On a cold cache the lock screen took about 3.5 minutes and the first swipe was
+  lost: run the tests early, the reset comes at about 8 minutes.
+
+## Missing Metal objects (18 December, evening)
+
+OP2Metal only (op2mtl unchanged, shader cache warm). Deploys out/deploy-20261218-objects{,2,3}; the last is OP2Metal
+58629bbd. Phone, 20:02 (film1): **78 pass, 15 fail**, 0 crashed, 5 skipped; nothing worse.
+- **Events** (metal.event): `newSharedEvent` / `newEvent` give an `OP2MetalSharedEvent` (value, listeners told on their
+  queue); `encodeSignalEvent:value:` sets it when the buffer is done; `encodeWaitForEvent:value:` waits for nothing
+  (work runs while it is encoded). `MTLSharedEventListener` is a class cluster: `allocWithZone:` makes an
+  `MTLSharedEventListenerInternal`, whose `-initWithDispatchQueue:` opens a kernel port and answers nil here. Metal's
+  init still runs first; only when it answers nil is a plain listener made, its queue kept beside it.
+- **Heaps** (metal.heap): `OP2MetalHeap` is a budget; its buffers and textures are the device's. Placement: nil.
+- **Parallel passes** (metal.parallel): sub-encoders record their calls (NSInvocation; memory passed by pointer is
+  copied) and the parallel encoder's `endEncoding` replays them, in the order they were made, into one render encoder:
+  a pass here holds gPassLock on one thread from start to end, so sub-encoders on other threads cannot draw directly.
+- **Times** (metal.status): kernel/GPU start and end times (host seconds). chronod reads `GPUStartTime` (it got 0).
+- **Enqueue order** (metal.enqueue): a buffer committed while one enqueued before it on its queue is not committed is
+  held (status Committed, no handlers) until that one commits. 2 s at most; if that ever runs out, holding is off for the
+  process. Only SystemCheck triggered a hold in these boots.
+- `kbd` crashes in every boot today (in DataDeliveryServices, from libdispatch), before these changes too: not ours.
+- **Swizzle** (metal.swizzle): textures answer `-swizzle`; a 2D texture made with `MTLTextureDescriptor.swizzle` samples
+  through a swizzled view of itself (the view keeps the memory). Phone 20:15: **79 pass, 14 fail**.
+- **Video planes** (metal.cvtexture): OP2Metal looked `op2mtl_texture_from_iosurface_plane` up with `RTLD_DEFAULT`, but
+  op2mtl is opened `RTLD_LOCAL`, so it was never found: a two-plane IOSurface's chroma plane never reached the GPU and
+  plane 0 was imported without its offset. Now looked up in op2mtl's own handle. Phone 20:27 (OP2Metal 75ab4d01,
+  out/deploy-20261218-cvplane): **80 pass, 13 fail**, 0 crashed, 5 skipped; cvtexture and swizzle pass, nothing worse.
+- Not bugs here: metal.refused.skip (the "refused" draw runs and writes the buffer's zeros, as Apple's would) and the two
+  triangle tests (a pipeline with no vertex function): both describe the K40 driver's own behaviour.
+- Left: quad/SIMD lane operations (ir3 builds them from getone and shared registers, which misbehave on the A430:
+  emulating them through threadgroup memory is a project), non-uniform dispatch (needs launches of pieces, each told
+  its place in the grid), MSAA, occlusion queries (new GPU register writes: needs an OK), PVRTC, SceneKit, metal.private.
+
+## Occlusion queries (18 December, night; with the user's OK for the sample-counter registers)
+
+- op2mtl: `op2mtl_occlusion_begin/end/result` over Gallium's `PIPE_QUERY_OCCLUSION_COUNTER`; fd4 counts with the RB's
+  sample counter (fd4_query.c: `RB_SAMPLE_COUNT_CONTROL`, a `ZPASS_DONE` event), also in sysmem. Nothing written by
+  hand. `OP2MTL_NOOCCLUSION=1`: none.
+- OP2Metal: `setVisibilityResultMode:offset:` opens a query per change; when the pass ends every offset used gets its
+  total in the pass's `visibilityResultBuffer` (Counting: samples; Boolean: 1 if any). Waits for the GPU, only in passes
+  that asked for it.
+- First try (22:44): 2016, 0, 0, 0 for 4096, 0, nonzero. fd_hw keeps one counter sample per batch and clears it only at
+  a draw with `FD_DIRTY_QUERY` set, which begin/end_query do not set: every query after the first took the same stale
+  sample. op2mtl now sets it after each begin and end.
+- Phone 22:55 (OP2Metal b8e4a840, op2mtl 3393ad42, out/deploy-20261218-occlusion{,2}): **81 pass, 12 fail**, 0 crashed,
+  5 skipped; occlusion passes (4096 counted, 0 hidden, Boolean 1, the unused offset left alone). No hang, no SMMU fault,
+  only SystemCheck used queries; peak 54 C.
+

@@ -22,6 +22,7 @@
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 #include <kern/task.h>
 #include <kern/thread.h>
+#include <kern/processor.h>
 #include <kern/timer.h>
 #include <kern/debug.h>
 #include <libkern/OSAtomic.h>
@@ -259,9 +260,79 @@ op2_prof_sample(uint64_t pc, uint64_t lr, int kernel)
 	OSIncrementAtomic((volatile SInt32 *)&op2_prof_lost);
 }
 
+/*
+ * Wake-ups (2026-12-16, heat): 1,400 timer interrupts a second idle, 8,800 in Flappy Bird. op2_tmr_why counts why each
+ * fired (sleh.c); op2_slp_* count IOSleep's callers (IOLib.cpp), the kernel's own polling loops.
+ */
+volatile uint32_t op2_tmr_why[4];
+#define OP2_SLP_N 64
+static volatile uint64_t op2_slp_pc[OP2_SLP_N];
+static volatile uint32_t op2_slp_cnt[OP2_SLP_N];
+void
+op2_slp_note(uint64_t pc)
+{
+	uint32_t h = (uint32_t)(pc >> 2) * 2654435761u >> 26;
+	for (uint32_t i = 0; i < 8; i++, h = (h + 1) % OP2_SLP_N) {
+		if (op2_slp_pc[h] == 0)
+			OSCompareAndSwap64(0, pc, (volatile UInt64 *)&op2_slp_pc[h]);
+		if (op2_slp_pc[h] == pc) {
+			OSIncrementAtomic((volatile SInt32 *)&op2_slp_cnt[h]);
+			return;
+		}
+	}
+}
+
+/*
+ * Real CPU time (2026-12-17, heat). The samples below come with timer interrupts and say nothing about load. The idle
+ * threads' own CPU time does: "OP2 LOAD: cpu0 12% cpu1 9% ..." is the busy share of each core since the last report.
+ */
+static void
+op2_prof_load(void)
+{
+	static uint64_t sIdle[MAX_CPUS], sAt;
+	uint64_t now = mach_absolute_time();
+	char line[96];
+	int len = 0;
+	line[0] = '\0';
+	for (int i = 0; i < MAX_CPUS && i < 8; i++) {
+		processor_t p = processor_array[i];
+		if (p == PROCESSOR_NULL || p->idle_thread == THREAD_NULL) {
+			continue;
+		}
+		uint64_t idle = timer_grab(&p->idle_thread->system_timer) + timer_grab(&p->idle_thread->user_timer);
+		uint64_t win = now - sAt, di = idle - sIdle[i];
+		if (sAt != 0 && win != 0 && len < (int)sizeof(line) - 14) {
+			len += snprintf(line + len, sizeof(line) - (size_t)len, " cpu%d %llu%%", i,
+			    (unsigned long long)(di >= win ? 0 : (win - di) * 100 / win));
+		}
+		sIdle[i] = idle;
+	}
+	sAt = now;
+	if (len > 0) {
+		printf("OP2 LOAD:%s busy\n", line);
+	}
+}
+
 static void
 op2_prof_report(void)
 {
+	op2_prof_load();
+	printf("OP2 WAKE: in 30 s: timer due %u, idle pop %u, nothing due %u, fallback %u\n", op2_tmr_why[0], op2_tmr_why[1],
+	    op2_tmr_why[2], op2_tmr_why[3]);
+	for (int i = 0; i < 4; i++)
+		op2_tmr_why[i] = 0;
+	for (int n = 0; n < 8; n++) {
+		int b = -1;
+		for (int i = 0; i < OP2_SLP_N; i++)
+			if (op2_slp_cnt[i] != 0 && (b < 0 || op2_slp_cnt[i] > op2_slp_cnt[b]))
+				b = i;
+		if (b < 0)
+			break;
+		printf("OP2 WAKE: IOSleep from 0x%llx %u\n", (unsigned long long)VM_KERNEL_UNSLIDE(op2_slp_pc[b]), op2_slp_cnt[b]);
+		op2_slp_cnt[b] = 0;
+	}
+	for (int i = 0; i < OP2_SLP_N; i++)
+		op2_slp_cnt[i] = 0;
 	uint32_t k = op2_prof_kernel, u = op2_prof_user;
 	printf("OP2 PROF: samples kernel %u user %u (kernel %u%%), lost %u\n", k, u, (k + u) ? k * 100 / (k + u) : 0,
 	    op2_prof_lost);

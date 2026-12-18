@@ -1,0 +1,171 @@
+AIR front end (2026-12-18): more than one threadgroup argument. [[threadgroup(0)]] keeps its fixed offset; the others read their base from a small constant buffer that op2mtl fills at dispatch (setThreadgroupMemoryLength:atIndex:).
+
+--- a/src/compiler/air/air_private.h
++++ b/src/compiler/air/air_private.h
+@@ -262,7 +262,10 @@
+ 
+    unsigned scratch_size;
+    unsigned shared_size;
+-   unsigned tg_param_plus1;   /* the [[threadgroup(0)]] argument's parameter + 1; 0 none */
++   /* the [[threadgroup(n)]] arguments: (parameter, n) pairs, a parameter each, so that
++    * several parameters on one index (function-constant aliases) all get its base */
++   struct { unsigned param, index; } tg_args[32];
++   unsigned num_tg_args;
+ 
+    /* module-scope variables, by their air_global */
+    struct hash_table *globals;
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -2248,6 +2248,62 @@
+  * known, and before plan_globals, so that a shader's own `constexpr sampler`
+  * still lands after the samplers the API binds.
+  */
++/* The [[threadgroup(n)]] arguments, past the static arrays (plan_globals has
++ * laid those out), 16-aligned as Metal aligns threadgroup memory. The value
++ * of each parameter is shared with every use of it (air_set keeps the
++ * pointer), so setting its offset here moves them all.
++ *
++ * [[threadgroup(0)]]'s base is known now: the static bytes, an immediate, as
++ * before -- a kernel with that one alone reads nothing more. Any other
++ * index's base depends on the lengths the encoder gives the indices below it,
++ * so it is a word of a constant buffer the runtime fills per dispatch (word
++ * n = the byte base of [[threadgroup(n)]], nir_air.h), read once here at the
++ * top of the entry point so that it dominates every use. Its UBO index is the
++ * lowest that no buffer of the kernel has, Metal's buffer indices being
++ * Gallium's; it must be below freedreno's 16 constant buffers.
++ */
++static void
++place_threadgroup_args(struct air_ctx *c)
++{
++   c->shared_size = ALIGN_POT(c->shared_size, 16);
++   c->info->has_threadgroup_arg = true;
++   c->info->threadgroup_arg_base = c->shared_size;
++
++   uint32_t mask = c->info->threadgroup_arg_mask;   /* (translate_input's) */
++
++   nir_def *bases[AIR_MAX_THREADGROUP_ARGS] = { 0 };
++   if (mask & ~1u) {
++      uint32_t used = 0;
++      for (unsigned i = 0; i < c->info->num_resources; i++) {
++         const struct air_resource *r = &c->info->resources[i];
++         if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) &&
++             r->index < 32)
++            used |= 1u << r->index;
++      }
++      unsigned ubo = ffs(~used) - 1;   /* (used has at most 31 bits set: 0..30) */
++      if (ubo >= 16) {
++         air_error(c, "interface: no constant buffer left below 16 for the threadgroup bases "
++                   "(buffers 0x%x)", used);
++         return;
++      }
++      c->info->threadgroup_bases_ubo = ubo + 1;
++      c->nir->info.num_ubos = MAX2(c->nir->info.num_ubos, ubo + 1);
++      u_foreach_bit(n, mask & ~1u) {
++         bases[n] = nir_load_ubo(&c->b, 1, 32, nir_imm_int(&c->b, ubo), nir_imm_int(&c->b, 4 * n),
++                                 .align_mul = 4, .align_offset = 0, .range_base = 4 * n, .range = 4);
++      }
++   }
++   if (c->shared_size)
++      bases[0] = nir_imm_int(&c->b, c->shared_size);
++
++   for (unsigned i = 0; i < c->num_tg_args; i++) {
++      struct air_val *v = c->params[c->tg_args[i].param];
++      /* (an argument a false predicate removed is not a threadgroup pointer) */
++      if (v && v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_SHARED)
++         v->ptr.offset = bases[c->tg_args[i].index];
++   }
++}
++
+ static void
+ allocate_argbuf_indices(struct air_ctx *c)
+ {
+@@ -2444,14 +2500,23 @@
+           * after everything whose size is known here: the module's static
+           * threadgroup arrays, which plan_globals lays out from offset 0. Its
+           * base is set once they are (below plan_globals). At base 0 it would
+-          * share its bytes with the first of them. One is all the corpus uses;
+-          * a second would start where the first's runtime length ends, which
+-          * only the runtime knows, and is refused.
++          * share its bytes with the first of them. A second index (MPSImage's
++          * mergeLines_parallel: binnedLines at 0, binnedLineCount at 1;
++          * SystemCheck's k_tg_multi) starts where the lower indices' runtime
++          * lengths end, which only the dispatch knows: its base is read from
++          * the constant buffer the runtime fills (nir_air.h,
++          * threadgroup_bases_ubo).
+           */
+-         if (index != 0)
+-            return air_error(c, "interface: a second threadgroup buffer (index %u)",
+-                             (unsigned)index);
+-         c->tg_param_plus1 = param + 1;
++         if (index >= AIR_MAX_THREADGROUP_ARGS)
++            return air_error(c, "interface: threadgroup buffer %u; %u are served",
++                             (unsigned)index, AIR_MAX_THREADGROUP_ARGS);
++         if (c->num_tg_args >= ARRAY_SIZE(c->tg_args))
++            return air_error(c, "interface: more than %u threadgroup arguments",
++                             (unsigned)ARRAY_SIZE(c->tg_args));
++         c->info->threadgroup_arg_mask |= 1u << index;
++         c->tg_args[c->num_tg_args].param = param;
++         c->tg_args[c->num_tg_args].index = index;
++         c->num_tg_args++;
+          break;
+       default: {
+          /* (what its predicate came to, for the log: MPS's histogram refused with its constants present) */
+@@ -6941,17 +7006,8 @@
+ 
+    if (!c.error[0])
+       plan_globals(&c);
+-   if (!c.error[0] && c.tg_param_plus1) {
+-      /* the threadgroup argument past the static arrays, 16-aligned as Metal
+-       * aligns threadgroup memory; the value is shared with every use of the
+-       * parameter (air_set keeps the pointer), so setting it here moves them all
+-       */
+-      c.shared_size = ALIGN_POT(c.shared_size, 16);
+-      c.info->has_threadgroup_arg = true;
+-      c.info->threadgroup_arg_base = c.shared_size;
+-      if (c.shared_size)
+-         c.params[c.tg_param_plus1 - 1]->ptr.offset = nir_imm_int(&c.b, c.shared_size);
+-   }
++   if (!c.error[0] && c.num_tg_args)
++      place_threadgroup_args(&c);
+    if (!c.error[0])
+       materialise_globals(&c);
+    if (!c.error[0])
+--- a/src/compiler/air/nir_air.h
++++ b/src/compiler/air/nir_air.h
+@@ -125,6 +125,8 @@
+  * worse than refusing to.
+  */
+ #define AIR_MAX_TEXTURES 16
++/* [[threadgroup(n)]] indices served (nir_air.h, threadgroup_bases_ubo) */
++#define AIR_MAX_THREADGROUP_ARGS 16
+ 
+ struct air_resource {
+    enum air_resource_kind kind;
+@@ -400,12 +402,24 @@
+ 
+    unsigned threadgroup_bytes; /* static threadgroup memory */
+ 
+-   /* A [[threadgroup(0)]] argument, sized by the encoder (setThreadgroupMemoryLength:):
+-    * it starts at threadgroup_arg_base bytes, past the static arrays, so the runtime
+-    * gives the dispatch threadgroup_arg_base + that length.
++   /* [[threadgroup(n)]] arguments, sized by the encoder (setThreadgroupMemoryLength:atIndex:).
++    * They start at threadgroup_arg_base bytes, past the static arrays, in the order of
++    * their indices: [[threadgroup(i)]] at threadgroup_arg_base plus the lengths of the
++    * used indices below i, each rounded up to 16 (Metal's rule). The runtime gives the
++    * dispatch that base plus every used length.
++    *
++    * Bit i of threadgroup_arg_mask: a [[threadgroup(i)]] argument (several parameters
++    * may share an index -- MPS's MatrixMultiplyA14X has four at index 0, one per type,
++    * each behind a function constant). [[threadgroup(0)]]'s base is a constant of the
++    * shader. Every other index's base is read at run time from a constant buffer the
++    * runtime binds at UBO index threadgroup_bases_ubo - 1 (0: none, the shader reads
++    * none): AIR_MAX_THREADGROUP_ARGS 32-bit words, word i the byte base of
++    * [[threadgroup(i)]]. A shader with [[threadgroup(0)]] alone never reads it.
+     */
+    bool has_threadgroup_arg;
+    unsigned threadgroup_arg_base;
++   uint32_t threadgroup_arg_mask;
++   unsigned threadgroup_bases_ubo;
+ };
+ 
+ /* The word, field by field. A runtime that holds only `sampler_state` can call

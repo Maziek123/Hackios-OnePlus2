@@ -1882,6 +1882,13 @@ sleh_irq(arm_saved_state_t *state)
 				kprintf("timer tick: %llu\n", (unsigned long long)op2_timer_ticks);
 			}
 
+			/* why the timer fired, for op2_prof_report: 0 the deadline was due, 1 an idle pop (set early by
+			 * cpu_idle_latency), 2 neither: nothing was due; 3 the 10 ms fallback below had to be armed */
+			{
+				extern volatile uint32_t op2_tmr_why[4];
+				OSIncrementAtomic((volatile SInt32 *)&op2_tmr_why[mach_absolute_time() >= cdp->rtcPop ? 0 :
+				    cdp->cpu_idle_pop != 0 ? 1 : 2]);
+			}
 			rtclock_intr(TRUE);
 
 			/*
@@ -1891,6 +1898,8 @@ sleh_irq(arm_saved_state_t *state)
 			int64_t tval = 0;
 			__asm__ volatile ("mrs %0, CNTV_TVAL_EL0" : "=r"(tval));
 			if ((int32_t)tval <= 0) {
+				extern volatile uint32_t op2_tmr_why[4];
+				OSIncrementAtomic((volatile SInt32 *)&op2_tmr_why[3]);
 				uint32_t fallback = (uint32_t)(gPEClockFrequencyInfo.timebase_frequency_hz / 100);
 				if (fallback == 0) {
 					fallback = 192000;

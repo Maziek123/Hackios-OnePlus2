@@ -130,6 +130,7 @@ public:
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	/* Other drivers (OP2Wifi: PM8994 GPIO 9 and LDO status) use the PMICs through these, so every SPMI command
 	 * goes through the one arbiter channel under the one lock (op2_spmi_mtx, shared with the backlight). */
+	static bool sharedRtc(uint32_t *secs);
 	static bool sharedRead(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);
 	static bool sharedWrite(uint8_t sid, uint16_t addr, const uint8_t *buf, uint32_t len);
 
@@ -187,6 +188,23 @@ OP2Battery::sharedWrite(uint8_t sid, uint16_t addr, const uint8_t *buf, uint32_t
 {
 	OP2Battery *b = gOP2SpmiOwner;
 	return b != NULL && b->spmiWrite(sid, addr, buf, len);
+}
+
+/* bsd/dev/op2_clock.c: the PM8994's seconds counter, read only; 1 = read and running */
+extern "C" int op2_rtc_read(uint32_t *secs);
+
+bool
+OP2Battery::sharedRtc(uint32_t *secs)
+{
+	OP2Battery *b = gOP2SpmiOwner;
+	uint8_t ctrl = 0;
+	return b != NULL && b->fRtcOn && b->readRtc(secs, &ctrl) && (ctrl & OP2_RTC_CTRL_EN) != 0;
+}
+
+extern "C" int
+op2_rtc_read(uint32_t *secs)
+{
+	return OP2Battery::sharedRtc(secs) ? 1 : 0;
 }
 
 extern "C" bool op2_spmi_read(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);

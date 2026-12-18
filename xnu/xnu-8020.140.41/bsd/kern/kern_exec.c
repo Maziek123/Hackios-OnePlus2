@@ -445,6 +445,38 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
  */
 #define EXECUTABLE_KEY "executable_path="
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+/*
+ * OP2 (2026-12-17): SSH over USB. With boot-arg op2ssh=1 launchd's first start of /usr/libexec/misd (tethering, unused
+ * here; started once per boot, as root) runs /usr/local/bin/op2ssh (userland/op2ssh) instead. That forks the SSH server's
+ * starter and then execs the real misd itself, so launchd's job carries on. Once per boot: every later start is misd's
+ * own. Nothing on the volume is patched, and launchd's signed job list stays as it is. Default off.
+ */
+#define OP2_SSH_FROM "/usr/libexec/misd"
+#define OP2_SSH_TO   "/usr/local/bin/op2ssh"
+static size_t
+op2_ssh_redirect(char *path, size_t len, size_t cap)
+{
+	static uint32_t done;
+	uint32_t on = 0;
+	vnode_t vp = NULLVP;
+	if (len != sizeof(OP2_SSH_FROM) || cap < sizeof(OP2_SSH_TO) || memcmp(path, OP2_SSH_FROM, sizeof(OP2_SSH_FROM)) != 0) {
+		return len;
+	}
+	if (!PE_parse_boot_argn("op2ssh", &on, sizeof(on)) || on != 1 || !OSCompareAndSwap(0, 1, &done)) {
+		return len;
+	}
+	if (vnode_lookup(OP2_SSH_TO, 0, &vp, vfs_context_current()) != 0) {
+		printf("OP2 SSH: " OP2_SSH_TO " is missing: not started\n");
+		return len;
+	}
+	vnode_put(vp);
+	memcpy(path, OP2_SSH_TO, sizeof(OP2_SSH_TO));
+	printf("OP2 SSH: " OP2_SSH_TO " runs before " OP2_SSH_FROM "\n");
+	return sizeof(OP2_SSH_TO);
+}
+#endif
+
 /*
  * exec_save_path
  *
@@ -507,6 +539,9 @@ exec_save_path(struct image_params *imgp, user_addr_t path, int seg, const char 
 	}
 
 	if (!error) {
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+		len = op2_ssh_redirect(imgp->ip_strings + strlen(EXECUTABLE_KEY), len, MIN(MAXPATHLEN, imgp->ip_strspace));
+#endif
 		bcopy(EXECUTABLE_KEY, imgp->ip_strings, strlen(EXECUTABLE_KEY));
 		len += strlen(EXECUTABLE_KEY);
 

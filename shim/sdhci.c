@@ -564,6 +564,115 @@ static int sdhc_read_single_block(uint32_t lba, uint8_t *buf)
 	return 0;
 }
 
+/* ---- the boot menu's sector (2026-12-16). The only write in the shim: CMD24 as bsd/dev/op2_emmc.c does it ---- */
+
+#define SDHCI_BUFFER_WRITE_EN (1u << 10)
+#define SDHCI_INT_SPACE_AVAIL (1u << 4)
+#define SDHCI_DAT0_LEVEL      (1u << 20)
+
+static uint32_t saved_lba;
+
+uint32_t sdhci_saved_lba(void)
+{
+	return saved_lba;
+}
+
+int sdhci_saved_read(void *sector)
+{
+	return saved_lba ? sdhc_read_single_block(saved_lba, sector) : -1;
+}
+
+/* waits for any of the bits or an error; 0: there */
+static int sdhc_wait_int(uint32_t bits, uint32_t present, uint32_t us)
+{
+	uint64_t start = get_cntvct(), ticks = (uint64_t)us * 192ULL / 10ULL;
+	for (;;) {
+		uint32_t is = sdhc_rd32(SDHCI_INT_STATUS);
+		if (is & SDHCI_INT_ERROR)
+			return -1;
+		if ((is & bits) || (present && (sdhc_rd32(SDHCI_PRESENT_STATE) & present)))
+			return 0;
+		if (get_cntvct() - start >= ticks)
+			return -2;
+	}
+}
+
+int sdhci_saved_write(const void *sector)
+{
+	static const char magic[8] = { 'O', 'P', '2', 'S', 'A', 'V', 'E', '1' };
+	const uint32_t *p = sector;
+	uint32_t zero = 0, status = 0;
+	int ours = 1, at = 0;
+
+	if (sdhci_saved_read(sec_buf) != 0)
+		return -1;
+	for (int i = 0; i < 128; i++)
+		zero |= ((uint32_t *)sec_buf)[i];
+	for (int i = 0; i < 8; i++)
+		ours &= sec_buf[i] == (uint8_t)magic[i];
+	if (zero != 0 && !ours) {
+		ramoops_puts("[MENU] not saved: the sector holds something else\n");
+		return -2;
+	}
+
+	uint64_t start = get_cntvct();
+	while ((sdhc_rd32(SDHCI_PRESENT_STATE) & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) ||
+	       !(sdhc_rd32(SDHCI_PRESENT_STATE) & SDHCI_DAT0_LEVEL)) {
+		if (get_cntvct() - start >= 500000ULL * 192ULL / 10ULL)
+			return -3;
+	}
+	sdhc_wr32(SDHCI_INT_STATUS, 0xFFFFFFFF);
+	sdhc_wr16(SDHCI_BLOCK_SIZE, 512);
+	sdhc_wr16(SDHCI_BLOCK_COUNT, 1);
+	sdhc_wr32(SDHCI_ARGUMENT, saved_lba);
+	sdhc_wr16(SDHCI_TRANSFER_MODE, SDHCI_TRNS_BLK_CNT_EN);
+	sdhc_wr16(SDHCI_COMMAND, (24 << 8) | SDHCI_CMD_DATA_PRESENT | SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK |
+	    SDHCI_CMD_RESP_SHORT);		/* CMD24: WRITE_BLOCK */
+	if (sdhc_wait_int(SDHCI_INT_RESPONSE, 0, 100000) == 0) {
+		at = 1;
+		sdhc_wr32(SDHCI_INT_STATUS, SDHCI_INT_RESPONSE);
+		if (sdhc_wait_int(SDHCI_INT_SPACE_AVAIL, SDHCI_BUFFER_WRITE_EN, 200000) == 0) {
+			at = 2;
+			sdhc_wr32(SDHCI_INT_STATUS, SDHCI_INT_SPACE_AVAIL);
+			for (int i = 0; i < 128; i++)
+				sdhc_wr32(SDHCI_BUFFER, p[i]);
+			if (sdhc_wait_int(SDHCI_INT_DATA_END, 0, 500000) == 0)
+				at = 3;
+		}
+	}
+	if (at != 3) {
+		ramoops_puts("[MENU] write failed at step ");
+		ramoops_dec((uint64_t)at);
+		ramoops_puts(" is=0x");
+		ramoops_hex(sdhc_rd32(SDHCI_INT_STATUS), 8);
+		ramoops_puts("\n");
+		sdhc_wr8(SDHCI_SOFTWARE_RESET, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
+		delay_us(1000);
+		sdhc_wr32(SDHCI_INT_STATUS, 0xFFFFFFFF);
+		sdhc_send_cmd(12, 0, SDHCI_CMD_RESP_SHORT_BUSY, &status);	/* ends an open data transfer */
+		return -4;
+	}
+	sdhc_wr32(SDHCI_INT_STATUS, 0xFFFFFFFF);
+
+	/* until the card has stored it: "tran" state and ready for data */
+	start = get_cntvct();
+	do {
+		if (get_cntvct() - start >= 1000000ULL * 192ULL / 10ULL)
+			return -5;
+		if (sdhc_send_cmd(13, 0x00010000, SDHCI_CMD_INDEX_CHECK | SDHCI_CMD_CRC_CHECK | SDHCI_CMD_RESP_SHORT,
+		    &status) != 0)
+			return -6;
+	} while (((status >> 9) & 0xF) != 4 || !(status & (1u << 8)));
+
+	if (sdhci_saved_read(sec_buf) != 0)
+		return -7;
+	for (int i = 0; i < 128; i++) {
+		if (((uint32_t *)sec_buf)[i] != p[i])
+			return -8;
+	}
+	return 0;
+}
+
 int sdhci_probe(void)
 {
 	if (is_qemu) {
@@ -802,6 +911,11 @@ int sdhci_probe(void)
 		ramoops_puts(" (");
 		ramoops_dec_pad(mb, 6);
 		ramoops_puts(" MB)\n");
+
+		/* the boot menu's sector; other sizes or another disk layout: not this phone, nothing is saved */
+		if (name[0] == 'm' && name[1] == 'i' && name[2] == 's' && name[3] == 'c' && name[4] == '\0' &&
+		    blocks == 2048 && end_lba < 0xFFFFFFFFULL)
+			saved_lba = (uint32_t)end_lba;
 
 		/* Match userdata partition */
 		if (name[0] == 'u' && name[1] == 's' && name[2] == 'e' &&

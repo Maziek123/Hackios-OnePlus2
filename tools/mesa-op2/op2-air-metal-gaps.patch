@@ -1,0 +1,397 @@
+OnePlus 2 (2026-12-17): what SystemCheck's Metal sources need of the AIR front end: compare-exchange, a cube's read and
+write (the face as an argument), clz/popcount/ctz of every width (and clz without uclz, which ir3 lacks), the inverse
+hyperbolic functions, hadd/rhadd, the quad group's positions, every SIMD/quad reduction and scan.
+--- a/src/compiler/air/air_intrinsics.c
++++ b/src/compiler/air/air_intrinsics.c
+@@ -179,7 +179,48 @@
+ 
+ /* -- the families ------------------------------------------------------- */
+ 
++/* OnePlus 2 (2026-12-17): the reductions and scans over a SIMD or quad group that math_op lowers */
+ static bool
++air_group_reduction(const char *op)
++{
++   static const char *const groups[] = { "simd_", "quad_" };
++   static const char *const ops[] = { "sum", "product", "min", "max", "and", "or", "xor" };
++   for (unsigned g = 0; g < 2; g++) {
++      if (strncmp(op, groups[g], 5))
++         continue;
++      const char *what = op + 5;
++      if (!strncmp(what, "prefix_inclusive_", 17) || !strncmp(what, "prefix_exclusive_", 17)) {
++         what += 17;
++         if (strcmp(what, "sum") && strcmp(what, "product"))
++            return false;
++      }
++      for (unsigned i = 0; i < ARRAY_SIZE(ops); i++)
++         if (!strcmp(what, ops[i]))
++            return true;
++   }
++   return false;
++}
++
++/* OnePlus 2 (2026-12-17): an 8- or 16-bit integer as a 32-bit one with nothing above its own bits. ir3 keeps 8-bit
++ * values in 16-bit registers and u2u32 of one is a plain cov.u16u32, so bits 8 to 15 come along with whatever an
++ * operation before left there (SystemCheck's const.array: uchar(7 * 37) was counted as 259) */
++static nir_def *
++air_widen(struct air_ctx *c, nir_def *x)
++{
++   if (x->bit_size >= 32)
++      return x;
++   return nir_iand_imm(&c->b, nir_u2u32(&c->b, x), (1u << x->bit_size) - 1);
++}
++
++/* OnePlus 2 (2026-12-17): ir3 has no uclz ("Unhandled ALU op"); 31 - ufind_msb is the same, also for 0, whose
++ * ufind_msb is -1 */
++static nir_def *
++air_uclz32(struct air_ctx *c, nir_def *x)
++{
++   return nir_isub(&c->b, nir_imm_int(&c->b, 31), nir_ufind_msb(&c->b, x));
++}
++
++static bool
+ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, bool *handled)
+ {
+    const char *op = n->part[0];
+@@ -458,6 +499,25 @@
+                                  nir_fsub(&c->b, nir_fexp(&c->b, a[0]),
+                                           nir_fexp(&c->b, nir_fneg(&c->b, a[0]))), 0.5),
+                     a[0]);
++   /* OnePlus 2 (2026-12-17): the inverse hyperbolic functions, by their logarithms (SystemCheck's k_more).
++    * asinh keeps its sign through |x| and takes x itself near zero, where x + sqrt(x^2 + 1) rounds to 1, as
++    * sinh above does; atanh likewise. */
++   } else if (!strcmp(op, "fast_asinh") || !strcmp(op, "asinh")) {
++      unsigned bits = a[0]->bit_size;
++      nir_def *x = nir_fabs(&c->b, a[0]);
++      nir_def *v = nir_flog(&c->b, nir_fadd(&c->b, x, nir_fsqrt(&c->b,
++                                    nir_fadd_imm(&c->b, nir_fmul(&c->b, x, x), 1.0))));
++      v = nir_bcsel(&c->b, nir_fge_imm(&c->b, x, bits > 16 ? 0x1p-12 : 0x1p-5), v, x);
++      r = nir_copysign(&c->b, v, a[0]);
++   } else if (!strcmp(op, "fast_acosh") || !strcmp(op, "acosh")) {
++      r = nir_flog(&c->b, nir_fadd(&c->b, a[0], nir_fsqrt(&c->b,
++                               nir_fadd_imm(&c->b, nir_fmul(&c->b, a[0], a[0]), -1.0))));
++   } else if (!strcmp(op, "fast_atanh") || !strcmp(op, "atanh")) {
++      unsigned bits = a[0]->bit_size;
++      nir_def *v = nir_fmul_imm(&c->b, nir_flog(&c->b, nir_fdiv(&c->b, nir_fadd_imm(&c->b, a[0], 1.0),
++                                                                nir_fsub(&c->b, nir_imm_floatN_t(&c->b, 1.0, bits), a[0]))),
++                                0.5);
++      r = nir_bcsel(&c->b, nir_fge_imm(&c->b, nir_fabs(&c->b, a[0]), bits > 16 ? 0x1p-12 : 0x1p-5), v, a[0]);
+    } else if (!strcmp(op, "fast_cosh") || !strcmp(op, "cosh")) {
+       r = nir_fmul_imm(&c->b, nir_fadd(&c->b, nir_fexp(&c->b, a[0]),
+                                        nir_fexp(&c->b, nir_fneg(&c->b, a[0]))), 0.5);
+@@ -605,19 +665,44 @@
+       r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
+                     : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
+                                nir_umin(&c->b, a[0], a[1]));
++   /* OnePlus 2 (2026-12-17): Metal's hadd and rhadd, (x + y) >> 1 and (x + y + 1) >> 1 with no overflow */
++   } else if (!strcmp(op, "hadd") || !strcmp(op, "rhadd")) {
++      nir_def *half = is_signed ? nir_ishr_imm(&c->b, nir_ixor(&c->b, a[0], a[1]), 1)
++                                : nir_ushr_imm(&c->b, nir_ixor(&c->b, a[0], a[1]), 1);
++      r = !strcmp(op, "hadd") ? nir_iadd(&c->b, nir_iand(&c->b, a[0], a[1]), half)
++                              : nir_isub(&c->b, nir_ior(&c->b, a[0], a[1]), half);
+    } else if (!strcmp(op, "add_sat")) {
+       r = is_signed ? nir_iadd_sat(&c->b, a[0], a[1]) : nir_uadd_sat(&c->b, a[0], a[1]);
+    } else if (!strcmp(op, "sub_sat")) {
+       r = is_signed ? nir_isub_sat(&c->b, a[0], a[1]) : nir_usub_sat(&c->b, a[0], a[1]);
+    } else if (!strcmp(op, "mul_hi")) {
+       r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
++   /* OnePlus 2 (2026-12-17): NIR's bit_count, uclz and find_lsb give a 32-bit result whatever the operand's
++    * size, and uclz takes 32 bits only; Metal's answer has the operand's type (SystemCheck's k_clz: clz of a
++    * ushort failed NIR's validation). */
+    } else if (!strcmp(op, "popcount")) {
+-      r = nir_bit_count(&c->b, a[0]);
++      /* (an 8- or 16-bit value widened first: ir3 keeps it in a 16-bit register whose upper bits may hold what an
++       * operation before it carried there -- SystemCheck's const.array: uchar(7 * 37) counted 3 bits, 259's) */
++      r = nir_u2uN(&c->b, nir_bit_count(&c->b, air_widen(c, a[0])),
++                   a[0]->bit_size);
+    } else if (!strcmp(op, "clz")) {
+-      r = nir_uclz(&c->b, a[0]);
++      unsigned bits = a[0]->bit_size;
++      nir_def *n;
++      if (bits == 64) {
++         nir_def *hi = nir_unpack_64_2x32_split_y(&c->b, a[0]);
++         nir_def *lo = nir_unpack_64_2x32_split_x(&c->b, a[0]);
++         n = nir_bcsel(&c->b, nir_ieq_imm(&c->b, hi, 0), nir_iadd_imm(&c->b, air_uclz32(c, lo), 32),
++                       air_uclz32(c, hi));
++      } else {
++         n = air_uclz32(c, air_widen(c, a[0]));
++         if (bits < 32)
++            n = nir_iadd_imm(&c->b, n, -(int)(32 - bits));
++      }
++      r = nir_u2uN(&c->b, n, bits);
+    } else if (!strcmp(op, "ctz")) {
+       /* Metal's ctz returns the type's width when the value is zero */
+-      nir_def *lsb = nir_find_lsb(&c->b, a[0]);
++      nir_def *lsb = nir_u2uN(&c->b, nir_find_lsb(&c->b, air_widen(c, a[0])),
++                              a[0]->bit_size);
+       r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
+                     nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
+    } else if (!strcmp(op, "reverse_bits")) {
+@@ -645,8 +730,7 @@
+       r = nir_ball(&c->b, a[0]);
+    } else if (!strcmp(op, "any")) {
+       r = nir_bany(&c->b, a[0]);
+-   } else if (!strcmp(op, "simd_sum") || !strcmp(op, "simd_min") ||
+-              !strcmp(op, "simd_max") || !strcmp(op, "simd_prefix_exclusive_sum")) {
++   } else if (air_group_reduction(op)) {
+       /* A REDUCTION OVER THE SIMD GROUP, given to every lane. NIR's reduce with
+        * cluster_size 0 is that, and ir3 has it (nir_intrinsic_reduce in
+        * ir3_compiler_nir.c, emit_intrinsic_reduce) and splits a vector into
+@@ -672,18 +756,36 @@
+        * it is an order written into the operation's name over a group whose
+        * width is the hardware's.
+        */
+-      nir_op rop = is_float ? nir_op_fadd : nir_op_iadd;
+-      if (!strcmp(op, "simd_min"))
++      /* OnePlus 2 (2026-12-17): all of them now, the SIMD group's and the quad group's (cluster of 4), as
++       * SystemCheck's k_simd asks for: product, and, or, xor, the inclusive scans and the prefix products */
++      const char *what = op + 5;                 /* (after "simd_" or "quad_") */
++      bool prefix = !strncmp(what, "prefix_", 7);
++      bool inclusive = prefix && !strncmp(what + 7, "inclusive_", 10);
++      if (prefix)
++         what += inclusive ? 17 : 17;            /* "prefix_inclusive_" and "prefix_exclusive_" are as long */
++      nir_op rop = is_float ? nir_op_fadd : nir_op_iadd;
++      if (!strcmp(what, "product"))
++         rop = is_float ? nir_op_fmul : nir_op_imul;
++      else if (!strcmp(what, "min"))
+          rop = is_float ? nir_op_fmin : is_signed ? nir_op_imin : nir_op_umin;
+-      else if (!strcmp(op, "simd_max"))
++      else if (!strcmp(what, "max"))
+          rop = is_float ? nir_op_fmax : is_signed ? nir_op_imax : nir_op_umax;
++      else if (!strcmp(what, "and"))
++         rop = nir_op_iand;
++      else if (!strcmp(what, "or"))
++         rop = nir_op_ior;
++      else if (!strcmp(what, "xor"))
++         rop = nir_op_ixor;
++      unsigned cluster = !strncmp(op, "quad_", 5) ? 4 : 0;
+       air_note(c, "air.%s is taken over the SIMD group this implementation has, which "
+                   "is not Metal's 32 lanes: ir3 runs 64 or 128 of them on this "
+                   "hardware, so the result is a reduction over more lanes than the "
+                   "shader was compiled for", op);
+-      r = !strcmp(op, "simd_prefix_exclusive_sum")
+-             ? nir_exclusive_scan(&c->b, a[0], .reduction_op = rop)
+-             : nir_reduce(&c->b, a[0], .reduction_op = rop);
++      if (prefix && cluster)
++         return air_error(c, "intrinsic: air.%s, a scan over a quad group", op);
++      r = !prefix ? nir_reduce(&c->b, a[0], .reduction_op = rop, .cluster_size = cluster)
++          : inclusive ? nir_inclusive_scan(&c->b, a[0], .reduction_op = rop)
++                      : nir_exclusive_scan(&c->b, a[0], .reduction_op = rop);
+    } else if (!strcmp(op, "normalize_function_constant_predicate")) {
+       /* Metal's compiler stores the predicates that say whether a dependent
+        * function constant applies in `__metal_implicit_fc_pred_N` bytes, and
+@@ -952,10 +1054,43 @@
+     * can make a wrong compare-exchange show, and an atomic that is only
+     * compiled is the one kind this project will not claim.
+     */
+-   if (!strcmp(op, "cmpxchg"))
+-      return air_error(c, "intrinsic: air.atomic.%s.cmpxchg -- compare-exchange, whose "
+-                          "result is the old value and whose `expected` is a pointer "
+-                          "this does not write back yet", where);
++   /* OnePlus 2 (2026-12-17): lowered as described above. What Apple's compiler makes of
++    * atomic_compare_exchange_weak_explicit (SystemCheck's k_cas, iOS 15 front end): the result is compared
++    * with the expected value for the bool, and *expected is loaded again after the call for its new value,
++    * so both are needed. A weak exchange may fail without cause; this one never does, which Metal allows.
++    * Checked by SystemCheck's metal.atomic.cmpxchg: a counter that 64 threads raise each by one, slots whose
++    * exchange must fail and give the value found, others that must succeed. */
++   if (!strcmp(op, "cmpxchg")) {
++      uint64_t success, failure;
++      if (in->num_operands < 6 || !air_const_uint(in->operands[4], &success) ||
++          !air_const_uint(in->operands[5], &failure) || success != 0 || failure != 0)
++         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg with a memory order other "
++                             "than relaxed (0)", where);
++      struct air_val *ev = air_get(c, in->operands[2]);
++      if (!ev)
++         return false;
++      if (ev->kind != AIR_VAL_PTR)
++         return air_error(c, "intrinsic: air.atomic.%s.cmpxchg whose `expected` is not a pointer",
++                          where);
++      nir_def *expected = air_load_ptr(c, ev->ptr, in->base.type, 0);
++      nir_def *desired = air_get_ssa(c, in->operands[3]);
++      if (!expected || !desired)
++         return false;
++      nir_def *old;
++      if (shared) {
++         old = nir_shared_atomic_swap(&c->b, desired->bit_size, off, expected, desired,
++                                      .atomic_op = nir_atomic_op_cmpxchg);
++      } else if (p.class == AIR_PTR_SSBO) {
++         old = nir_ssbo_atomic_swap(&c->b, desired->bit_size, nir_imm_int(&c->b, p.binding), off,
++                                    expected, desired, .atomic_op = nir_atomic_op_cmpxchg);
++      } else {
++         return air_error(c, "intrinsic: an atomic on a pointer that is not a buffer");
++      }
++      if (!air_store_ptr(c, ev->ptr, old, 0))
++         return false;
++      air_set(c, &in->base, air_val_ssa(c, old));
++      return true;
++   }
+ 
+    /* The memory order, which this lowering is right for exactly one value of.
+     * That argument is Metal's memory_order, and every atomic in the corpus
+@@ -2118,6 +2253,32 @@
+    bool is_float = air_type_is_float(air_type_scalar(cv->type));
+    if (!is_float)
+       coord = nir_u2u32(&c->b, coord);
++
++   /* OnePlus 2 (2026-12-17): a cube's read and write (an integer coordinate) take the face as an argument of its own,
++    * after the 2-component coordinate, and a cube array its index after that (metal_texture:
++    * __metal_read_texture_cube_t(t, coord, face, lod, ...), __metal_read_texture_cube_array_t(t, coord, face, array,
++    * lod, ...)). An image of a cube is addressed as GLSL's imageCube: x, y, and the face (+ 6 x the array index). */
++   if (t->dim == GLSL_SAMPLER_DIM_CUBE && !is_float && coord->num_components == 2) {
++      if (in->num_operands <= *arg + (t->is_array ? 1 : 0)) {
++         air_error(c, "intrinsic: air.%s without the face its signature has", n->part[0]);
++         return NULL;
++      }
++      nir_def *face = air_get_ssa(c, in->operands[(*arg)++]);
++      if (!face)
++         return NULL;
++      face = nir_u2u32(&c->b, face);
++      if (t->is_array) {
++         nir_def *index = air_get_ssa(c, in->operands[(*arg)++]);
++         if (!index)
++            return NULL;
++         face = nir_iadd(&c->b, face, nir_imul_imm(&c->b, nir_u2u32(&c->b, index), 6));
++      }
++      if (face->num_components != 1) {
++         air_error(c, "intrinsic: air.%s with a %u-component face", n->part[0], face->num_components);
++         return NULL;
++      }
++      return nir_vec3(&c->b, nir_channel(&c->b, coord, 0), nir_channel(&c->b, coord, 1), face);
++   }
+ 
+    if (t->is_array) {
+       if (in->num_operands <= *arg) {
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -1299,8 +1299,10 @@
+    case AIR_OP_CALL: {
+       /* the one call a predicate goes through (air_intrinsics.c): a byte is true if not zero */
+       const struct air_value *callee = in->num_operands ? in->operands[0] : NULL;
+-      if (!callee || !callee->name || in->num_operands < 2 ||
+-          strcmp(callee->name, "air.normalize_function_constant_predicate") ||
++      /* (MPS's library names it with its type, ".i8": 2026-12-18, mps.histogram's predicates were "unknown") */
++      static const char nfcp[] = "air.normalize_function_constant_predicate";
++      if (!callee || !callee->name || in->num_operands < 2 || strncmp(callee->name, nfcp, sizeof nfcp - 1) ||
++          (callee->name[sizeof nfcp - 1] && callee->name[sizeof nfcp - 1] != '.') ||
+           !eval_const_int(c, in->operands[1], depth + 1, &a))
+          return false;
+       *out = a != 0;
+@@ -1494,7 +1496,7 @@
+    AIR_SV_THREAD_POS_GRID, AIR_SV_THREAD_POS_TG, AIR_SV_TG_POS_GRID,
+    AIR_SV_THREADS_PER_TG, AIR_SV_TGS_PER_GRID, AIR_SV_THREAD_INDEX_TG,
+    AIR_SV_THREADS_PER_GRID, AIR_SV_SIMD_LANE, AIR_SV_SIMD_INDEX, AIR_SV_SIMD_WIDTH,
+-   AIR_SV_SIMDS_PER_TG,
++   AIR_SV_SIMDS_PER_TG, AIR_SV_QUAD_LANE, AIR_SV_QUAD_WIDTH, AIR_SV_QUAD_INDEX, AIR_SV_QUADS_PER_TG,
+ };
+ 
+ static const struct { const char *key; enum air_sysval sv; } sysvals[] = {
+@@ -1521,6 +1523,11 @@
+     * CS_MiniClusterCompaction take it as an input) */
+    { "air.thread_execution_width", AIR_SV_SIMD_WIDTH },
+    { "air.simdgroups_per_threadgroup", AIR_SV_SIMDS_PER_TG },
++   /* OnePlus 2 (2026-12-17): quad-groups, four neighbouring lanes of a SIMD-group (SystemCheck's k_more) */
++   { "air.thread_index_in_quadgroup", AIR_SV_QUAD_LANE },
++   { "air.threads_per_quadgroup", AIR_SV_QUAD_WIDTH },
++   { "air.quadgroup_index_in_threadgroup", AIR_SV_QUAD_INDEX },
++   { "air.quadgroups_per_threadgroup", AIR_SV_QUADS_PER_TG },
+ };
+ 
+ static nir_def *
+@@ -1546,6 +1553,15 @@
+    case AIR_SV_THREADS_PER_GRID:
+       return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
+    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
++   case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
++   case AIR_SV_QUAD_WIDTH: return nir_imm_int(&c->b, 4);
++   case AIR_SV_QUAD_INDEX: return nir_ushr_imm(&c->b, nir_load_local_invocation_index(&c->b), 2);
++   case AIR_SV_QUADS_PER_TG: {
++      nir_def *size = nir_load_workgroup_size(&c->b);
++      nir_def *n = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0), nir_channel(&c->b, size, 1)),
++                            nir_channel(&c->b, size, 2));
++      return nir_ushr_imm(&c->b, nir_iadd_imm(&c->b, n, 3), 2);
++   }
+    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
+    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
+    /* ir3 has this one and computes it rather than reading a register:
+@@ -2355,6 +2371,28 @@
+       break;
+    }
+    return air_val_ptr(c, p);
++}
++
++/* An argument behind a function-constant predicate that is FALSE in this pipeline is absent: no binding, no slot
++ * (see the texture case in translate_input). The predicate is evaluated with the pipeline's values; unknown stays
++ * present. 2026-12-17: buffers too -- MPS's image_*_histogram_global_atomics* declare `array_ref<void> buffers` and
++ * `ndArrayParams` behind MPSImageLinkingEnabled, the first an i8 addrspace(1)** whose location is itself a constant
++ * expression; refused, MPS asserted (MPSLibrary.mm:504) and took SystemCheck down in mps.histogram.
++ */
++static bool
++arg_absent(struct air_ctx *c, const struct air_md *node, const char *what, uint64_t index)
++{
++   const struct air_md *fcn = md_key_node(node, "air.function_constant");
++   if (!fcn || !fcn->num_ops || !fcn->ops[0] || fcn->ops[0]->kind != AIR_MD_VALUE ||
++       !fcn->ops[0]->value || fcn->ops[0]->value->kind != AIR_VALUE_GLOBAL)
++      return false;
++   uint64_t on = 1;
++   if (!eval_const_int(c, single_store(c, fcn->ops[0]->value), 0, &on) || (on & 0xff) != 0)
++      return false;
++   const char *an = md_key_str(node, "air.arg_name");
++   air_note(c, "%s %u (%s) is absent in this pipeline: its predicate %s is false", what, (unsigned)index,
++            an ? an : "unnamed", md_str(fcn, 2) ? md_str(fcn, 2) : "?");
++   return true;
+ }
+ 
+ static bool
+@@ -2384,6 +2422,11 @@
+       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+ 
+       struct air_ptr p = { .binding = index, .pointee = t->elem };
++      if (arg_absent(c, node, "buffer", index)) {
++         p.class = AIR_PTR_SSBO;
++         c->params[param] = air_val_ptr(c, p);
++         return true;
++      }
+       enum air_resource_kind rk;
+       switch (as) {
+       case 1: p.class = AIR_PTR_SSBO; rk = AIR_RESOURCE_DEVICE_BUFFER; break;
+@@ -2404,9 +2447,18 @@
+                              (unsigned)index);
+          c->tg_param_plus1 = param + 1;
+          break;
+-      default:
+-         return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
++      default: {
++         /* (what its predicate came to, for the log: MPS's histogram refused with its constants present) */
++         const struct air_md *fcn = md_key_node(node, "air.function_constant");
++         uint64_t on = 0;
++         bool known = fcn && fcn->num_ops && fcn->ops[0] && fcn->ops[0]->kind == AIR_MD_VALUE && fcn->ops[0]->value &&
++                      fcn->ops[0]->value->kind == AIR_VALUE_GLOBAL &&
++                      eval_const_int(c, single_store(c, fcn->ops[0]->value), 0, &on);
++         return air_error(c, "interface: a buffer in address space %u (predicate %s: %s; %u constants)", (unsigned)as,
++                          fcn && md_str(fcn, 2) ? md_str(fcn, 2) : "none", !fcn ? "-" : known ? (on & 0xff ? "true" : "false") : "unknown",
++                          c->options ? c->options->num_constants : 0);
+       }
++      }
+       add_resource(c, rk, index, size, read, write, param, node);
+       c->params[param] = air_val_ptr(c, p);
+       return true;
+@@ -2435,17 +2487,9 @@
+        * pipeline's choice, and the predicate (written by the static initialiser from the constants)
+        * is evaluated here with the pipeline's values (eval_const_int). Unknown stays present.
+        */
+-      const struct air_md *fcn = md_key_node(node, "air.function_constant");
+-      if (fcn && fcn->num_ops && fcn->ops[0] && fcn->ops[0]->kind == AIR_MD_VALUE &&
+-          fcn->ops[0]->value && fcn->ops[0]->value->kind == AIR_VALUE_GLOBAL) {
+-         uint64_t on = 1;
+-         if (eval_const_int(c, single_store(c, fcn->ops[0]->value), 0, &on) && (on & 0xff) == 0) {
+-            const char *an = md_key_str(node, "air.arg_name");
+-            air_note(c, "texture %u (%s) is absent in this pipeline: its predicate %s is false",
+-                     (unsigned)index, an ? an : "unnamed", md_str(fcn, 2) ? md_str(fcn, 2) : "?");
+-            c->params[param] = air_val_ptr(c, p);
+-            return true;
+-         }
++      if (arg_absent(c, node, "texture", index)) {
++         c->params[param] = air_val_ptr(c, p);
++         return true;
+       }
+       add_resource(c, write ? AIR_RESOURCE_IMAGE : AIR_RESOURCE_TEXTURE, index, 0,
+                    sample || read, write, param, node);

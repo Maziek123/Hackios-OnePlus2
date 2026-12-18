@@ -62,6 +62,8 @@ public:
 
 OSDefineMetaClassAndStructors(OP2PlatformExpert, IODTPlatformExpert);
 
+extern "C" void op2_clock_changed(void);      /* bsd/dev/op2_clock.c: remembers the time for the next boot */
+
 static uint64_t sGMTBaseSec = 1794571200ULL; /* Nov 13, 2026 baseline epoch */
 static uint64_t sBootMachTime = 0;
 
@@ -88,6 +90,7 @@ OP2PlatformExpert::setGMTTimeOfDay(long secs)
 		sGMTBaseSec = (uint64_t)secs - elapsed_sec;
 		IOLog("OP2: setGMTTimeOfDay updated baseline epoch to %llu (target %ld)\n",
 		    sGMTBaseSec, secs);
+		op2_clock_changed();
 	}
 }
 

@@ -278,6 +278,19 @@ op2_vtimer_set_decrementer(uint32_t dec_value)
 	}
 }
 
+/*
+ * Seconds since op2_deadline was armed (the kernel's start), by the clock the reset uses. mach_absolute_time() runs from
+ * power-on, so it also holds the time spent in the bootloader and the boot menu. Without a deadline: from power-on.
+ */
+uint64_t op2_kernel_secs(void);
+uint64_t
+op2_kernel_secs(void)
+{
+	uint64_t now;
+	__asm__ volatile ("mrs %0, CNTVCT_EL0" : "=r"(now));
+	return (now > op2_start_cycles ? now - op2_start_cycles : 0) / 19200000ULL;
+}
+
 uint32_t
 op2_vtimer_get_decrementer(void)
 {

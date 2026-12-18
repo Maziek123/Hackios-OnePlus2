@@ -7,6 +7,7 @@ State of 14 December 2026, branch `ios15`. For a person or an agent who picks th
 | This file | State, rules, test rounds, tools, results of every boot, lessons, next steps |
 | [ARCTURUS-PORT.md](ARCTURUS-PORT.md) | Speed, graphics problems and their fixes, the boot settings, the driver builds |
 | [SETUP.md](SETUP.md) | Building and installing from nothing |
+| [SOUND-PLAN.md](SOUND-PLAN.md) | Sound: the phone's parts, the plan, the risks (a test tone ran in TWRP; our kernel starts the sound processor, no sound yet) |
 
 The branch `oldios15` holds this branch as it was before the clean-up of 14 December 2026.
 
@@ -25,7 +26,8 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
 | Wallpapers | HEIC wallpapers open and can be set |
 | Widgets | The Calendar widget draws since the 19:46 boot. Maps shows only its background |
 | Wi-Fi | Works since 15 December, 20:55 boot (`wifi=12`): joins by itself about 3 minutes after the start, internet in apps |
-| Missing | Bluetooth, mobile network, sound, camera, clock chip. iOS starts at 13 November 2026 until the internet sets the clock |
+| Sound | Since 16 December, 19:50 boot (image `sound2`): ringtones and key clicks go through our driver to the speaker amplifier, quiet, volume buttons work. Not yet confirmed by ear. No headphones, earpiece or microphones. `docs/SOUND-PLAN.md` |
+| Missing | Bluetooth, mobile network, camera, clock chip. iOS starts at 13 November 2026 until the internet sets the clock |
 
 ---
 
@@ -143,6 +145,7 @@ python3 tools/op2hfsw.py --adb <serial> write /usr/local/lib/op2mtl.dylib 0 <fil
 | `tools/scaler-test.sh` | Tests the picture scaler on the Mac |
 | `tools/op2applist.py`, `tools/op2hfsgrow.py` | Lists installed apps; makes the iOS volume larger (12.9 to 59.0 GB). Run on the phone 15 December 19:36 (`op2hfsw.py replay` first), `fsck_hfs` clean, booted since. To make it bigger again it needs changes: it refuses a volume whose bitmap does not end exactly with the volume |
 | `tools/op2addapp.py` | Puts an app folder into `/Applications`, then run `op2applist.py`. First use 15 December: TrollStore 2.1.1 (official release, kept in git-ignored `out/trollstore`); it opens, installing an IPA is untested |
+| `tools/op2fsck.sh` | Checks the phone's iOS volume from TWRP on a copy (writes nothing to the phone). Reads the block ranges from the volume itself: a fixed list missed the catalog's new piece on 16 December and reported damage that was not there |
 | `tools/op2netprefs.py` | Adds the missing Wi-Fi network service to iOS's `preferences.plist` |
 | `tools/dsc15/` | Reads iOS 15's shared library cache ([README](../tools/dsc15/README.md)) |
 | `tools/prof/` | Turns profiler lines into function names |
@@ -156,7 +159,7 @@ They come in when Wi-Fi, networking or a shell are ported. None of them has been
 |---|---|
 | `userland/op2netd/`, `tools/op2netd-test/` | The service with the Wi-Fi page, and its test on the Mac |
 | `tools/wifi-sim/`, `tools/gen-wifi-fw.py` | A simulated Wi-Fi chip and access point, and the firmware headers. They now point at the iOS 15 copy of the driver (`OP2Wifi.cpp`, `OP2Ath10k.cpp`, ported 2026-12-14, see [IOS15-WIFI.md](IOS15-WIFI.md)); `build-ios15.sh` runs `gen-wifi-fw.py` |
-| `userland/op2shell/`, `tools/build-op2shell.sh`, `build-toybox.sh`, `build-dropbear.sh`, `usb-console-watch.sh` | Root shell over USB, and SSH |
+| `userland/op2shell/`, `tools/build-op2shell.sh`, `build-toybox.sh`, `build-dropbear.sh`, `usb-console-watch.sh` | Root shell over USB, and SSH (iOS 12). iOS 15: `userland/op2ssh`, `tools/build-op2ssh.sh`, end of `USB-CONSOLE-PLAN.md` |
 | `userland/op2tools/` | Small programs to run on the phone: thread stacks, network tests, opening a link |
 | `userland/op2gpu/`, `tools/deploy-probe.sh` | The GPU self-test program |
 
@@ -185,6 +188,7 @@ Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 |---|---|---|
 | Display | `iokit/Kernel/arm/OP2Framebuffer.cpp`, `OP2Surface.cpp/.h`, `OP2Scaler.cpp` | iOS 15 swap record (792 bytes, id at 0x50), vsync with interval, `op2dispsize=1` (1080×1920), SwapCancel/SwapWait, copy path + double buffering, TE tear check, WLED backlight (`op2bl`: wrong registers, see section 7), brightness slider service `AppleARMBacklight` (`op2blios`, works), display-sleep answered with a Home press (`op2nosleep`), per-minute TL line |
 | Input | `OP2I2C.cpp`, `OP2Digitizer.cpp`, `OP2Buttons.cpp` | touch works; Home service (published from 150 s; earlier presses held); virtual Home strip; touches that start within 48 px of an edge carry FromEdgeTip (0x800, `op2edge=<px>`, 0 = off); chin key polled but its line stays latched |
+| Boot menu | `shim/menu.c` (drawing, choices, boot-args), `shim/menu_hw.c` (panel, keys), `shim/menu_font.h` (made by `tools/mkmenufont.m`), `shim/menu_test.c` (the same menu on the Mac) | **Works on the phone (16 December, 17:38 boot: 79 presses, none misread).** Start, original settings, 6 options, recovery; Volume moves, Power chooses; starts by itself after 10 s (`op2menu=N`, 0 = no menu; 5 s was too short to reach the keys), 60 s after a key, 300 s at most. Choices are saved and used at the next start (`shim/menu_save.c`, `tools/op2menu.py`; 17:50 and 18:00 boots) |
 | Boot logo | `OP2Framebuffer.cpp`, `apple_logo.h`, `tools/mklogo.py`, `tools/logo/` | Both boot stages show the hackios logo (14 December), green and grey on black. With the progress bar the kernel draws it (RGB in `apple_logo.h`, centred on the screen at y=960, bar at y=1145); without the bar iOS draws it from ProgressUI.framework/apple-logo@3x~iphone.png, which is replaced on the phone. iOS centres that picture at y=905, so the PNG has 110 clear rows on top and the logo lands at y=960 as well (measured: 959). No jump between the stages. `python3 tools/mklogo.py [SVG]` makes both from one SVG, plus a preview, in `out/logo/` |
 | Battery and clock chip | `OP2Battery.cpp` (from `main`, 14 December) | PMI8994 fuel gauge and charger as an `IOPMPowerSource`: the status bar shows level and charging. Charger checked every 2 s (a plug or unplug shows within 2 s), full reading every 30 s. Voltage and battery temperature from the fuel gauge's memory read only sometimes; otherwise voltage is estimated from the level and the temperature is the CPU's. The PM8994 RTC is read and counts 1 s/s, not used for the date yet (`op2rtc=0` off) |
 | CPU | `OP2Framebuffer.cpp` (thermal, boost, governor), `bsd/dev/op2_rpm.c`, `osfmk/arm64/start.s`, `osfmk/arm/arm_init.c`, `pexpert/arm/pe_identify_machine.c`, `OP2CPU.cpp` | Up to 4 cores (`cpus=`), 768 MHz; the 1536 MHz step is off by default; thermal cap 70 °C, cutoff 90 °C |
@@ -195,7 +199,7 @@ Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 | Diagnostics | `osfmk/kern/op2_psnap.c`, `op2_prof.c`, `bsd/kern/op2_sectrace.c`, `iokit/Kernel/IOUserClient.cpp` (`op2iolog`), `bsd/kern/kern_exec.c` (`op2noexec`) | see section 3 |
 
 Userdata (flashed 2026-12-05 from `tools/mkop2root15.py`): Accessibility prefs (AssistiveTouch off, Reduce
-Transparency on), `OP2NullAudio.driver`, VirtualAudio parked in `HAL.op2-off`, GPU slots:
+Transparency on), `OP2NullAudio.driver`, Apple's VirtualAudio in `HAL.op2-off`, loaded by our bundle in `HAL`, GPU slots:
 `/System/Library/Extensions/OP2Metal.bundle/OP2Metal` (2 MiB) and `/usr/local/lib/op2mtl.dylib` (24 MiB), each one
 contiguous extent; `op2hfsw.py` writes into them. The volume is journaled and usually
 holds unreplayed transactions after a deadline reset (op2hfsw replays them first; plain data overwrites are safe).
@@ -412,10 +416,95 @@ From the first days, when the CPU drew the screen. What the GPU work taught is i
   Still open.
 * **AssistiveTouch** cuts frames to a third and its blur draws as grey blocks in software: keep it off.
 * **Widget extensions** need sandbox call 4 (container path) to answer for themselves; **SpringBoard** needs the
-  CA_CLIENT work-interval soft-fail; **mediaserverd** has no VAD (VirtualAudio crashes without audio ports), so
-  'aiav' listener requests are rewritten.
+  CA_CLIENT work-interval soft-fail; **mediaserverd** had no VAD until 16 December (VirtualAudio was parked; now back, SOUND-PLAN.md, step 6),
+  so 'aiav' listener requests are rewritten (still on).
+* **Rare bug while boot testing images: blue screen** (seen once, 16 December, 20:02 boot; 1 of 150 logs).
+  - **Looks like:** the boot menu flashes blue and jumps to the right at every redraw; then the panel stays solid blue.
+    iOS runs underneath: remote screenshots are right, but only 8 to 9 fps, and touch is dead.
+  - **What to do:** nothing is broken. Shut iOS down over USB (Settings > General > Shut Down, or wait for the time limit) and
+    boot the same image again: the 20:12 boot of the same file was normal. Do not go looking in the GPU driver.
+  - **How to recognise it in the log:** `OP2I2C: ... reset31 CFG=000003cd IO=00000000` (normal: `CFG=00000000 IO=00000001`)
+    and thousands of `I2C_STATUS error` lines (normal: 1).
+  - **Cause: not proven.** The touch reset pin (GPIO 31) was already wrong before our drivers started, and it is not TWRP's
+    setting (there: output, high). So probably a bad start in the phone's bootloader, which also left the display
+    controller without picture data (solid blue). Not the image (same file), the panel (TWRP's picture was normal) or the
+    notification light alone (on in good boots too). "0 edges" on the TE pin means nothing: many good logs have it.
+  - **Doubt, same evening:** in the next boot (20:12, menu and touch normal) the **panel froze** after about 3.5 minutes,
+    while playing Flappy Bird with sound. iOS, GPU, touch and sound went on (54 fps in the log, remote taps worked, transfers
+    to the panel ended on time, 1 I2C error, 67 C). So perhaps not a rare one-off: two display faults in two boots. New that
+    evening: the sound processor (its VDD_CX vote, amplifier) and the notification light being on since 19:50. Not tested
+    apart yet. The panel is cracked, so the hardware is not excluded either. Pressing Power proved nothing: our kernel was
+    not seen to switch the panel itself off and on.
+  - **Comparison, 20:25 boot:** same image, saved setting `op2adsp=0 op2light=0` (sound and light off): full 480 s, start
+    clean (GPIO 31 high, 1 I2C error), 177 touches, 67 C, picture fine to the end (user). One run proves little: sound
+    and light must still be tested one at a time. The owner says the crack is only in the glass; the LCD was fine before.
+  - **Sound or light?** Sound is the stronger suspect for the freeze: it was playing then, while the light was steady orange,
+    and the light was on in four boots that day without sound. But those ran no Flappy Bird, and the frozen boot is the only
+    one with minutes of playback. Sound does not use the display's memory (ADSP 0x0ca00000, buffers 0xdf400000) or its pins
+    (58 to 60). Shared: the VDD_CX supply, voted to level 6 and never lowered. Sound does not explain the blue boot menu,
+    which comes before our sound code starts. Next test: sound on, light off (`op2light=0`), Flappy Bird for the full run.
+  - **Possible fix:** the boot menu's shim could check GPIO 31 and the display registers at its start, log them and restart
+    the phone when they are wrong. Not built.
+* **Heat (16 December, from the logs; nothing fixed yet).** The user: Android plays the same game without getting warm.
+  - **The hottest spots are the four small CPU cores**, not the GPU: TSENS 7 to 10 (Android's names cpu0 to cpu3) 65 to 67 C,
+    GPU (sensor 12) 61 C after 4 minutes of Flappy Bird. The same sensors in TWRP: 50 to 53 C.
+  - **The CPU never rests for long.** Timer interrupts: 1,400 a second at first, 8,800 in Flappy Bird (about 136 a frame on
+    top of 1,500). Known: the USB loop woke every 1 ms always (`op2_usb_thread`); `waitForFence` spins 2 ms, then looks
+    every 1 ms, because the GPU has no interrupt handler. Not explained: most of the 136 a frame.
+  - **`OP2 PROF` counts timer interrupts, not time.** "95 % kernel" there does not mean 95 % load or 95 % idle. By CPU time
+    (PSNAP 240 to 360 s, Game Over screen) all processes together use about 1.05 cores: game 54 %, backboardd 22 %.
+  - **No deep sleep, no lower voltage, by the code:** idle is plain WFI. Android also has retention and power-down states for each
+    core and the L2 (msm8994-v2-pm.dtsi). We keep the bootloader's 768 MHz and its voltage (about 1.0 V by our notes, not
+    measured); Android's limit for its two lowest voltage steps is 0.9 V. The GPU clock is never switched off when idle.
+  - **Fix 1 works** (`wake1`, 21:08 boot, GPU 390 MHz, `op2tick60=1`): USB loop 120 wake-ups a second instead of about 1,000,
+    home screen down to 720 in all (1,400 at first when Wi-Fi connects, whose loop in `run8` looks every ms: 800 a second).
+    fps: 56.5 (median) in play, 59.5 on a quiet game screen, the first real 60s. Not cooler: 56 to 58 C idle, 69 C after 8 min.
+  - **The 136 a frame explained:** `IODelay(20)` is no spin in this kernel. `cpu_idle_latency` is 0, so `ml_delay_should_spin`
+    says no, and every short delay becomes a timer and two thread switches. `waitForFence` did that 100 times a wait.
+    Applies to every `IODelay` with interrupts on, so drivers' delays are longer and dearer than they look.
+  - **Fix 2 works, but does not cool** (`wake2`, 21:22 boot): `waitForFence` looks 5 times after 20 us, then every 300 us.
+    Timers in the game 9,000 -> 3,400 a second, 59.5 to 60.0 fps for 6 minutes (quiet game screen, nobody playing). The
+    temperature rose as in the run before: 64 C, 67 C, 69 C after 0.4, 1.5, 2.5 minutes of game, 72 C after 5.5 (peak so far,
+    over the 70 C line; the CPU was at 768 MHz all along). **So wake-ups cost frames, they are not the main heater.**
+  - **The GPU step is not the main heater either** (21:34 boot, `wake2` at `gpu_khz=300000`, played for 2.5 minutes): 69 C after
+    2.5 minutes of game, as at 390 MHz; peak 70 C. fps in play 54.4 (median), against 55.8 at 390 MHz.
+  - **Our turbo voltage was 80 mV too high.** PM8994's S8 (small cores) and S11 set 80 mV + 5 mV a step, read in TWRP next to
+    Linux's values: `0xCA` = 1.090 V, `0xB4` = 0.980 V (slave 1, 0x2941 and 0x3241). `op2_cpu_boost` took the steps to start at
+    0 V: its `0xE5`, meant as 1.145 V, was 1.225 V, over the stock ceiling of 1.18 V. It ran in boots until 9 December; off
+    since. Corrected to `0xD5` in `volt1`. "Returns to 1.0 V" was 1.08 V for the same reason.
+  - **The small cores run at 1.000 V** (`OP2 VOLT`, `volt1`, 21:47 boot), the most Android allows at 768 MHz. Its floor there is
+    0.825 V (msm8994-regulator.dtsi, corner 7). This chip's factory start value for the speeds up to 768 MHz is 0.895 V
+    (TWRP: `dmesg | grep cpr_pvs_init`, third number); Android then goes lower by measuring (CPR), which we do not have.
+  - **Fix 3 works: 0.900 V** (`volt2` with `op2apc=900`, 21:55 boot): 10 mV steps over the SAW, each confirmed, read back over
+    SPMI as 0.900 V for the whole 480 s, no freeze, disk OK. Under 890 mV is refused; default 0 = LK's 1.000 V.
+    Peak 65 C against 69 C in the 21:34 boot, same start temperature (53 to 56 C in TWRP). **Not a fair comparison:** played for half a
+    minute instead of 2.5, then the Game Over screen's falling fps. Where both ran at about 35 fps: 65 C against 69 C.
+  - **Fair test, 22:08 boot:** title screen, nobody touching, GPU 390 MHz, 59 to 60 fps in both: **70 C at 0.900 V, 72 C at
+    1.000 V** (21:22 boot). So the core voltage is worth about 2 C. Use this load for heat tests, never the Game Over screen.
+  - **The whole chip is warm, not just the cores:** in the 20:25 boot the sensors without a name and the unused A57 cores were at
+    57 to 62 C, the A53 cores at 65 to 67. So look for something wider: supplies and blocks left on by the bootloader.
+  - **The A57 cores' supply is off under iOS** (`OP2 RAILS`, 17 December, 16:35 boot, twice): S9, S10, S11 enable byte 00, with 80 in TWRP, which
+    runs two of those cores. Not the heater. On under iOS: S1 to S6, S8, S12 and the GPU's pair on PMI8994, S2 and S3 (9d); off: S7, PMI S1.
+  - **Four read-only studies (17 December), main claims checked against code and logs:**
+    - **The heat follows how busy the GPU is, not the CPU.** Rise from the first to a later `OP2 THERM` line, boots of 13 to 16
+      December: GPU under 5 % busy and processes over 100 % of a core: median 1 C (9 boots); GPU 50 % busy or more: median 9 C
+      (12 boots). A correlation: kernels and start temperatures differ.
+    - **The GPU core clock never stops** (`PWR0`: 305 MHz at 0 % busy; nothing in OP2GPU.cpp turns it off; Android gates it
+      between jobs). Not the main heater: the cool boots checked ran it nonstop too.
+    - **Every colour clear is a GPU job of its own** (op2mtl.c, `clear_render_target` in `pass_begin`): probably one of the game's
+      two jobs of about 4.9 ms a frame. Fixed 17 December: GPU busy 70 -> 40 % on the title screen (ARCTURUS-PORT.md, last section); heat still to be measured.
+    - **`gpuCommit` waits for the GPU** (OP2Metal.m): about 10 ms of each 16.7 ms frame. The main reason play drops under 60.
+    - **Deeper idle is not worth it now:** 16 mW in the game, 35 to 45 mW at home by Android's own figures. Before trying it, fix
+      OP2CPU.cpp: LDO CFG1/CFG2/VREF are written at 0x18/0x1c/0x20, Linux has them at 0x0c/0x10/0x04 (cpu_pwr_ctl.c).
+    - **Black bars in remote shots are rows lost on USB** (checked on all saved shots, 17 December), not the page being redrawn. The panel
+      itself could still get a mixed frame: SwapWait polls are told "free" even for a page still being sent. Not proven that it happens.
+    - **The idle home screen is not idle:** iOS asked for display sleep 40 times in the 21:47 boot and `op2nosleep` answers with Home.
+  - Later: deeper idle, a GPU interrupt (each needs the user's OK), the Wi-Fi loop (about 600 a second).
 * **The chin key** (FPC1150, GPIO 90) reads high whatever the pull, also after a power cycle: its interrupt is
   latched and only the TrustZone side clears it over SPI.
+* **Buttons after a start on the home screen:** the button service was only published at the first Home press; with no lock
+  screen that automatic press never comes, so Volume and Power were dead until the user pressed Home (182 s, 19:18 boot on
+  16 December). `OP2Buttons.cpp` now publishes it 10 s after iOS is up (image `sound2`: presses arrive without a Home press).
 * **Power and Volume work on our unit** (15 December; older notes say they are broken). TWRP's `/proc/interrupts` counted
   every press. They are on the PM8994: Power is bit 0 of 0x810 (1 = pressed), Volume Down bit 0 of 0xc110 (GPIO 2) and
   Volume Up bit 0 of 0xc210 (GPIO 3), both 0 = pressed. `OP2Buttons.cpp` reads them and sends them to iOS (snapshot
@@ -476,6 +565,63 @@ From the first days, when the CPU drew the screen. What the GPU work taught is i
 * **`op2noexec=mediaserverd` or `CommCenter` blocks SpringBoard's main thread.** Never refuse those two.
 * **Apple's xnu-8020 release has holes** (headers, PPL and counter code, exports). Our fixes are in their own commits. No
   `corecrypto.kext` either: SHA-256 and random numbers use xnu's own code, the other ciphers are guarded, not working.
+* **White pages in Safari: fixed (16 December, 06:28 boot: fast.com, google.com, apple.com draw completely).** Only floating parts and the bottom strip of
+  a page were drawn; fast.com stayed white. Seen already in the 20:55 boot of 15 December, so not from the disabled
+  services. `IOSurfaceGetPropertyMaximum` reads the answer to IOSurface selector 13: +8 bytes per row, +0xc width,
+  +0x10 height. Our kernel left them 0. WebKit (`IOSurface::maximumSize`) then takes 1024x1024. `TileController`
+  shrinks a tile's width to that (341 points = 1023 pixels) but not its fixed height of 512 points (1536 pixels), and
+  `ImageBufferShareableMappedIOSurfaceBackend::create` gives up on it without a kernel call: no error in any log. Only
+  the last row of tiles is short enough. The kernel now answers 8192x8192 (`OP2_SURFACE_REPORT_DIM`), image
+  `20261216-060205-surface-limits`.
+* **Heavy pages fill the 512 MB GPU pool: fixed** (17:03 boot, image `20261216-063711`). Before (06:28 boot, apple.com and then the keyboard; image `20261216-060205`). A 3.6 MB
+  texture was refused (the keyboard's area stayed black until a touch), and a page tile in scattered memory was handed to
+  the GPU as if it were one block: an SMMU fault, a 2 s stall, GPU recovery #5 (recoveries #1-#4 are the start's own
+  tests). Now (`OP2GPU::mapWindow`) such buffers are mapped page by page at GPU
+  addresses 0xB0000000-0xEFFFFFFF, where no memory is (DRAM ends at 0xac100000). Look for `OP2 GPU WINDOW` in the log.
+* **Boot menu: what to know** (16 December, images `boot-menu`, then `boot-menu-10s`). launchd's `boot-args =` line in the log
+  ends with `op2menu=shown,<ms>,<key presses>,<failed key reads>,<1 = original settings>,<0 nothing to write, 1 saved, 11+ error>`; without it the menu was skipped. The panel part repeats the kernel's own start: Little Kernel leaves
+  VIG0 at 0x3400000, 24-bit; the menu switches it to 32-bit and kicks CTL0. With any other screen state it is skipped. An
+  option only changes `cpus`, `wifi`, `metal`, `op2light`, `op2remote` or `op2_deadline` (5, 8 or 15 minutes, never off); the
+  heat limits are not in it. The shim hands the kernel up to 607 characters, but the image's own line still holds 249.
+  **Time in the menu**: the reset counts from the kernel's start, but the two syncs before it and the Home button's 150 s
+  counted from power-on, so a minute in the menu would have put the last sync 75 s before the reset. All three now use
+  `op2_kernel_secs()`.
+* **Saved settings** (image `boot-menu-save`; works: light off chosen at 17:50, still off at 18:00 with no key pressed). One sector, the last of `misc` (1 MB, zeros before):
+  magic, checksum, start count, and boot-args as text (`wifi=0 cpus=4`) that go over the image's own. Nothing is written
+  until an option is changed; after that the shim writes before every start with saved settings (count + 1, read back) and
+  passes `op2save=<sector>`; the kernel sets the count back to 0 (`op2_menu_clear_tries`) 15 s after
+  iOS draws its first screen (works, 18:56 boot; before it hung on the automatic Home press, which can be missing,
+  next point). A count left over: the menu says so and the original settings start by themselves. Refused words:
+  heat limits, `op2_cpuboost`, `rd`, `emmcroot`, `op2menu`, and any `op2_deadline` outside 300 to 900. Other boot-args can be
+  saved from the Mac in TWRP: `tools/op2menu.py <serial> show|set|clear` (set and clear write to the phone).
+* **Touch dead for a whole boot** (fix of 16 December, image `early-touch`, also in `no-passcode`; booted 18:14: touch works, but no finger was early that time, so the case itself is untested). The HID queue tells backboardd only
+  when it goes from empty to not empty. A finger on the glass before backboardd set its port left events nobody was told
+  about, so no later touch was announced either; after 68 events the log says "queue full". All 3 logs with "queue full"
+  have such a touch (3 others with one stopped before 68 events), none of the 80 or so without. Now the queue is emptied
+  when backboardd connects, in `OP2Buttons` too.
+* **"Enter Passcode" after the power-off slider** (fixed 16 December, image `no-passcode` = `early-touch` + this; 18:14 boot: slider, Power, Cancel: back to the app, no passcode).
+  The key store's device state had `sls` = 0. MobileKeyBag passes it on as `ls`, and `-[SBFMobileKeyBag hasPasscodeSet]` is
+  "`ls` is not 3": iOS believed in a passcode and the phone only looked unlocked. The slider's lock-out (Power while it
+  shows runs `_forceBioLockout`, which asks `hasPasscodeSet`) then showed it. Now 3. Home leaves the screen on older images.
+* **iOS can start on the home screen** (seen 16 December, 18:20 boot). `-[SBStartupTransitionFactory transitionForContext:]`:
+  no passcode and the last power-off was the user's (slider) means home, anything else lock screen. Since `no-passcode`
+  iOS knows there is none. No display-sleep request follows, so no automatic Home press either.
+* **Start time, 16 December**: lock screen 61 to 68 s after power-on without the menu's own time (15 December: 69 to 101 s).
+* **The first keyboard sat 20 points too far right: fixed 16 December** (`OP2Metal` on the phone since 18:20; log: "keyboard: 320 x 216 widened to 360"; first keyboard in Safari, typing and 123 right). Pressing 123 puts it
+  right. iPhones are never 360 points wide: `+[UIKeyboardLayoutStar keyboardSizeForInputMode:screenTraits:keyboardType:]`
+  answers with the 320-point layout, the keys are stretched to 360 later. The saved key image
+  (`~mobile/Library/Caches/com.apple.keyboards/images`, 48-byte header) is right; it is centred in a view that is 40
+  points too wide. That 320 comes from that method is read from the code; that the view grows by auto-resizing is a conclusion
+  from the 20 points, not seen. Fix: `userland/OP2Metal/op2_keyboard.m` answers 360, in every program that loads our Metal
+  bundle (Safari, Settings, Maps), never in SpringBoard, so Spotlight's keyboard keeps it.
+* **WebKit's GPU process crashes when it is done** (15 December, 22:36 boot and 16 December, 06:28 boot): `-[OP2MetalDevice _purgeDevice]` is
+  Apple's own method (`MTLIOAccelCommandBufferStoragePoolPurge`) on a pool we do not have. Not the cause of the white
+  pages. To do: an empty `_purgeDevice` in `OP2Metal.m`.
+* **Black bars in a remote screenshot** are rows lost on USB: compare with "rows missing" on its `OP2 REMOTE: saved` line.
+* **Background services off (15 December, 22:36 boot):** 32 launchd services are disabled in
+  `/private/var/db/com.apple.xpc.launchd/disabled.plist` (widgets, Siri, iCloud, Photos analysis, updates...; lists in
+  `out/disabled/`). Lock screen at 69 s; programs other than the kernel used 319 s of processor time in the first
+  4 minutes against about 520 s before; 156 programs instead of about 209; peak 59 C. One boot only.
 
 ---
 
@@ -486,13 +632,7 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
 1. **Maps widget.** Empty, with only its background colour. Find out if it only misses a network and a location.
 2. **Flappy Bird.** The flash and fade are fixed. In one start the bird rose less and fell slower than usual, cause unknown:
    see ARCTURUS-PORT.md. The silver medal (it was a red X) has not been seen by a player yet.
-3. **App Library.** Black background at rest. Reduce Transparency is off on the phone since 14 December, 20:47 boot
-   (`out/deploy-20261214-blur`; way back: `kernel-backup/blur-20261214/pre`). The dock and Spotlight now blur, and the App
-   Library's blur is right **while swiping**. At rest iOS swaps in a snapshot: SpringBoard
-   `-[SBHomeScreenBackdropView homeScreenBlurredContentSnapshotImage]` (0x1b19182f4) calls 0x1b18ad108, which makes a
-   1080x1920 IOSurface. The log shows it empty when freed (`SURF PROBE ... nz 0/256`), and backboardd logs no GPU texture for
-   it. Next: find how backboardd fills that surface (read on from 0x1b18ad524, then QuartzCore's render server).
-   `tools/dsc15/objc15.py` lists and disassembles Objective-C methods.
+3. **App Library.** The black background is fixed since 17 December (row alignment, see ARCTURUS-PORT.md).
    - **Control Center and Notification Center do not open** (user, and swipes from y=2 and y=1918 over USB). Since 14
      December, 21:20 boot, touches that start at an edge carry FromEdgeTip (0x800): UIKit's
      `_UIEventHIDTouchEdgeTypeForHIDEvent` (0x1827fa9f0) reads the finger event's mask (0x800 = edge type 1, 0x1000 = 2,
@@ -607,3 +747,21 @@ any difference; the first 64 real writes and then every 128th are read back.
 Median start 13-15 December: 99 s with Wi-Fi on (7 boots), 88 s without (45 boots, best 78 s). Reads are next: 40 s.
 Ideas: 1536 MHz only until the lock screen (needs the user's
 OK), shorten the 9 s wait.
+
+## Findings of 17 December (tried on the phone only where it says so)
+
+Patches: `kernel-backup/fan-20261217/` (not in git). All apply to today's tree. One kernel change per boot; those marked "OK" write new
+hardware registers or change the phone and need the user's OK.
+
+| Subject | Found | Ready |
+|---|---|---|
+| Edge swipes | The touch driver sent eventMask 7 on every move; backboardd then gives each move a new touch identity, so a swipe never gets a length | **Works** (17:30 boot, snapshot `edge1`): Notification Center, Control Center, back swipe, by remote swipes |
+| Heat | The GPU's hardware clock gating was never switched on; Linux does it for this chip | **In the `all1` image, on by default** (`gpu_init=17`: off); ran 480 s. Effect on heat not measured |
+| Heat | `aggregated` used 54-70 s of CPU in 3 of 8 boots: check for it before comparing temperatures | `heat/2` (OK) |
+| Heat | CPU time per program in the log | In `all1`: lines `OP2 LOAD` and `PSNAP K` |
+| Torn strips | Polling SwapWait says "free" for a page still being sent. Unproven | In `all1`: overlaps **did** happen; **fixed in `hold1`** (0 of 953). See ARCTURUS-PORT.md |
+| Clock | The PM8994 counter runs on: real time = counter + about 1795716330 s | In `all1` (`op2clock=0`: off); **works**: right from the start at the 18:01 boot; time zone set to the Mac's (`/private/var/db/timezone/localtime`, was US/Pacific) |
+
+`all1` also has the calmer Wi-Fi polling (`op2wifipace=1`: old). Not done: `aggregated` off.
+
+The phone's time zone link points to US/Pacific. Graphics: the last two sections of [ARCTURUS-PORT.md](ARCTURUS-PORT.md).

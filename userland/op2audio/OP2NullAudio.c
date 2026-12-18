@@ -5,8 +5,10 @@
  * built-in device stack (VirtualAudio over AppleEmbeddedAudio/IOAudio2 kernel drivers) has nothing under it, so
  * mediaserverd never got a usable device. This plug-in, loaded by CoreAudio from
  * /Library/Audio/Plug-Ins/HAL/OP2NullAudio.driver, publishes one built-in output device: 48 kHz, stereo,
- * 32-bit float. It keeps time from the host clock and discards the samples. Everything else in the system
- * (audio sessions, AVPlayer clocks) can then run as if there were a speaker.
+ * 32-bit float. It keeps time from the host clock (the sound hardware runs from the same crystal). Everything else in
+ * the system (audio sessions, AVPlayer clocks) can then run as if there were a speaker.
+ * 2026-12-16 (iOS 15): the samples go to /dev/op2audio (kernel: bsd/dev/op2_audio.c), 16 bit. Without that device they
+ * are thrown away, as before.
  *
  * Objects: plug-in (1) -> device (2) -> output stream (3). No controls.
  */
@@ -17,6 +19,8 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define kPlugIn       kAudioObjectPlugInObject   /* 1 */
 #define kDevice       2
@@ -24,7 +28,15 @@
 #define kRate         48000.0
 #define kChannels     2
 #define kPeriod       512                         /* zero time stamp period, frames */
+#define kLatency      2880                        /* frames from here to the speaker: 5 buffers of 10 ms, 10 ms of reserve */
+#ifdef OP2_IOS15
+/* 2026-12-16: iOS 15's VirtualAudio knows its devices by UID: "Speaker" becomes the built-in speaker (virtualaudio/) */
+#define kDeviceUID    "Speaker"
+#include "op2log.h"
+#else
 #define kDeviceUID    "OP2NullAudio_Device"
+#define op2_log(...)  ((void)0)
+#endif
 #define kModelUID     "OP2NullAudio_Model"
 
 static AudioServerPlugInHostRef gHost;
@@ -173,9 +185,9 @@ propSize(AudioObjectID obj, const AudioObjectPropertyAddress *a)
 		case kAudioDevicePropertyModelUID:
 			return sizeof(CFStringRef);
 		case kAudioObjectPropertyOwnedObjects:
-			return (a->mScope == kAudioObjectPropertyScopeInput) ? 0 : sizeof(AudioObjectID);
+			return (a->mScope == kAudioObjectPropertyScopeInput) ? 1 : sizeof(AudioObjectID);   /* input: none */
 		case kAudioDevicePropertyStreams:
-			return (a->mScope == kAudioObjectPropertyScopeInput) ? 0 : sizeof(AudioObjectID);
+			return (a->mScope == kAudioObjectPropertyScopeInput) ? 1 : sizeof(AudioObjectID);   /* input: none */
 		case kAudioObjectPropertyControlList:
 			return 0 + 1;   /* present, empty: handled below */
 		case kAudioDevicePropertyTransportType:
@@ -224,11 +236,37 @@ propSize(AudioObjectID obj, const AudioObjectPropertyAddress *a)
 	return 0;
 }
 
+/* what is asked of us and we do not have, once each: the list of what VirtualAudio still misses */
+static void
+missing(const char *how, AudioObjectID obj, const AudioObjectPropertyAddress *a)
+{
+	static struct { UInt32 obj, sel, scope; } seen[96];
+	static unsigned n;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&lock);
+	unsigned i;
+	for (i = 0; i < n; i++)
+		if (seen[i].obj == obj && seen[i].sel == a->mSelector && seen[i].scope == a->mScope)
+			break;
+	if (i == n && n < 96) {
+		seen[n].obj = obj; seen[n].sel = a->mSelector; seen[n].scope = a->mScope;
+		n++;
+		op2_log("speaker: %s '%c%c%c%c' scope '%c%c%c%c' element %u of object %u: not there", how,
+		    (char)(a->mSelector >> 24), (char)(a->mSelector >> 16), (char)(a->mSelector >> 8), (char)a->mSelector,
+		    (char)(a->mScope >> 24), (char)(a->mScope >> 16), (char)(a->mScope >> 8), (char)a->mScope,
+		    (unsigned)a->mElement, (unsigned)obj);
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 static Boolean
 HasProperty(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, const AudioObjectPropertyAddress *a)
 {
 	(void)d; (void)pid;
-	return propSize(obj, a) != 0;
+	if (propSize(obj, a) != 0)
+		return true;
+	missing("asked for", obj, a);
+	return false;
 }
 
 static OSStatus
@@ -251,8 +289,10 @@ GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, 
 {
 	(void)d; (void)pid; (void)qs; (void)q;
 	UInt32 n = propSize(obj, a);
-	if (n == 0)
+	if (n == 0) {
+		missing("size of", obj, a);
 		return kAudioHardwareUnknownPropertyError;
+	}
 	*out = (n == 1) ? 0 : n;   /* 1 = present but empty */
 	return 0;
 }
@@ -294,7 +334,12 @@ GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, cons
 		case kAudioDevicePropertyModelUID: PUT(CFStringRef, CFSTR(kModelUID));
 		case kAudioDevicePropertyRelatedDevices: PUT(AudioObjectID, kDevice);
 		case kAudioObjectPropertyOwnedObjects:
-		case kAudioDevicePropertyStreams: PUT(AudioObjectID, kStream);
+		case kAudioDevicePropertyStreams:
+			if (a->mScope == kAudioObjectPropertyScopeInput) {
+				*outSize = 0;
+				return 0;
+			}
+			PUT(AudioObjectID, kStream);
 		case kAudioObjectPropertyControlList: *outSize = 0; return 0;
 		case kAudioDevicePropertyTransportType: PUT(UInt32, kAudioDeviceTransportTypeBuiltIn);
 		case kAudioDevicePropertyClockDomain: PUT(UInt32, 0);
@@ -302,7 +347,7 @@ GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, cons
 		case kAudioDevicePropertyDeviceIsRunning: PUT(UInt32, gIORunning > 0);
 		case kAudioDevicePropertyDeviceCanBeDefaultDevice:
 		case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: PUT(UInt32, 1);
-		case kAudioDevicePropertyLatency:
+		case kAudioDevicePropertyLatency: PUT(UInt32, kLatency);
 		case kAudioDevicePropertySafetyOffset:
 		case kAudioDevicePropertyIsHidden: PUT(UInt32, 0);
 		case kAudioDevicePropertyZeroTimeStampPeriod: PUT(UInt32, kPeriod);
@@ -361,12 +406,45 @@ SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, cons
 	return kAudioHardwareUnsupportedOperationError;
 }
 
-/* ---------------------------------------------------------------- IO: keep time, drop samples */
+/* ---------------------------------------------------------------- IO: keep time, pass the samples on */
+
+static int gDev = -1;                             /* /dev/op2audio, only the IO thread uses it */
+static UInt64 gDevTry;                            /* when it may be tried again */
+
+static void
+passOn(const float *in, UInt32 frames)
+{
+	static int16_t out[2 * 1024];
+	if (gDev < 0) {
+		UInt64 now = mach_absolute_time();
+		if (now < gDevTry)
+			return;
+		gDevTry = now + (UInt64)(gHostTicksPerFrame * kRate);   /* once a second: it appears some time after the start */
+		gDev = open("/dev/op2audio", O_WRONLY | O_CLOEXEC);
+		if (gDev < 0)
+			return;
+	}
+	while (frames) {
+		UInt32 n = frames < 1024 ? frames : 1024;
+		for (UInt32 i = 0; i < 2 * n; i++) {
+			float v = in[i] * 32767.0f;
+			out[i] = v >= 32767.0f ? 32767 : v <= -32767.0f ? -32767 : v == v ? (int16_t)v : 0;
+		}
+		if (write(gDev, out, n * 4) < 0) {
+			close(gDev);
+			gDev = -1;
+			return;
+		}
+		in += 2 * n;
+		frames -= n;
+	}
+}
 
 static OSStatus
 StartIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 {
 	(void)d; (void)dev; (void)client;
+	op2_log("speaker: start (client %u)", (unsigned)client);
 	pthread_mutex_lock(&gLock);
 	if (gIORunning++ == 0) {
 		gAnchorHost = mach_absolute_time();
@@ -380,6 +458,7 @@ static OSStatus
 StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client)
 {
 	(void)d; (void)dev; (void)client;
+	op2_log("speaker: stop (client %u)", (unsigned)client);
 	pthread_mutex_lock(&gLock);
 	if (gIORunning > 0)
 		gIORunning--;
@@ -427,8 +506,10 @@ static OSStatus
 DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream, UInt32 client, UInt32 op,
     UInt32 frames, const AudioServerPlugInIOCycleInfo *ci, void *main, void *secondary)
 {
-	(void)d; (void)dev; (void)stream; (void)client; (void)op; (void)frames; (void)ci; (void)main; (void)secondary;
-	return 0;   /* the samples go nowhere */
+	(void)d; (void)dev; (void)stream; (void)client; (void)ci; (void)secondary;
+	if (op == kAudioServerPlugInIOOperationWriteMix && main)
+		passOn(main, frames);
+	return 0;
 }
 
 static OSStatus

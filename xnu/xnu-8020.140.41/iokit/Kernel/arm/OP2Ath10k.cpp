@@ -5426,7 +5426,19 @@ run8(char *res, size_t len, uint32_t stay_ms)
 			why = "the time set for this run ended";
 			break;
 		}
-		IOSleep(now - last < 1000u ? 1u : 3u);
+		/*
+		 * 2026-12-17 (heat): this was 1 ms for a second after every frame, then 3 ms. One stray broadcast a second kept
+		 * it at 1 ms for good: 330 to 460 wake-ups a second in the game boots of 16 December, and each turn reads 127
+		 * uncached receive descriptors. Now 1 ms for 100 ms after a frame, 3 ms up to a second, then 8 ms. A frame that
+		 * arrives in a quiet spell waits 8 ms at most. op2wifipace=1: as before.
+		 */
+		static int sOldPace = -1;
+		if (sOldPace < 0) {
+			sOldPace = 0;
+			PE_parse_boot_argn("op2wifipace", &sOldPace, sizeof(sOldPace));
+		}
+		uint32_t quiet = now - last;
+		IOSleep(sOldPace == 1 ? (quiet < 1000u ? 1u : 3u) : (quiet < 100u ? 1u : quiet < 1000u ? 3u : 8u));
 	}
 	uint32_t up_s = (ms_since_power_on() - t0) / 1000u;
 	gWlUp = false;
@@ -5738,6 +5750,7 @@ mgr_poll_connected(char *res, size_t len)
 static bool
 run_manager(char *res, size_t len, uint32_t limit_ms)
 {
+	thread_set_thread_name(current_thread(), "op2.wifi");
 	gManager = true;
 	gStep = "mgr";
 	mgr_publish_scan();

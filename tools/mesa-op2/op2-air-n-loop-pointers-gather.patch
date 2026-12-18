@@ -1,0 +1,113 @@
+AIR front end (2026-12-18): a pointer stepped round a loop of more than one block kept its first value (the back edge was dropped because the latch was not yet marked live): MPS matrix products and the colour histogram read the same rows/bins every trip. And a compute gather sets uses_texture_gather, so fd4 gives the gather a plain swizzle (an R8 gather returned r,0,0,1).
+
+--- a/src/compiler/air/air_intrinsics.c
++++ b/src/compiler/air/air_intrinsics.c
+@@ -2704,6 +2704,15 @@
+          srcs[nsrc++] = (nir_tex_src){ .src_type = nir_tex_src_offset,
+                                        .src = nir_src_for_ssa(nir_u2u32(&c->b, offset)) };
+       op = nir_texop_tg4;
++      /* nir_shader_gather_info does not run on this path, and on the A4xx this flag is what
++       * makes a gather right: fd4_launch_grid and fd4_draw_vbo put the views' swizzles in the
++       * shader key only when it is set, and ir3 then points the gather at an extra texture
++       * state with the identity swizzle (fixup_tg4). Without it gather4r reads through the
++       * view's own swizzle -- R8's (X, 0, 0, 1) -- and returns (r, 0, 0, 1): MPS's
++       * image_r_histogram_global_atomics_2x2 counted two zeros and a one for every 2x2
++       * block (2026-12-18: R8 bin 0 2048, want 16).
++       */
++      c->nir->info.uses_texture_gather = true;
+    } else {
+       /* read: a fetch by integer coordinate, with a level or a sample. Neither
+        * has to be a constant -- read_texture_2d_ms is called with a computed
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -5523,12 +5523,26 @@
+ 
+ static bool
+ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
+-                    const int *taken_succ, unsigned my_block)
++                    const int *taken_succ, const int *rpo_pos, unsigned my_block)
+ {
+    struct air_val *first = NULL;
+    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
++   bool computed_twice = false;   /* offsets same_ptr cannot equate, both already translated */
+    for (unsigned k = 0; k < in->num_operands; k++) {
+-      if (!in->targets[k] || !live[in->targets[k]->index])
++      if (!in->targets[k])
++         continue;
++      /* NOT LIVE YET is not dead. `live` is filled as the walk goes, and the walk reaches a
++       * loop header before its latch, so over a BACK EDGE the source block is always still
++       * false here. Skipping it dropped every pointer stepped round a loop: MPS's
++       * image_rgb_histogram_global_atomics_2x2 walks `phi [%4, entry], [gep %p, numBins]`
++       * over its three channels, the phi resolved to %4 alone, and red, green and blue all
++       * counted into the red histogram (2026-12-18: BGRA red bin 0 48, want 16). A block
++       * behind this one in the walk and not live is never entered; one ahead of it is
++       * undecided, and its operand is carried -- stored, and checked, when the edge is.
++       */
++      const unsigned src = in->targets[k]->index;
++      const bool ahead = rpo_pos[src] >= 0 && rpo_pos[src] >= rpo_pos[my_block];
++      if (!live[src] && !ahead)
+          continue;
+       /* AND THE EDGE, not just the block. A block whose branch folded still
+        * EXECUTES -- it is live -- but one of its two edges does not exist, and
+@@ -5545,6 +5559,8 @@
+          continue;
+       if (undef_operand(in->operands[k]))
+          continue;
++      if (in->operands[k] == &in->base)
++         continue;   /* the phi itself round the loop: it names what the other operands name */
+       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+       if (!e) {
+          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
+@@ -5563,7 +5579,7 @@
+          return air_error(c, "instruction: a phi between pointers that name different "
+                              "places, which would have to be chosen at run time");
+       else if (!same_ptr(&first->ptr, &v->ptr))
+-         carried = true;
++         carried = computed_twice = true;
+    }
+    if (!first && carried)
+       return air_error(c, "instruction: a phi of pointers whose operand comes in over "
+@@ -5581,9 +5597,16 @@
+     */
+    const enum air_ptr_class cl = first->ptr.class;
+    if (first->ptr.is_image || (cl != AIR_PTR_UBO && cl != AIR_PTR_SSBO && cl != AIR_PTR_SHARED &&
+-                               cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA))
++                               cl != AIR_PTR_SCRATCH && cl != AIR_PTR_CONSTANT_DATA)) {
++      /* a texture, a sampler or a slot carried round a loop is a handle that cannot step:
++       * what it was before back edges were counted (the back edge was skipped then) */
++      if (!computed_twice) {
++         air_set(c, &in->base, first);
++         return true;
++      }
+       return air_error(c, "instruction: a phi of a pointer that is not into memory (class %u) "
+                           "and changes round a loop or is computed twice", (unsigned)cl);
++   }
+    nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+    nir_def *reg = nir_decl_reg(&entry, 1, 32, 0);
+    _mesa_hash_table_insert(c->phi_regs, in, reg);
+@@ -5646,6 +5669,16 @@
+    unsigned *order = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
+    unsigned num_order = reverse_post_order(c, f, order);
+ 
++   /* where each block stands in the walk, or -1 for one the entry cannot reach: a phi's
++    * operand from a block at or after the phi's own comes in over a back edge
++    * (resolve_pointer_phi)
++    */
++   int *rpo_pos = rzalloc_array(c->mem_ctx, int, MAX2(f->num_blocks, 1));
++   for (unsigned i = 0; i < f->num_blocks; i++)
++      rpo_pos[i] = -1;
++   for (unsigned oi = 0; oi < num_order; oi++)
++      rpo_pos[order[oi]] = (int)oi;
++
+    /* WHICH BLOCKS ARE ENTERED, which is not the same as which are reachable
+     * in the CFG. A branch whose condition is already decided while translating
+     * -- a function constant, through the program-scope variable the module's
+@@ -5700,7 +5733,7 @@
+          if (in->op != AIR_OP_PHI)
+             continue;
+          if (in->base.type->kind == AIR_TYPE_POINTER) {
+-            if (!resolve_pointer_phi(c, in, live, taken_succ, bi))
++            if (!resolve_pointer_phi(c, in, live, taken_succ, rpo_pos, bi))
+                return false;
+             continue;
+          }

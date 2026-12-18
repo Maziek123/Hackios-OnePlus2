@@ -63,6 +63,14 @@ extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);
 #define OP2_GCC_BLSP1_QUP6_I2C_CBCR     0x08C8   /* clock-gcc-8994.c BLSP1_QUP6_I2C_APPS_CBCR */
 #define OP2_GCC_BLSP1_QUP6_I2C_CMD_RCGR 0x08E0
 #define OP2_GCC_BLSP1_QUP6_I2C_CFG_RCGR 0x08E4
+/* 2026-12-16: loudspeaker amplifier TFA9890 @0x36 on i2c_5 = BLSP2 QUP5, pins GPIO 83/84 func 3 (docs/SOUND-PLAN.md) */
+#define OP2_QUP_AMP_PHYS                0xf9967000ULL
+#define OP2_GCC_BLSP2_AHB_CBCR          0x0944
+#define OP2_GCC_BLSP2_QUP5_I2C_CBCR     0x0B88
+#define OP2_GCC_BLSP2_QUP5_I2C_CFG_RCGR 0x0BA4
+#define OP2_GCC_BRANCH_ENA_VOTE         0x1484
+#define OP2_GCC_VOTE_BLSP2_AHB          (1U << 15)
+#define OP2_TFA_ADDR                    0x36
 #define OP2_GCC_CBCR_ENABLE             (1U << 0)
 #define OP2_GCC_CBCR_CLK_OFF            (1U << 31)
 
@@ -119,6 +127,7 @@ enum {
 
 /* 400 kHz from 19.2 MHz: fs_div = (19200000/400000/2)-3 = 21, hs_div = 3 */
 #define OP2_QUP_CLK_CTL_400K    ((3U << 8) | 21U)
+#define OP2_QUP_CLK_CTL_100K    ((3U << 8) | 93U)   /* Android's speed for the amplifier */
 #define OP2_SYNA_ADDR           0x20
 #define OP2_S1302_ADDR          0x20   /* same 7-bit address, other bus (QUP6) */
 #define OP2_S1302_ATTN_GPIO     67
@@ -130,6 +139,15 @@ class OP2I2C : public IOService {
 	volatile uint32_t *fGcc;
 	volatile uint32_t *fTlmm;
 	volatile uint32_t *fQup6;      /* S1302 cap keys; NULL when off */
+	volatile uint32_t *fQupAmp;    /* loudspeaker amplifier; NULL when off */
+	void ampProbe(void);
+	bool ampBus(bool on);
+	int  ampRd(uint8_t reg);
+	bool ampWr(uint8_t reg, uint16_t v);
+public:
+	int  ampOn(void);
+	void ampOff(void);
+private:
 	bool fCapOn;
 	uint32_t fQFail, fQFailA, fQFailB;   /* 2026-12-08: last qupWrRd failure: step (1 RUN1, 2 PAUSE, 3 RUN2, 4 I2C_STATUS, 5 ERROR_FLAGS, 6 timeout, 7 IN underrun) and its registers */
 	uint8_t fCapF01Data;           /* S1302 F01 data base, page 0 (0x13 on OnePlus 2) */
@@ -191,6 +209,159 @@ OP2I2C::gccBranchOn(uint32_t cbcr)
 	}
 	IOLog("OP2I2C: GCC CBCR 0x%x stuck OFF (0x%08x)\n", cbcr, v);
 	return false;
+}
+
+/*
+ * The loudspeaker amplifier (TFA9890 on its own bus). One caller at a time: first start(), later only the sound thread.
+ * Its permanent memory (registers 0x0b, 0x62, 0x80) is never written.
+ */
+bool
+OP2I2C::ampBus(bool on)
+{
+	if (!on) {
+		wr(fGcc, OP2_GCC_BLSP2_QUP5_I2C_CBCR, rd(fGcc, OP2_GCC_BLSP2_QUP5_I2C_CBCR) & ~OP2_GCC_CBCR_ENABLE);
+		wr(fGcc, OP2_GCC_BRANCH_ENA_VOTE, rd(fGcc, OP2_GCC_BRANCH_ENA_VOTE) & ~OP2_GCC_VOTE_BLSP2_AHB);
+		return true;
+	}
+	uint32_t rcg = rd(fGcc, OP2_GCC_BLSP2_QUP5_I2C_CFG_RCGR), ahb = 0;
+	if (!fQupAmp || (rcg & 0x71F) > 1) {        /* source XO, divider 1: 19.2 MHz */
+		op2_keep("OP2I2C: amplifier: bus clock setting 0x%x is not 19.2 MHz", rcg);
+		return false;
+	}
+	wr(fGcc, OP2_GCC_BRANCH_ENA_VOTE, rd(fGcc, OP2_GCC_BRANCH_ENA_VOTE) | OP2_GCC_VOTE_BLSP2_AHB);
+	for (int i = 0; i < 100; i++) {
+		ahb = rd(fGcc, OP2_GCC_BLSP2_AHB_CBCR);
+		if (!(ahb & OP2_GCC_CBCR_CLK_OFF)) {
+			break;
+		}
+		IOSleep(1);
+	}
+	if ((ahb & OP2_GCC_CBCR_CLK_OFF) || !gccBranchOn(OP2_GCC_BLSP2_QUP5_I2C_CBCR)) {
+		op2_keep("OP2I2C: amplifier: bus clock does not start (0x%x)", ahb);
+		ampBus(false);
+		return false;
+	}
+	for (int pin = 83; pin <= 84; pin++) {      /* function 3, 2 mA, no pull */
+		wr(fTlmm, OP2_TLMM_CFG(pin), (rd(fTlmm, OP2_TLMM_CFG(pin)) & ~0x3FFU) | (3U << OP2_TLMM_CFG_FUNC_SHFT));
+	}
+	return true;
+}
+
+/* -1 = failed */
+int
+OP2I2C::ampRd(uint8_t reg)
+{
+	uint8_t v[2] = { 0, 0 };
+	return qupWrRd(OP2_TFA_ADDR, &reg, 1, v, 2, fQupAmp) == 0 ? (v[0] << 8 | v[1]) : -1;
+}
+
+bool
+OP2I2C::ampWr(uint8_t reg, uint16_t v)
+{
+	uint8_t b[3] = { reg, (uint8_t)(v >> 8), (uint8_t)v };
+	return qupWrRd(OP2_TFA_ADDR, b, 3, NULL, 0, fQupAmp) == 0;
+}
+
+/*
+ * On, without the chip's own sound processor and with its voltage booster off: Linux's tfa989x.c, TFA9890. Quieter than
+ * Android, and the chip does not watch the loudspeaker: op2_snd_core.h limits the level. The sound clock must run.
+ */
+int
+OP2I2C::ampOn(void)
+{
+	int rc = 1, v, st = 0;
+	if (!ampBus(true)) {
+		return 1;
+	}
+	if ((v = ampRd(0x03)) < 0 || (v & 0xff) != 0x80) {
+		op2_keep("OP2I2C: amplifier: revision 0x%x", v);
+		rc = 2;
+	} else if (!ampWr(0x09, 0x0002)) {                               /* reset its registers */
+		rc = 3;
+	} else {
+		IOSleep(2);
+		bool ok = ampWr(0x40, 0x5a6b) && (v = ampRd(0x59)) >= 0 && ampWr(0x59, (uint16_t)(v | 3)) &&
+		    ampWr(0x40, 0) && ampWr(0x46, 0x7be1);
+		ok = ok && (v = ampRd(0x04)) >= 0 && ampWr(0x04, (uint16_t)((v & 0x0f3f) | 0x8000));   /* 48 kHz, left input, direct */
+		ok = ok && (v = ampRd(0x0a)) >= 0 && ampWr(0x0a, (uint16_t)((v & ~0x7e00) | 0x0200));  /* 8 ohm, booster follows */
+		ok = ok && (v = ampRd(0x09)) >= 0 && ampWr(0x09, (uint16_t)((v & ~0x005c) | 0x0001));  /* all off, still asleep */
+		/* nothing is switched on unless the booster and the chip's own processor really are off */
+		ok = ok && (v = ampRd(0x09)) >= 0 && (v & 0x005d) == 0x0001;
+		ok = ok && ampWr(0x09, (uint16_t)(v & ~0x0001));              /* wake */
+		for (int i = 0; ok && i < 50; i++) {                          /* its clock follows ours */
+			st = ampRd(0x00);
+			if (st >= 0 && (st & 0x0002)) {
+				break;
+			}
+			IOSleep(2);
+		}
+		if (!ok) {
+			rc = 4;
+		} else if (st < 0 || !(st & 0x0002)) {
+			rc = 5;                                                   /* no sound clock */
+		} else if (!ampWr(0x09, (uint16_t)((v & ~0x0001) | 0x0008))) { /* output on */
+			rc = 6;
+		} else {
+			IOSleep(10);
+			op2_keep("OP2I2C: amplifier on: status 0x%04x, 0x04=%04x 0x06=%04x 0x09=%04x 0x0a=%04x 0x80=%04x", ampRd(0x00),
+			    ampRd(0x04), ampRd(0x06), ampRd(0x09), ampRd(0x0a), ampRd(0x80));
+			rc = 0;
+		}
+	}
+	if (rc) {
+		op2_keep("OP2I2C: amplifier: switching on failed (%d), status 0x%x", rc, st);
+		ampOff();
+	}
+	return rc;
+}
+
+void
+OP2I2C::ampOff(void)
+{
+	int v = ampRd(0x09);
+	bool ok = v >= 0 && ampWr(0x09, (uint16_t)(v & ~0x0008));
+	IOSleep(2);
+	ok = ok && ampWr(0x09, (uint16_t)((v & ~0x0008) | 0x0001));
+	if (!ok) {
+		op2_keep("OP2I2C: amplifier: switching off failed");
+	}
+	ampBus(false);
+}
+
+static OP2I2C *op2_amp_owner;
+
+extern "C" int op2_amp_on(void);
+extern "C" void op2_amp_off(void);
+int
+op2_amp_on(void)
+{
+	return op2_amp_owner ? op2_amp_owner->ampOn() : -1;
+}
+
+void
+op2_amp_off(void)
+{
+	if (op2_amp_owner) {
+		op2_amp_owner->ampOff();
+	}
+}
+
+/* At start: reads revision and status, writes nothing to the amplifier. op2adsp=0 skips it. */
+void
+OP2I2C::ampProbe(void)
+{
+	uint32_t on = 1;
+	PE_parse_boot_argn("op2adsp", &on, sizeof(on));
+	fQupAmp = on ? (volatile uint32_t *)ml_io_map(OP2_QUP_AMP_PHYS, 0x1000) : NULL;
+	if (!fQupAmp || !ampBus(true)) {
+		return;
+	}
+	int rev = ampRd(0x03), st = ampRd(0x00);
+	ampBus(false);
+	op2_keep("OP2I2C: amplifier TFA9890: revision 0x%04x (expected 0x0080), status 0x%04x", rev, st);
+	if (rev >= 0 && (rev & 0xff) == 0x80) {
+		op2_amp_owner = this;
+	}
 }
 
 bool
@@ -267,7 +438,7 @@ OP2I2C::qupWrRd(uint8_t addr, const uint8_t *wbuf, uint32_t wlen,
 		    rd(q, kQupState));
 		return -1;
 	}
-	wr(q, kQupI2cClkCtl, OP2_QUP_CLK_CTL_400K);
+	wr(q, kQupI2cClkCtl, q == fQupAmp ? OP2_QUP_CLK_CTL_100K : OP2_QUP_CLK_CTL_400K);
 	if (!qupSetState(q, kQupPauseState)) {
 		fQFail = 2; fQFailA = rd(q, kQupState); fQFailB = rd(q, kQupErrorFlags);
 		IOLog("OP2I2C: PAUSE failed, state 0x%x\n",
@@ -648,6 +819,7 @@ OP2I2C::pollLoop(void)
 	bool nudgeDown = false, nudgeStopped = false;
 	uint32_t nudgePostsAtStart = 0xffffffff;
 
+	thread_set_thread_name(current_thread(), "op2.touch");
 	IOLog("OP2I2C: touch poll thread started (20ms)\n");
 	for (;;) {
 		IOSleep(20);
@@ -1038,6 +1210,8 @@ OP2I2C::start(IOService *provider)
 	synaProbe();
 	synaInit();
 	capInit();   /* S1302 cap keys on QUP6; a failure only turns them off */
+
+	ampProbe();  /* reads the loudspeaker amplifier's revision, nothing else */
 
 	thread_t th = THREAD_NULL;
 	kern_return_t kr = kernel_thread_start(OP2I2C::pollThread, this, &th);

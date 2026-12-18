@@ -1,0 +1,37 @@
+--- a/src/gallium/drivers/freedreno/a4xx/fd4_gmem.c
++++ b/src/gallium/drivers/freedreno/a4xx/fd4_gmem.c
+@@ -653,6 +653,26 @@
+    fd_wfi(batch, ring);
+ }
+ 
++/* OnePlus 2 (2026-12-17): the end of a sysmem job. Linux's kernel ends every job with CACHE_FLUSH_TS; ours writes its fence
++ * with a plain CP_MEM_WRITE once the GPU is idle, so the last pixels could still sit in the colour cache when the job counted
++ * as done: waittest saw a point of a finished frame hold the old picture for 37 ms. The same events as fd4_texture_barrier.
++ * OP2MTL_NOENDFLUSH: the old way (for comparing).
++ */
++static void
++fd4_emit_sysmem_fini(struct fd_batch *batch) assert_dt
++{
++   static int off = -1;
++   struct fd_ringbuffer *ring = batch->gmem;
++
++   if (off < 0)
++      off = getenv("OP2MTL_NOENDFLUSH") != NULL;
++   if (off || batch->nondraw)   /* compute flushes by itself (fd4_compute.c) */
++      return;
++   fd_event_write(batch, ring, HLSQ_FLUSH);
++   fd_event_write(batch, ring, CACHE_FLUSH);
++   fd_wfi(batch, ring);
++}
++
+ /* before first tile */
+ static void
+ fd4_emit_tile_init(struct fd_batch *batch) assert_dt
+@@ -816,6 +836,7 @@
+    struct fd_context *ctx = fd_context(pctx);
+ 
+    ctx->emit_sysmem_prep = fd4_emit_sysmem_prep;
++   ctx->emit_sysmem_fini = fd4_emit_sysmem_fini;
+    ctx->emit_tile_init = fd4_emit_tile_init;
+    ctx->emit_tile_prep = fd4_emit_tile_prep;
+    ctx->emit_tile_mem2gmem = fd4_emit_tile_mem2gmem;

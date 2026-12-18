@@ -43,6 +43,7 @@
 
 #include <IOKit/IOReturn.h>
 #include <IOKit/IOLib.h>
+#include <pexpert/arm64/board_config.h>   /* ARM64_BOARD_CONFIG_MSM8994 */
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -1498,9 +1499,15 @@ OSKernelStackRemaining( void )
 /*
  * Spin for indicated number of milliseconds.
  */
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+extern void op2_slp_note(uint64_t pc);   /* osfmk/kern/op2_prof.c: who wakes the CPU */
+#endif
 void
 IOSleep(unsigned milliseconds)
 {
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	op2_slp_note((uint64_t)__builtin_extract_return_addr(__builtin_return_address(0)));
+#endif
 	delay_for_interval(milliseconds, kMillisecondScale);
 }
 

@@ -5,6 +5,8 @@
   op2remote.py send COMMAND [; COMMAND]  give commands to the running recorder and print the phone's answers
 
 Commands: tap X Y [MS] | swipe X1 Y1 X2 Y2 [MS] | home | shot [DIV] | ping | wait SECONDS
+Checks (answers are in the log): watch SECS | lines N [1] | mdp [smp|qos 1|0] | stack PROCESS | film SECS [1], then filmsend
+(every page sent to the panel, small, to logs/film/), see docs/ARCTURUS-PORT.md
 Coordinates are panel pixels, 1080x1920, 0,0 at the top left. Only one program can read the port, so the recorder
 replaces the plain `cat` loop for these boots. It stops after SECONDS or when adb shows TWRP again.
 """
@@ -32,9 +34,32 @@ class Shots:
     """Takes the screenshot lines out of the stream; every other line is the phone's log."""
     def __init__(self):
         self.shot = None
+        self.raw = None       # lines of the film page being received
+        self.pages = []       # film pages to decode later: decoding while the phone sends loses rows (2026-12-17)
+
+    def film_page(self):
+        """Decode one kept film page; its log line, or None."""
+        if not self.pages:
+            return None
+        lines = self.pages.pop(0)
+        s = Shots()
+        s.film, s.decode = getattr(self, 'film', None), True
+        for l in lines:
+            t = s.line(l)
+        self.film = s.film
+        return t
 
     def line(self, l):
         """The text to log, or None for a picture line."""
+        if not hasattr(self, 'decode'):
+            if l.startswith(b'@S ') and len(l) < 40 and l.split()[1].isdigit() and int(l.split()[1]) >= 20000:
+                self.raw = []
+            if self.raw is not None and l.startswith((b'@S ', b'@R ', b'@E')):
+                self.raw.append(l)
+                if l.startswith(b'@E'):
+                    self.pages.append(self.raw)
+                    self.raw = None
+                return None
         if l.startswith(b'@S '):
             try:
                 _, i, w, h = l.split()
@@ -63,6 +88,15 @@ class Shots:
                 pass   # a damaged row stays black and is counted below
             return None
         if l.startswith(b'@E'):
+            if i >= 20000:             # a page of a film: 20000 + number x 100000 + ms
+                n, ms = divmod(i - 20000, 100000)
+                if n == 0 or not getattr(self, 'film', None):
+                    self.film = os.path.join(ROOT, 'logs', 'film', time.strftime('%Y%m%d-%H%M%S'))
+                    os.makedirs(self.film, exist_ok=True)
+                png(os.path.join(self.film, '%03d-%05d.png' % (n, ms)), w, h,
+                    [rows.get(y, b'\x1f\xf8' * w) for y in range(h)])     # a lost row is magenta, never black
+                self.shot = None
+                return b'OP2 FILM: page %d at %d ms, %d rows missing' % (n, ms, h - len(rows))
             os.makedirs(os.path.join(ROOT, 'logs', 'shots'), exist_ok=True)
             path = os.path.join(ROOT, 'logs', 'shots', time.strftime('%Y%m%d-%H%M%S.png'))
             png(path, w, h, [rows.get(y, bytes(w * 2)) for y in range(h)])
@@ -116,6 +150,8 @@ def record(log, seconds):
                 clients.append(c)
             except OSError:
                 c.close()
+        if fd not in ready and shots.pages:      # the phone is quiet: decode one page
+            out.write((shots.film_page() or b'OP2 FILM: a damaged page') + b'\n')
         if todo and fd >= 0 and time.time() >= not_before:
             cmd = todo.pop(0)
             if cmd.startswith('wait'):
@@ -152,6 +188,8 @@ def record(log, seconds):
                         except OSError:
                             clients.remove(c)
                             c.close()
+    while shots.pages:
+        out.write((shots.film_page() or b'OP2 FILM: a damaged page') + b'\n')
     out.write(buf)
     os.unlink(SOCK)
     print(log, os.path.getsize(log), 'bytes', flush=True)

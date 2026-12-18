@@ -147,6 +147,7 @@ private:
 	IOSharedDataQueue  *fQueue;
 	IOLock             *fLock;
 	uint64_t            fSenderID;
+	bool                fToldDown;   /* the last event in the queue had the finger on the glass (under fLock) */
 
 public:
 	uint32_t            fPosts, fDrops;
@@ -156,6 +157,7 @@ public:
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 
 	IOSharedDataQueue *getQueue(void) const { return fQueue; }
+	void connect(mach_port_t port);
 	void postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_t z_raw = 0, bool quiet = false);
 };
 
@@ -310,6 +312,12 @@ op2_digitizer_post(uint32_t touchDown, uint32_t x_fp16, uint32_t y_fp16, uint32_
  */
 #define OP2_DIGI_FROM_EDGE_TIP 0x800u
 
+/* 2026-12-14 diagnostic: while an edge touch is down, ipc_kmsg.c logs the digitizer records backboardd sends on */
+extern "C" {
+volatile uint32_t op2_digi_edge_on;   /* 1 while a finger that went down at an edge is on the glass */
+volatile uint32_t op2_digi_edge_seq;  /* counts edge touches */
+}
+
 static uint32_t
 op2_digi_edge_px(void)
 {
@@ -350,10 +358,28 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 		}
 	}
 	uint32_t edge = sEdge;
+	if (touchDown && !sDown && edge != 0) {
+		op2_digi_edge_seq++;
+	}
+	op2_digi_edge_on = (touchDown && edge != 0) ? 1 : 0;
 	sDown = touchDown != 0;
 	if (!touchDown) {
 		sEdge = 0;
 	}
+
+	/*
+	 * Update mask (IOHIDDigitizerEventMask): what CHANGED with this event. Range (1) and Touch (2) only when the finger
+	 * goes down or lifts, a move is Position (4) alone. 2026-12-17: moves carried 0x07 until now. backboardd (19G71,
+	 * 0x1000748cc) takes "Touch changed, and touching" as a new finger and gives it the next touch identifier, so every
+	 * move had a new one. UIScreenEdgePanGestureRecognizer keeps one set of checks per identifier
+	 * (-[_UISEMuxGestureFeature _incorporateSample:]): each set saw one point only, never a distance, and no edge swipe
+	 * was ever recognised. Never 0 ("nothing updated" is dropped), no cancel bit (0x80).
+	 * Compared with the last event that really went into the queue: after a full queue, or a new reader, the next event
+	 * of a finger still on the glass tells the touch-down again.
+	 */
+	IOLockLock(fLock);
+	bool changed = (touchDown != 0) != fToldDown;
+	uint32_t mask = (touchDown ? 0x04 : 0x03) | (changed ? 0x03 : 0);
 
 	IOHIDDigitizerPacket pkt;
 	bzero(&pkt, sizeof(pkt));
@@ -374,8 +400,8 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 	pkt.parent.y = y_fp16;
 	/* Parent carries the frame's update mask too: ContainsUpdates is
 	 * evaluated on the top-level event. No cancel bit (0x80) ever. */
-	pkt.parent.eventMask = touchDown ? 0x07 : 0x03;
-	pkt.parent.childEventMask = (touchDown ? 0x07 : 0x03) | edge;
+	pkt.parent.eventMask = mask;
+	pkt.parent.childEventMask = mask | edge;
 
 	/* Child: the finger transducer (depth 1). */
 	pkt.child.size = sizeof(IOHIDDigitizerRecord);
@@ -389,10 +415,8 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 	pkt.child.transducerIndex = 1;
 	pkt.child.transducerType = 2; /* finger */
 	pkt.child.identity = 2; /* finger */
-	/* Update mask (IOHIDDigitizerEventMask): BKSHIDEventContainsUpdates
-	 * gates the arbiter on this. DOWN/MOVE = range|touch|position;
-	 * UP = range|touch cleared. Mask 0x00 = "nothing updated" = ignored. */
-	pkt.child.eventMask = (touchDown ? 0x07 : 0x03) | edge;
+	/* down 0x07, move 0x04, lift 0x03 (above) */
+	pkt.child.eventMask = mask | edge;
 	pkt.child.childEventMask = 0;
 	pkt.child.buttonMask = touchDown ? 1 : 0;
 	if (touchDown) {
@@ -407,8 +431,10 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 	pkt.child.orientation[4] = 5 << 16;
 	pkt.child.orientation[5] = 5 << 16;
 
-	IOLockLock(fLock);
 	bool ok = fQueue->enqueue(&pkt, sizeof(pkt));
+	if (ok) {
+		fToldDown = touchDown != 0;
+	}
 	IOLockUnlock(fLock);
 
 	if (ok) {
@@ -423,6 +449,28 @@ OP2Digitizer::postDigitizerEvent(uint32_t touchDown, uint32_t x_fp16, uint32_t y
 		if (fDrops++ < 10) {
 			IOLog("OP2 Digitizer: queue full, event dropped\n");
 		}
+	}
+}
+
+/*
+ * 2026-12-16: the queue tells backboardd only when it goes from empty to not empty. A finger on the glass before
+ * backboardd had set its port left events behind that nobody was told about, so the queue was never empty again and no
+ * later touch was announced either: touch was dead for the whole boot, and the queue full after 68 events (3 of 3 logs
+ * with "queue full" have a touch before the port, none of the others). So: start empty whenever a reader connects.
+ */
+void
+OP2Digitizer::connect(mach_port_t port)
+{
+	uint32_t old = 0;
+	IOLockLock(fLock);
+	while (fQueue->dequeue(NULL, NULL)) {
+		old++;
+	}
+	fToldDown = false;   /* the new reader knows of no finger */
+	fQueue->setNotificationPort(port);
+	IOLockUnlock(fLock);
+	if (old != 0) {
+		IOLog("OP2 Digitizer: %u events from before backboardd connected thrown away\n", old);
 	}
 }
 
@@ -511,7 +559,7 @@ OP2DigitizerUserClient::registerNotificationPort(mach_port_t port, UInt32 type, 
 		proc_selfname(name, sizeof(name));
 		if (fIsBackboardd) {
 			IOLog("OP2 Digitizer: backboardd set notification port %p (refCon %llu)\n", (void *)port, refCon);
-			fOwner->getQueue()->setNotificationPort(port);
+			fOwner->connect(port);
 			op2_digi_backboardd = 1;
 		} else {
 			if (fPrivate != NULL) {

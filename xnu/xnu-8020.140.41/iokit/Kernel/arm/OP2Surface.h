@@ -84,6 +84,7 @@ uint64_t op2_carveout_alloc_slot(uint32_t size);
 void op2_carveout_free_slot(uint64_t phys);
 extern "C" bool op2_gpu_pool_take(uint64_t bytes, IOMemoryDescriptor **desc, void **kaddr, uint64_t *off, uint64_t *len);
 extern "C" void op2_gpu_pool_give(uint64_t off, uint64_t len);
+extern "C" bool op2_gpu_window_ready(void);
 
 /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
 mach_port_name_t op2_surface_port_in_task(OP2Surface *surface, task_t task);

@@ -1655,15 +1655,71 @@ static struct cdevsw op2_emmc_cdevsw = {
  * volume kept half-written metadata (logs/daily-20261202-230840.log: HFS free-block errors, containermanagerd's
  * database unopenable). Started from op2_emmc_init when writes are on; needs op2_deadline > 60.
  */
+extern uint64_t op2_kernel_secs(void);   /* pexpert/arm/pe_identify_machine.c */
 extern void IOSleep(unsigned int milliseconds);
 extern kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
 extern void thread_deallocate(thread_t thread);
+
+/*
+ * The boot menu's saved settings (shim/menu_save.h): the shim counts each start that uses them, and iOS coming up sets
+ * the count back to 0; a count left over makes the next menu offer the original settings. op2save=<sector> comes from
+ * the shim, only on such a start. Nothing is written unless that sector holds a record with the right magic and sum.
+ */
+static volatile uint64_t op2_menu_ok_at = 0;    /* seconds: iOS drew its lock or home screen */
+void op2_menu_start_ok(void);
+void
+op2_menu_start_ok(void)
+{
+	/* Called at OP2Framebuffer's "the lock screen is drawing"; op2_presync_thread does the work 15 s later. Not at the
+	 * automatic Home press: after a power-off by the user, without a passcode, iOS starts on the home screen and that
+	 * press never comes (SBStartupTransitionFactory; seen 2026-12-16). */
+	op2_menu_ok_at = op2_kernel_secs();
+}
+
+static uint32_t
+op2_menu_sum(const uint8_t *b)
+{
+	uint32_t h = 2166136261u;
+	for (int i = 12; i < EMMC_SECTOR_SIZE; i++) {
+		h = (h ^ b[i]) * 16777619u;
+	}
+	return h;
+}
+
+static void
+op2_menu_clear_tries(void)
+{
+	static uint8_t sec[EMMC_SECTOR_SIZE] __attribute__((aligned(64)));
+	uint32_t lba = 0, sum, tries = 0;
+	int rc;
+	if (!PE_parse_boot_argn("op2save", &lba, sizeof(lba)) || lba == 0 || !op2_emmc.ready || !op2_emmc_lock ||
+	    (lba >= op2_emmc.first_block && lba < op2_emmc.first_block + op2_emmc.nblocks)) {
+		return;
+	}
+	lck_mtx_lock(op2_emmc_lock);
+	rc = sdhc_read_single_block(lba, sec);
+	if (rc == 0) {
+		memcpy(&sum, sec + 8, sizeof(sum));
+		memcpy(&tries, sec + 12, sizeof(tries));
+		if (memcmp(sec, "OP2SAVE1", 8) != 0 || sum != op2_menu_sum(sec)) {
+			rc = 100;
+		} else if (tries != 0) {
+			memset(sec + 12, 0, sizeof(tries));
+			sum = op2_menu_sum(sec);
+			memcpy(sec + 8, &sum, sizeof(sum));
+			rc = sdhc_write_single_block(lba, sec);
+		}
+	}
+	lck_mtx_unlock(op2_emmc_lock);
+	printf("OP2 MENU: iOS is up with the saved settings: count %u -> 0 at sector %u: %s (%d)\n", tries, lba,
+	    rc == 0 ? "ok" : "FAILED", rc);
+}
 
 static void
 op2_presync_thread(__unused void *param, __unused wait_result_t wr)
 {
 	uint32_t deadline = 0;
-	int synced = 0;
+	int synced = 0, menu_done = 0;
 	PE_parse_boot_argn("op2_deadline", &deadline, sizeof(deadline));
 	if (deadline <= 60) {
 		return;
@@ -1672,7 +1728,13 @@ op2_presync_thread(__unused void *param, __unused wait_result_t wr)
 	    deadline - 15);
 	while (synced < 2) {
 		IOSleep(5000);
-		uint64_t secs = mach_absolute_time() / 19200000ULL;   /* 19.2 MHz counter */
+		/* 2026-12-16: from the kernel's start, as the reset itself. The counter runs from power-on: time spent in
+		 * the bootloader and the boot menu (shim/menu.c) made the syncs that much too early. */
+		uint64_t secs = op2_kernel_secs();
+		if (op2_menu_ok_at != 0 && !menu_done && secs >= op2_menu_ok_at + 15) {
+			menu_done = 1;
+			op2_menu_clear_tries();
+		}
 		if (synced == 0 && secs + 45 >= deadline) {
 			op2_fs_sync();
 			synced = 1;
@@ -1682,6 +1744,81 @@ op2_presync_thread(__unused void *param, __unused wait_result_t wr)
 		}
 	}
 	/* returning from a kernel thread's entry terminates it */
+}
+
+/*
+ * For op2_adsp.c (2026-12-16): find a partition without touching our own, and read raw sectors inside "modem" only.
+ */
+static uint64_t op2_raw_first = 0, op2_raw_count = 0;
+int op2_emmc_lookup(const char *want, uint64_t *first, uint64_t *count);
+int op2_emmc_read_raw(uint32_t lba, uint32_t n, uint8_t *buf);
+extern void op2_adsp_start(volatile uint64_t *ios_up_at);
+
+int
+op2_emmc_lookup(const char *want, uint64_t *first, uint64_t *count)
+{
+	static uint8_t sec[EMMC_SECTOR_SIZE] __attribute__((aligned(64)));
+	int rc = ENOENT;
+	if (!op2_emmc.ready || !op2_emmc_lock) {
+		return ENXIO;
+	}
+	lck_mtx_lock(op2_emmc_lock);
+	struct gpt_header *hdr = (struct gpt_header *)(void *)sec;
+	if (op2_emmc_read_retry(1, sec) != 0 || hdr->signature != 0x5452415020494645ULL || hdr->sizeof_partition_entry != 128) {
+		rc = ENXIO;
+	} else {
+		uint32_t lba = (uint32_t)hdr->partition_entry_lba;
+		for (uint32_t i = 0; i < 64 && rc == ENOENT; i++) {
+			struct gpt_entry *e = (struct gpt_entry *)(void *)(sec + (i % 4) * 128);
+			uint32_t c = 0;
+			if (i % 4 == 0 && op2_emmc_read_retry(lba + i / 4, sec) != 0) {
+				rc = ENXIO;
+				break;
+			}
+			while (c < 35 && want[c] && e->partition_name[c] == (uint16_t)want[c]) c++;
+			if (c == 0 || want[c] || e->partition_name[c] || e->starting_lba == 0 || e->ending_lba < e->starting_lba) {
+				continue;
+			}
+			*first = op2_raw_first = e->starting_lba;
+			*count = op2_raw_count = e->ending_lba - e->starting_lba + 1;
+			rc = 0;
+		}
+	}
+	lck_mtx_unlock(op2_emmc_lock);
+	return rc;
+}
+
+int
+op2_emmc_read_raw(uint32_t lba, uint32_t n, uint8_t *buf)
+{
+	if (lba < op2_raw_first || n > op2_raw_count || lba - op2_raw_first > op2_raw_count - n) {
+		return EINVAL;
+	}
+	while (n) {
+		uint32_t k = MIN(n, 128u);
+		int rc = -1;
+		lck_mtx_lock(op2_emmc_lock);
+		if (k >= 2 && op2_emmc_dma_ok > 0) {
+			rc = sdhc_read_dma(lba, buf, k);
+		}
+		if (rc != 0 && k >= 2 && op2_emmc_multi_ok > 0 && ((uintptr_t)buf & 3) == 0) {
+			rc = sdhc_read_multi_block(lba, buf, k);
+		}
+		for (uint32_t i = 0; rc != 0 && i < k; i++) {
+			if (op2_emmc_read_retry(lba + i, buf + i * EMMC_SECTOR_SIZE) != 0) {
+				lck_mtx_unlock(op2_emmc_lock);
+				return EIO;
+			}
+			if (i == k - 1) {
+				rc = 0;
+			}
+		}
+		lck_mtx_unlock(op2_emmc_lock);
+		lba += k;
+		n -= k;
+		buf += k * EMMC_SECTOR_SIZE;
+	}
+	return 0;
 }
 
 void op2_psnap_start(void);
@@ -1706,6 +1843,7 @@ static int op2_emmc_init(void)
 		op2_emmc_writable = 1;
 		printf("OP2 eMMC: write support ENABLED for partition \"%s\"\n", want);
 		op2_presync_start();
+		op2_adsp_start(&op2_menu_ok_at);     /* op2_adsp.c: the sound processor, after iOS is up */
 		op2_psnap_start();     /* osfmk/kern/op2_psnap.c: process snapshot before the deadline */
 	}
 

@@ -1,0 +1,85 @@
+AIR front end (2026-12-18): [[clip_distance]] outputs as Mesa's compact CLIP_DIST0 float array (1 to 8), stored element by element on return. op2mtl enables the planes in the rasterizer; ir3 discards in the fragment shader on a4xx (nir_lower_clip_fs). SystemCheck metal.clip.
+
+--- a/src/compiler/air/air_to_nir.c	2026-12-18 18:59:51
++++ b/src/compiler/air/air_to_nir.c	2026-12-18 18:59:51
+@@ -2961,6 +2961,34 @@
+     * asked for, and nothing in this tree can check a vertex clip distance
+     * numerically.
+     */
++   /* [[clip_distance]] (2026-12-18): Mesa's own form, a compact float array at
++    * CLIP_DIST0 as GLSL's gl_ClipDistance, with info.clip_distance_array_size.
++    * ir3 has no clip distances in hardware before a6xx: the runtime enables
++    * the planes in the rasterizer (op2mtl: clip_plane_enable), and ir3 then
++    * discards in the fragment shader (nir_lower_clip_fs), as Mesa's GL does on
++    * a3xx-a5xx. emit_return stores the elements one by one. A float (not an
++    * array) is one plane. SystemCheck's metal.clip: v_clip1 ([1 x float]) and
++    * v_clip2 ([2 x float]); Resident Evil 4's 86 vertex shaders are [1 x float].
++    */
++   if (location == VARYING_SLOT_CLIP_DIST0) {
++      const struct air_type *et = t->kind == AIR_TYPE_ARRAY ? t->elem : t;
++      unsigned n = t->kind == AIR_TYPE_ARRAY ? (unsigned)t->count : 1;
++      if (!et || et->kind != AIR_TYPE_FLOAT || n < 1 || n > 8)
++         return air_error(c, "interface: a clip distance output (%s) that is not 1 to 8 floats",
++                          name ? name : "unnamed");
++      nir_variable *var = nir_variable_create(c->nir, nir_var_shader_out,
++                                              glsl_array_type(glsl_float_type(), n, 0),
++                                              name ? name : "clip");
++      var->data.location = VARYING_SLOT_CLIP_DIST0;
++      var->data.compact = true;
++      var->data.driver_location = c->nir->num_outputs++;
++      c->nir->info.clip_distance_array_size = n;
++      c->outputs[field].location = location;
++      c->outputs[field].index = 0;
++      c->outputs[field].var = var;
++      return true;
++   }
++
+    if (t->kind == AIR_TYPE_ARRAY || t->kind == AIR_TYPE_STRUCT) {
+       const char *tn = md_key_str(node, "air.arg_type_name");
+       if (t->kind == AIR_TYPE_ARRAY)
+@@ -3976,6 +4004,33 @@
+    n->cf_node.parent = &c->b.impl->cf_node;
+    _mesa_hash_table_insert(c->blocks, b, n);
+    return n;
++}
++
++/* a compact float array output (translate_output: clip distances) from an
++ * array value (one element each), or from one float, or a vector of floats */
++static bool
++store_compact_output(struct air_ctx *c, nir_variable *var, struct air_val *v)
++{
++   unsigned n = glsl_get_length(var->type);
++   nir_deref_instr *arr = nir_build_deref_var(&c->b, var);
++   for (unsigned j = 0; j < n; j++) {
++      nir_def *d = NULL;
++      if (v->kind == AIR_VAL_AGG) {
++         if (j >= v->num_elems || !v->elems[j])
++            continue;   /* left undef: not written */
++         if (v->elems[j]->kind != AIR_VAL_SSA)
++            return air_error(c, "instruction: clip distance %u is not a number", j);
++         d = v->elems[j]->def;
++      } else if (v->kind == AIR_VAL_SSA && j < v->def->num_components) {
++         d = nir_channel(&c->b, v->def, j);
++      } else {
++         return air_error(c, "instruction: clip distances that are not numbers");
++      }
++      if (d->num_components != 1 || d->bit_size != 32)
++         return air_error(c, "instruction: clip distance %u is not a 32-bit float", j);
++      nir_store_deref(&c->b, nir_build_deref_array_imm(&c->b, arr, j), d, 1);
++   }
++   return true;
+ }
+ 
+ static bool
+@@ -4031,6 +4086,11 @@
+       for (unsigned i = 0; i < v->num_elems; i++) {
+          if (!c->outputs[i].var)
+             return air_error(c, "interface: field %u of the result has no output", i);
++         if (v->elems[i] && c->outputs[i].var->data.compact) {   /* clip distances */
++            if (!store_compact_output(c, c->outputs[i].var, v->elems[i]))
++               return false;
++            continue;
++         }
+          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
+             continue; /* a field left undef is a target nothing writes */
+          nir_def *d = v->elems[i]->def;

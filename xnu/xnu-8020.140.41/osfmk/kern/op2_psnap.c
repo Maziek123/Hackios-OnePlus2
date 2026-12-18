@@ -216,11 +216,20 @@ psnap_collect(bool deep)
 			if (thread->state & TH_RUN) {
 				pp->nrun++;
 			}
-			if (!user) {
+			if (ps_nt >= PSNAP_THREADS) {
+				ps_lost += user;
 				continue;
 			}
-			if (ps_nt >= PSNAP_THREADS) {
-				ps_lost++;
+			if (!user) {   /* kernel threads: CPU time and name only (2026-12-17, heat) */
+				struct psnap_thread *kt = &ps_t[ps_nt++];
+				bzero(kt, sizeof(*kt));
+				kt->pid = pp->pid;
+				kt->pidx = (uint16_t)ps_np;
+				kt->state = (uint8_t)thread->state;
+				kt->tid = thread_tid(thread);
+				kt->cpu = cpu;
+				kt->ctx = (thread->state & TH_IDLE) != 0;
+				thread_get_thread_name(thread, (char *)kt->fr);   /* 64 bytes at most; fr holds 80 */
 				continue;
 			}
 			struct psnap_thread *t = &ps_t[ps_nt];
@@ -373,6 +382,14 @@ psnap_print(uint64_t secs, bool deep)
 		    (long long)psnap_delta(have_prev ? ps_prev_p : NULL, ps_prev_np, (uint64_t)pp->pid, pp->cpu));
 		for (; ti < ps_nt && ps_t[ti].pidx == i; ti++) {
 			struct psnap_thread *t = &ps_t[ti];
+			if (pp->pid == 0) {   /* a kernel thread that used over 0.1 s since the last snapshot */
+				int64_t d = psnap_delta(have_prev ? ps_prev_t : NULL, ps_prev_nt, t->tid, t->cpu);
+				if (d >= 100) {
+					printf("OP2 PSNAP K %llu %s cpu %llu d %lld\n", (unsigned long long)t->tid,
+					    t->ctx != 0 ? "idle" : ((char *)t->fr)[0] != '\0' ? (char *)t->fr : "-", (unsigned long long)(t->cpu / 19200), (long long)d);
+				}
+				continue;
+			}
 			if (psnap_idle(t)) {
 				continue;
 			}

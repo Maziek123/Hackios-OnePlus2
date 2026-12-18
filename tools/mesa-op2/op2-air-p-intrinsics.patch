@@ -1,0 +1,239 @@
+AIR front end (2026-12-18): fract clamped below 1; shuffle up/down keep their own value past the group's edge; float to char/short saturates (NaN 0); signed abs_diff without wrap; sincos; median3; llvm int min/max; i1/i8 call results; reverse/extract/insert_bits on 8/16 bits.
+
+--- a/src/compiler/air/air_intrinsics.c
++++ b/src/compiler/air/air_intrinsics.c
+@@ -284,7 +284,16 @@
+    } else if (!strcmp(op, "fast_trunc") || !strcmp(op, "trunc")) {
+       r = nir_ftrunc(&c->b, a[0]);
+    } else if (!strcmp(op, "fast_fract") || !strcmp(op, "fract")) {
+-      r = nir_ffract(&c->b, a[0]);
++      /* Metal's fract is x - floor(x) CLAMPED to the largest value below one,
++       * fmin(x - floor(x), 0x1.fffffep-1f) (0x1.ffcp-1h for a half). ir3 sets
++       * lower_ffract, so nir_ffract is the bare subtraction, and for a tiny
++       * negative x (-1e-9f, -1e-4h) it rounds to exactly 1.0: a tiling
++       * fract(uv) then samples the far edge, and `int(fract(h) * N)` indexes
++       * one past the end of an N-element table. The clamp is one fmin. */
++      unsigned bits = a[0]->bit_size;
++      r = nir_fmin(&c->b, nir_ffract(&c->b, a[0]),
++                   nir_imm_floatN_t(&c->b, bits == 16 ? 0x1.ffcp-1 :
++                                           bits == 64 ? 0x1.fffffffffffffp-1 : 0x1.fffffep-1, bits));
+    } else if (!strcmp(op, "fast_sin") || !strcmp(op, "sin")) {
+       r = nir_fsin(&c->b, a[0]);
+    } else if (!strcmp(op, "fast_cos") || !strcmp(op, "cos")) {
+@@ -648,6 +657,19 @@
+       else
+          r = lo ? nir_umin(&c->b, nir_umin(&c->b, a[0], a[1]), a[2])
+                 : nir_umax(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]);
++   } else if (!strcmp(op, "fast_fmedian3") || !strcmp(op, "fmedian3") || !strcmp(op, "median3")) {
++      /* Metal's median3, the middle one of three: max(min(a, b), min(max(a, b), c)),
++       * exact for the reason min3/max3 above are. (Ported from the Arcturus
++       * translator, where VectorKit's hillshade called air.fmedian3.f16.) */
++      if (is_float)
++         r = nir_fmax(&c->b, nir_fmin(&c->b, a[0], a[1]),
++                      nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]));
++      else if (is_signed)
++         r = nir_imax(&c->b, nir_imin(&c->b, a[0], a[1]),
++                      nir_imin(&c->b, nir_imax(&c->b, a[0], a[1]), a[2]));
++      else
++         r = nir_umax(&c->b, nir_umin(&c->b, a[0], a[1]),
++                      nir_umin(&c->b, nir_umax(&c->b, a[0], a[1]), a[2]));
+    } else if (!strcmp(op, "fast_clamp") || !strcmp(op, "clamp")) {
+       if (is_float)
+          r = nir_fmin(&c->b, nir_fmax(&c->b, a[0], a[1]), a[2]);
+@@ -662,7 +684,12 @@
+    } else if (!strcmp(op, "abs")) {
+       r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
+    } else if (!strcmp(op, "abs_diff")) {
+-      r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
++      /* |x - y| as the UNSIGNED type (Metal: abs_diff(char, char) is a uchar):
++       * max - min, which cannot overflow. iabs(x - y) wraps first --
++       * abs_diff(-128, 127) came out 1 rather than 255, and abs_diff(INT_MIN,
++       * INT_MAX) 1 rather than 0xffffffff. */
++      r = is_signed ? nir_isub(&c->b, nir_imax(&c->b, a[0], a[1]),
++                               nir_imin(&c->b, a[0], a[1]))
+                     : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
+                                nir_umin(&c->b, a[0], a[1]));
+    /* OnePlus 2 (2026-12-17): Metal's hadd and rhadd, (x + y) >> 1 and (x + y + 1) >> 1 with no overflow */
+@@ -705,6 +732,24 @@
+                               a[0]->bit_size);
+       r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0),
+                     nir_imm_intN_t(&c->b, a[0]->bit_size, a[0]->bit_size), lsb);
++   } else if (!strcmp(op, "reverse_bits") && a[0]->bit_size < 32) {
++      /* NIR's bitfield_reverse, ubitfield_extract, ibitfield_extract and
++       * bitfield_insert are 32-bit only (nir_opcodes.py), and Metal has all four
++       * for char and short: widen, operate, narrow. A reversal of N bits is the
++       * top N of the 32-bit one. */
++      unsigned bits = a[0]->bit_size;
++      r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, nir_bitfield_reverse(&c->b, air_widen(c, a[0])),
++                                       32 - bits), bits);
++   } else if (!strcmp(op, "extract_bits") && a[0]->bit_size < 32) {
++      unsigned bits = a[0]->bit_size;
++      nir_def *off = nir_u2u32(&c->b, a[1]), *cnt = nir_u2u32(&c->b, a[2]);
++      r = is_signed ? nir_i2iN(&c->b, nir_ibitfield_extract(&c->b, nir_i2i32(&c->b, a[0]), off, cnt), bits)
++                    : nir_u2uN(&c->b, nir_ubitfield_extract(&c->b, air_widen(c, a[0]), off, cnt), bits);
++   } else if (!strcmp(op, "insert_bits") && a[0]->bit_size < 32) {
++      unsigned bits = a[0]->bit_size;
++      r = nir_u2uN(&c->b, nir_bitfield_insert(&c->b, air_widen(c, a[0]), air_widen(c, a[1]),
++                                              nir_u2u32(&c->b, a[2]), nir_u2u32(&c->b, a[3])),
++                   bits);
+    } else if (!strcmp(op, "reverse_bits")) {
+       r = nir_bitfield_reverse(&c->b, a[0]);
+    } else if (!strcmp(op, "rotate")) {
+@@ -935,7 +980,24 @@
+          r = nir_f2fN(&c->b, x, bits);
+       else if (dst_float)
+          r = src_signed ? nir_i2fN(&c->b, x, bits) : nir_u2fN(&c->b, x, bits);
+-      else if (src_float)
++      else if (src_float && bits <= 16) {
++         /* A float into an 8- or 16-bit integer SATURATES in Metal (round toward
++          * zero, clamped to the type's range, NaN to 0 -- OpenCL's convert_*_sat,
++          * which is what Apple's GPU does and why the front end calls this
++          * rather than emitting fptosi, whose out-of-range result is poison).
++          * ir3 has no 8-bit cov: f2i8 is cov.f32s16 then a truncation to the low
++          * byte, so char(200.0) came out -56 where Metal gives 127 (MPSGraph's
++          * cast_f_to_i8 is a bare air.convert.s.i8.f.f32). Clamped in f32,
++          * where every bound of these types is exact. */
++         bool dsigned = n->part[1][0] == 's';
++         nir_def *xf = x->bit_size == 32 ? x : nir_f2f32(&c->b, x);
++         double lo = dsigned ? -(double)(1u << (bits - 1)) : 0.0;
++         double hi = dsigned ? (double)((1u << (bits - 1)) - 1) : (double)((1u << bits) - 1);
++         nir_def *cl = nir_fmin(&c->b, nir_fmax(&c->b, xf, nir_imm_float(&c->b, lo)),
++                                nir_imm_float(&c->b, hi));
++         cl = nir_bcsel(&c->b, nir_feq(&c->b, xf, xf), cl, nir_imm_float(&c->b, 0.0));
++         r = dsigned ? nir_f2iN(&c->b, cl, bits) : nir_f2uN(&c->b, cl, bits);
++      } else if (src_float)
+          r = n->part[1][0] == 's' ? nir_f2iN(&c->b, x, bits) : nir_f2uN(&c->b, x, bits);
+       else
+          r = src_signed ? nir_i2iN(&c->b, x, bits) : nir_u2uN(&c->b, x, bits);
+@@ -1574,6 +1636,21 @@
+                       : !strcmp(op, "simd_shuffle_down")
+                            ? nir_shuffle_down(&c->b, a0, delta)
+                            : nir_shuffle_xor(&c->b, a0, delta);
++      /* The lanes whose source is outside the group KEEP THEIR OWN VALUE: the
++       * MSL specification says simd_shuffle_down "does not modify the upper
++       * delta lanes" and simd_shuffle_up the lower ones, because neither wraps
++       * (that is what _rotate_ and _and_fill_ are for). NIR leaves those lanes
++       * undefined, so they are selected back here. An inclusive scan written
++       * as `x += lane >= d ? shuffle_up(x, d) : 0` does not care; one written
++       * as `x = op(x, shuffle_up(x, d))` over an identity-safe op does. */
++      if (strcmp(op, "simd_shuffle_xor")) {
++         nir_def *lane = nir_load_subgroup_invocation(&c->b);
++         nir_def *keep = !strcmp(op, "simd_shuffle_up")
++                            ? nir_ult(&c->b, lane, delta)
++                            : nir_uge(&c->b, nir_iadd(&c->b, lane, delta),
++                                      nir_load_subgroup_size(&c->b));
++         r = nir_bcsel(&c->b, keep, a0, r);
++      }
+       air_set(c, &in->base, air_val_ssa(c, r));
+       return true;
+    }
+@@ -1694,10 +1771,18 @@
+       air_note(c, "air.%s is emitted as a SIMD-group shuffle, which agrees with it "
+                   "inside the quad and reads the neighbouring quad where Metal leaves "
+                   "the result undefined", n->part[0]);
+-      air_set(c, &in->base,
+-              air_val_ssa(c, !strcmp(op, "quad_shuffle_down")
+-                                ? nir_shuffle_down(&c->b, a0, delta)
+-                                : nir_shuffle_up(&c->b, a0, delta)));
++      /* ... and a lane whose source leaves the quad keeps its own value, as
++       * the MSL specification has it for quad_shuffle_{down,up} ("does not
++       * modify the upper/lower delta lanes"): the neighbouring quad's value
++       * is not what Metal gives there. MPS's quad reductions read lane 0 only,
++       * which never leaves the quad; a 2x2 filter that reads every lane does. */
++      bool down = !strcmp(op, "quad_shuffle_down");
++      nir_def *r = down ? nir_shuffle_down(&c->b, a0, delta)
++                        : nir_shuffle_up(&c->b, a0, delta);
++      nir_def *ql = nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
++      nir_def *keep = down ? nir_uge_imm(&c->b, nir_iadd(&c->b, ql, delta), 4)
++                           : nir_ult(&c->b, ql, delta);
++      air_set(c, &in->base, air_val_ssa(c, nir_bcsel(&c->b, keep, a0, r)));
+       return true;
+    }
+ 
+@@ -1894,6 +1979,23 @@
+       air_set(c, &in->base, air_val_ssa(c, nir_fabs(&c->b, a)));
+       return true;
+    }
++   /* LLVM's integer minimum and maximum, which a newer Metal compiler writes
++    * where an older wrote a compare and a select (llvm.umax.i32(n, 1));
++    * scalars and vectors alike. (Ported from the Arcturus translator.) */
++   static const struct { const char *prefix; nir_op op; } minmax[] = {
++      { "llvm.umax.", nir_op_umax }, { "llvm.umin.", nir_op_umin },
++      { "llvm.smax.", nir_op_imax }, { "llvm.smin.", nir_op_imin },
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(minmax); i++) {
++      if (!strncmp(name, minmax[i].prefix, strlen(minmax[i].prefix))) {
++         nir_def *a = air_get_ssa(c, in->operands[1]);
++         nir_def *b = air_get_ssa(c, in->operands[2]);
++         if (!a || !b)
++            return false;
++         air_set(c, &in->base, air_val_ssa(c, nir_build_alu2(&c->b, minmax[i].op, a, b)));
++         return true;
++      }
++   }
+    if (!strcmp(name, "llvm.trap"))
+       return air_error(c, "intrinsic: llvm.trap");
+    return air_error(c, "intrinsic: %s", name);
+@@ -2776,6 +2878,35 @@
+       return air_error(c, "intrinsic: air.%s gives %u components, the shader wants %u",
+                        n->part[0], nir_comps, want);
+    set_tex_result(c, in, res);
++   return true;
++}
++
++/* air.sincos(x, ptr cos_out) -> sin(x), and cos(x) stored through the pointer
++ *
++ * Metal's sincos(x, thread T &cosval): the second result goes to a thread-local
++ * variable whose address is the call's second argument (an alloca). math_op
++ * reads every argument as a number and stopped at the pointer, so this is
++ * answered before it: the sine is the call's value and the cosine a store.
++ * (Ported from the Arcturus translator's sincos_op.)
++ */
++static bool
++sincos_op(struct air_ctx *c, const struct air_inst *in)
++{
++   if (in->num_operands != 3)
++      return air_error(c, "intrinsic: air.sincos of %u arguments", in->num_operands - 1);
++   nir_def *x = air_get_ssa(c, in->operands[1]);
++   struct air_val *p = air_get(c, in->operands[2]);
++   if (!x || !p)
++      return false;
++   if (p->kind != AIR_VAL_PTR)
++      return air_error(c, "intrinsic: air.sincos whose second argument is not a pointer");
++   bool was_exact = c->b.exact;
++   c->b.exact = false;
++   nir_def *sn = nir_fsin(&c->b, x), *cs = nir_fcos(&c->b, x);
++   c->b.exact = was_exact;
++   if (!air_store_ptr(c, p->ptr, cs, 0))
++      return false;
++   air_set(c, &in->base, air_val_ssa(c, sn));
+    return true;
+ }
+ 
+@@ -2804,6 +2935,9 @@
+       return atomic_op(c, in, &n);
+    if (!strcmp(n.part[0], "discard_fragment"))
+       return discard_op(c, in);
++   if (!strcmp(n.part[0], "sincos") || !strcmp(n.part[0], "fast_sincos") ||
++       !strcmp(n.part[0], "precise_sincos"))
++      return sincos_op(c, in);
+ 
+    bool handled = false;
+    /* before math_op, which resolves every argument as a number: these take a
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -592,7 +592,13 @@
+ param_glsl_type(struct air_ctx *c, const struct air_type *t)
+ {
+    unsigned bits = air_nir_bit_size(c, t);
+-   return glsl_vector_type(bits == 16 ? GLSL_TYPE_FLOAT16 :
++   /* An i1 is a 1-bit boolean and an i8 an 8-bit integer here, and a call's
++    * result variable has to load as one: as a uint it came back 32 bits wide,
++    * and a `br i1` on a call's result (airstitcher's `_ci_early_out`) or an
++    * `and i8` on a returned flag met a 32-bit operand. (Ported from Arcturus.) */
++   return glsl_vector_type(bits == 1  ? GLSL_TYPE_BOOL :
++                           bits == 8  ? GLSL_TYPE_UINT8 :
++                           bits == 16 ? GLSL_TYPE_FLOAT16 :
+                            bits == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT,
+                            air_nir_components(t));
+ }

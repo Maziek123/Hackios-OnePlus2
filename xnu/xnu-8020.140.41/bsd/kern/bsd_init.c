@@ -1070,6 +1070,12 @@ bsdinit_task(void)
 
 	bsd_init_kprintf("bsd_do_post - done");
 
+#if defined(ARM64_BOARD_CONFIG_MSM8994)
+	{
+		extern void op2_clock_restore(void);   /* bsd/dev/op2_clock.c: clock chip + saved offset */
+		op2_clock_restore();
+	}
+#endif
 	load_init_program(p);
 	lock_trace = 1;
 }

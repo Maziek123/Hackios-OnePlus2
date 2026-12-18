@@ -106,7 +106,7 @@ static int magic_ok(const char *m)
 
 typedef void (*xnu_entry_t)(uint64_t boot_args_pa);
 
-const char *loader_boot(uintptr_t fdt_addr)
+const char *loader_boot(uintptr_t fdt_addr, const char *line)
 {
 	uint64_t rd_start = 0, rd_end = 0;
 
@@ -204,8 +204,8 @@ const char *loader_boot(uintptr_t fdt_addr)
 	ba->deviceTreeLength = (uint32_t)p->adt_size;
 
 	/* the rest of the kernel's 608-byte command line stays zero (zero64 above) */
-	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
-		ba->CommandLine[i] = p->cmdline[i];
+	for (int i = 0; i < XNU_BOOT_LINE_LENGTH - 1 && line[i]; i++)
+		ba->CommandLine[i] = line[i];
 
 	ba->bootFlags = 0;
 	ba->memSizeActual = p->mem_size;

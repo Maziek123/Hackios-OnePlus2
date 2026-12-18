@@ -164,6 +164,10 @@ OP2MTL_API op2mtl_texture *op2mtl_texture_new_layers(op2mtl_device *dev, uint32_
 OP2MTL_API op2mtl_texture *op2mtl_texture_view_layers(op2mtl_texture *tex, uint32_t mtl_format, uint32_t base,
                                                       uint32_t count, uint32_t layer, uint32_t nlayers,
                                                       uint32_t kind);
+/* the same through MTLTextureSwizzleChannels: swz = red, green, blue, alpha, each MTLTextureSwizzle (0..5) */
+OP2MTL_API op2mtl_texture *op2mtl_texture_view_swizzle(op2mtl_texture *tex, uint32_t mtl_format, uint32_t base,
+                                                       uint32_t count, uint32_t layer, uint32_t nlayers,
+                                                       uint32_t kind, const uint8_t swz[4]);
 OP2MTL_API void op2mtl_texture_free(op2mtl_texture *tex);
 
 struct op2mtl_sampler_desc {      /* MTLSamplerDescriptor */
@@ -175,6 +179,8 @@ struct op2mtl_sampler_desc {      /* MTLSamplerDescriptor */
 };
 OP2MTL_API op2mtl_sampler *op2mtl_sampler_new(op2mtl_device *dev, const struct op2mtl_sampler_desc *desc);
 OP2MTL_API void op2mtl_sampler_free(op2mtl_sampler *s);
+/* the sampler with a binding's lod range [lo, hi] (owned by s, freed with it; s itself when it cannot) */
+OP2MTL_API op2mtl_sampler *op2mtl_sampler_lod(op2mtl_sampler *s, float lo, float hi);
 
 /* -- a render pass ------------------------------------------------------------------------------------ */
 struct op2mtl_pass_attachment {
@@ -198,6 +204,13 @@ OP2MTL_API void op2mtl_set_sampler(op2mtl_device *dev, unsigned stage, unsigned 
 /* MTLPrimitiveType; MTLIndexType 0 = uint16, 1 = uint32 */
 OP2MTL_API bool op2mtl_draw(op2mtl_device *dev, uint32_t primitive, uint32_t vertex_start, uint32_t vertex_count,
                             uint32_t instance_count);
+/* 2026-12-17: optional symbols (OP2Metal looks them up) */
+OP2MTL_API bool op2mtl_draw_base(op2mtl_device *dev, uint32_t primitive, uint32_t vertex_start, uint32_t vertex_count,
+                                 uint32_t instance_count, uint32_t base_instance);
+OP2MTL_API bool op2mtl_draw_indexed_base(op2mtl_device *dev, uint32_t primitive, uint32_t index_count,
+                                         uint32_t index_type, op2mtl_buffer *index_buffer, size_t offset,
+                                         uint32_t instance_count, int32_t base_vertex, uint32_t base_instance);
+OP2MTL_API void op2mtl_set_blend_color(op2mtl_device *dev, const float rgba[4]);
 OP2MTL_API bool op2mtl_draw_indexed(op2mtl_device *dev, uint32_t primitive, uint32_t index_count,
                                     uint32_t index_type, op2mtl_buffer *index_buffer, size_t index_offset,
                                     uint32_t instance_count);
@@ -243,6 +256,11 @@ struct op2mtl_raster {            /* the encoder's rasterizer calls, all at once
    float bias, slope, clamp;      /* setDepthBias:slopeScale:clamp: */
 };
 OP2MTL_API void op2mtl_set_raster(op2mtl_device *dev, const struct op2mtl_raster *r);
+/* Occlusion (2026-12-18, MTLVisibilityResultMode): a sample count over the draws between begin and end, inside a pass.
+ * begin returns NULL when the driver has none; result waits for the GPU, gives the count and frees the query. */
+OP2MTL_API void *op2mtl_occlusion_begin(op2mtl_device *dev);
+OP2MTL_API void op2mtl_occlusion_end(op2mtl_device *dev, void *q);
+OP2MTL_API bool op2mtl_occlusion_result(op2mtl_device *dev, void *q, uint64_t *count);
 /* A depth-only pipeline (no fragment function): op2mtl_pipeline_new with fragment.library NULL and a fragment.name for
  * the log. Only for a dylib that has op2mtl_pass_begin_depth. */
 
@@ -261,6 +279,13 @@ OP2MTL_API unsigned op2mtl_kernel_static_threadgroup_bytes(op2mtl_kernel *k);
 /* dispatchThreadgroups:threadsPerThreadgroup: (outside any render pass); groups and threads are x, y, z */
 OP2MTL_API bool op2mtl_dispatch(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3],
                                 const uint32_t threads[3]);
+/* the same, with the encoder's setThreadgroupMemoryLength:atIndex: lengths: tg_lengths[i] bytes for
+ * [[threadgroup(i)]], i < num_tg (num_tg at most OP2MTL_MAX_THREADGROUP_ARGS; NULL/0: none set). Each is rounded
+ * up to 16 and laid out in index order past the kernel's static threadgroup memory; the whole must fit the GPU's
+ * (32 KiB on the A4xx), or the dispatch fails. op2mtl_dispatch is this with no lengths. */
+#define OP2MTL_MAX_THREADGROUP_ARGS 16
+OP2MTL_API bool op2mtl_dispatch_tg(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3],
+                                   const uint32_t threads[3], const uint32_t *tg_lengths, unsigned num_tg);
 
 /* -- submission --------------------------------------------------------------------------------------- */
 /* everything encoded so far goes to the GPU; returns a fence (0 = nothing to wait for) */

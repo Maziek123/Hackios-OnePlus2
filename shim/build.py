@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Build script for OnePlus 2 (MSM8994) Boot Shim & Payload Packager.
-Compiles start.S, main.c, console.c, fdt.c, loader.c with clang/lld,
+Compiles start.S, main.c, console.c, fdt.c, loader.c, sdhci.c, menu.c, menu_hw.c, menu_save.c with clang/lld,
 injects LK DTB offset at 0x2C, appends stock DTBs, and packages out/shim-boot.img.
 
 Usage:
@@ -49,6 +49,10 @@ def main():
     fdt_c = os.path.join(shim_dir, "fdt.c")
     loader_c = os.path.join(shim_dir, "loader.c")
     sdhci_c = os.path.join(shim_dir, "sdhci.c")
+    menu_c = os.path.join(shim_dir, "menu.c")
+    menu_hw_c = os.path.join(shim_dir, "menu_hw.c")
+    menu_save_c = os.path.join(shim_dir, "menu_save.c")
+    logo_dir = os.path.join(repo_root, "xnu", "xnu-8020.140.41", "iokit", "Kernel", "arm")   # apple_logo.h
 
     start_o = os.path.join(out_dir, "start.o")
     main_o = os.path.join(out_dir, "main.o")
@@ -56,6 +60,9 @@ def main():
     fdt_o = os.path.join(out_dir, "fdt.o")
     loader_o = os.path.join(out_dir, "loader.o")
     sdhci_o = os.path.join(out_dir, "sdhci.o")
+    menu_o = os.path.join(out_dir, "menu.o")
+    menu_hw_o = os.path.join(out_dir, "menu_hw.o")
+    menu_save_o = os.path.join(out_dir, "menu_save.o")
 
     shim_ld = os.path.join(shim_dir, "shim.ld")
     shim_elf = os.path.join(out_dir, "shim.elf")
@@ -80,10 +87,13 @@ def main():
     subprocess.run(["clang", "-target", "aarch64-none-elf"] + cflags + ["-c", fdt_c, "-o", fdt_o], check=True)
     subprocess.run(["clang", "-target", "aarch64-none-elf"] + cflags + ["-c", loader_c, "-o", loader_o], check=True)
     subprocess.run(["clang", "-target", "aarch64-none-elf"] + cflags + ["-c", sdhci_c, "-o", sdhci_o], check=True)
+    subprocess.run(["clang", "-target", "aarch64-none-elf"] + cflags + ["-I", logo_dir, "-c", menu_c, "-o", menu_o], check=True)
+    subprocess.run(["clang", "-target", "aarch64-none-elf"] + cflags + ["-c", menu_hw_c, "-o", menu_hw_o], check=True)
+    subprocess.run(["clang", "-target", "aarch64-none-elf"] + cflags + ["-c", menu_save_c, "-o", menu_save_o], check=True)
 
     print("[2/5] Linking shim.elf with ld.lld...")
     subprocess.run([
-        find_llvm_tool("ld.lld"), "-T", shim_ld, start_o, main_o, console_o, fdt_o, loader_o, sdhci_o, "-o", shim_elf
+        find_llvm_tool("ld.lld"), "-T", shim_ld, start_o, main_o, console_o, fdt_o, loader_o, sdhci_o, menu_o, menu_hw_o, menu_save_o, "-o", shim_elf
     ], check=True)
 
     print("[3/5] Extracting raw binary with llvm-objcopy...")

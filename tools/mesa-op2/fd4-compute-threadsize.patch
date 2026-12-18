@@ -1,0 +1,36 @@
+--- a/src/gallium/drivers/freedreno/a4xx/fd4_compute.c
++++ b/src/gallium/drivers/freedreno/a4xx/fd4_compute.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "pipe/p_state.h"
++#include "util/log.h"
+ 
+ #include "freedreno_resource.h"
+ 
+@@ -19,7 +20,11 @@
+ cs_program_emit(struct fd_ringbuffer *ring, struct ir3_shader_variant *v)
+ {
+    const struct ir3_info *i = &v->info;
+-   enum a3xx_threadsize thrsz = i->double_threadsize ? FOUR_QUADS : TWO_QUADS;
++   /* OnePlus 2 (2026-12-17): ir3 asks for the double thread size for every compute shader with a variable workgroup
++    * size (ir3_should_double_threadsize, gen < 6), and Metal's always is. Registers r24 and up need the small one
++    * (ir3_compiler.c, reg_size_vec4): MPS's MatrixMultiplyNN uses 48 and hung the GPU. */
++   enum a3xx_threadsize thrsz =
++      i->double_threadsize && i->max_reg < 24 ? FOUR_QUADS : TWO_QUADS;
+    unsigned instrlen = v->instrlen;
+ 
+    /* XXX verify that this is the case on a4xx */
+@@ -121,6 +126,12 @@
+    if (!v)
+       return;
+ 
++   /* as fd4_draw.c: private memory cannot be sized here, and SP_CS_PVT_MEM_* is never set */
++   if (unlikely(v->pvtmem_size)) {
++      mesa_loge("fd4: dispatch skipped: the shader needs %u bytes of private memory", v->pvtmem_size);
++      return;
++   }
++
+    if (ctx->dirty_shader[PIPE_SHADER_COMPUTE] & FD_DIRTY_SHADER_PROG)
+       cs_program_emit(ring, v);
+ 

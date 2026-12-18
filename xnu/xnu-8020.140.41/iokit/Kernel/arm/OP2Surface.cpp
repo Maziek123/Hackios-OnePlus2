@@ -6,7 +6,8 @@
  * talks to the user client below:
  *
  *   sel 13  limits: struct out 0x18, u16 at +0x16 must be 1 (ABI version),
- *           +0 offset alignment mask, +4 bytes-per-row alignment mask
+ *           +0 offset alignment mask, +4 bytes-per-row alignment mask,
+ *           +8 / +0xc / +0x10 maximum bytes per row / width / height
  *   sel 0   create: scalar [parent id], struct in = serialized property
  *           dictionary (binary or XML), struct out = lock result (0xa68)
  *   sel 4   lookup by id: scalar [id], struct out = lock result
@@ -157,6 +158,7 @@ enum {
 #define OP2_SURFACE_MAX_ID            4096
 #endif
 #define OP2_SURFACE_MAX_DIM           16384
+#define OP2_SURFACE_REPORT_DIM        8192    /* maximum told to apps: OP2Metal's texture limit */
 #define OP2_SURFACE_MAX_ALLOC         (256u << 20)
 #define OP2_SURFACE_MAX_PROPS         (64u << 10)
 #define OP2_SURFACE_ROW_ALIGN         64
@@ -1233,8 +1235,13 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			s->mapCache = kIOMapDefaultCache;
 		} else {
 			if (op2_gpu_renders())
-				IOLog("OP2 SURF: %ux%u (%u bytes) not from the GPU pool (full?): contiguous or scattered\n",
-				    s->width, s->height, s->allocSize);
+				{
+					static uint32_t sSaid;
+					if (sSaid++ < 20)
+						IOLog("OP2 SURF: %ux%u (%u bytes) not from the GPU pool (full?): %s\n",
+						    s->width, s->height, s->allocSize, op2_gpu_window_ready() ?
+						    "scattered, through the GPU window" : "contiguous or scattered");
+				}
 			if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&op2_surface_wired) +
 			    s->allocSize <= OP2_SURFACE_WIRED_MAX) {
 				/*
@@ -1245,7 +1252,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 				 * allocation (and OP2GPU's "NOT physically contiguous" warning) when not.
 				 */
 				uint32_t metal_level = 0;
-				if (PE_parse_boot_argn("metal", &metal_level, sizeof(metal_level)) && metal_level >= 2) {
+				/* 2026-12-16: not when the GPU window is there: scattered pages will do, and the search goes through all
+				 * of memory twice */
+				if (PE_parse_boot_argn("metal", &metal_level, sizeof(metal_level)) && metal_level >= 2 &&
+				    !op2_gpu_window_ready()) {
 					mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 					    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
 					    s->allocSize, 0x00000000FFFFF000ULL);
@@ -1269,7 +1279,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		if (mem != NULL) {
 			if (s->kernelBuffer != NULL && carveout_phys == 0) {
 				bzero(s->kernelBuffer, s->allocSize);
-				if (s->poolLen)   /* the zeros through a cached alias: to RAM before the GPU reads it */
+				if (s->poolLen || op2_gpu_renders())   /* the zeros through a cached alias: to RAM before the GPU reads it */
 					op2_civac((vm_offset_t)s->kernelBuffer, (vm_size_t)s->allocSize);
 			}
 			s->memory = mem;
@@ -1358,6 +1368,14 @@ IOSurfaceRootUserClient::op2ExternalMethod(uint32_t selector, IOExternalMethodAr
 		uint8_t limits[0x18] = { 0 };
 		put32(limits, 0x0, OP2_SURFACE_ROW_ALIGN - 1);
 		put32(limits, 0x4, OP2_SURFACE_ROW_ALIGN - 1);
+		/*
+		 * IOSurfaceGetPropertyMaximum (2026-12-16). With 0 here WebKit takes 1024x1024 as the largest surface, but
+		 * its page tiles are 512 points (1536 pixels) high: it dropped every full tile without asking us, and Safari
+		 * showed white pages with only the last, shorter row of tiles drawn.
+		 */
+		put32(limits, 0x8, OP2_SURFACE_REPORT_DIM * 16);
+		put32(limits, 0xc, OP2_SURFACE_REPORT_DIM);
+		put32(limits, 0x10, OP2_SURFACE_REPORT_DIM);
 		limits[0x16] = 1;
 		op2_surf_log_once("sel", selector);
 		return op2_struct_out(args, limits, sizeof(limits));

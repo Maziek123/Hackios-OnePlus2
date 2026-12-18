@@ -45,4 +45,4 @@ Branch `ios15`. iOS 15.6 (19G71) on xnu-8020.140.41, OnePlus 2 (MSM8994, Adreno 
 | Video and HEIC | `userland/op2video/` |
 | Boot shim, device tree | `shim/`, `tools/mkadt.py` |
 | Kept from iOS 12 for later | `userland/op2netd`, `op2shell`, `op2tools`, `op2gpu`, `tools/wifi-sim`, `docs/HANDOVER_KNOWLEDGE_BASE.md` |
-| Remote control | `tools/op2remote.py`, kernel side `bsd/dev/op2_usb.c`, boot setting `op2remote=1` |
+| Remote control | `tools/op2remote.py`, kernel side `bsd/dev/op2_usb.c`, boot setting `op2remote=1` (also `watch`, `lines`, `mdp`, `stack NAME`: display and freeze checks) |

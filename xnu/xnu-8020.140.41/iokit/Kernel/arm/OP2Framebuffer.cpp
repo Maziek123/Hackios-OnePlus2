@@ -241,6 +241,32 @@ static uint64_t op2_fb_last_kick = 0;
  */
 extern "C" {
 volatile uint64_t op2_fb_scan_phys, op2_fb_scan_kick;
+bool op2_fb_transfer(uint64_t *phys, uint64_t *start, uint64_t *end, bool *counted);
+}
+/*
+ * The last transfer to the panel (2026-12-17, TEARPROOF, log only): its page, and when its rows leave (mach time). Start:
+ * the next TE, from the line counter read at the kick. End: 12.2 ms later (measured by the XFER probe), without the
+ * margin op2_fb_scan_end has. counted false: the counter was unusable, kick to kick + 31 ms. Odd seq: being changed.
+ */
+static volatile uint32_t op2_fb_xf_seq;
+static volatile uint64_t op2_fb_xf_phys, op2_fb_xf_start, op2_fb_xf_end;
+static volatile bool op2_fb_xf_counted;
+#define OP2_FB_XFER_TICKS 234240ULL   /* 12.2 ms at 19.2 MHz */
+bool
+op2_fb_transfer(uint64_t *phys, uint64_t *start, uint64_t *end, bool *counted)
+{
+	for (int i = 0; i < 100; i++) {
+		uint32_t s = __atomic_load_n(&op2_fb_xf_seq, __ATOMIC_ACQUIRE);
+		*phys = op2_fb_xf_phys;
+		*start = op2_fb_xf_start;
+		*end = op2_fb_xf_end;
+		*counted = op2_fb_xf_counted;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if ((s & 1) == 0 && s == __atomic_load_n(&op2_fb_xf_seq, __ATOMIC_RELAXED)) {
+			return *phys != 0;
+		}
+	}
+	return false;
 }
 static uint32_t op2_fb_td_presents, op2_fb_td_same, op2_fb_td_same_young;
 /*
@@ -346,6 +372,51 @@ static bool op2_fb_te_on = false;
 extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);
 extern "C" bool op2_buttons_published(void);   /* OP2Buttons.cpp */
 static volatile uint32_t *op2_fb_mdptop, *op2_fb_dsi0, *op2_fb_pp0;
+/*
+ * Black lines (2026-12-17): the MDP's own registers are at mdss + 0x1000 (device tree qcom,mdss-mdp-reg-offset), so
+ * INTR_STATUS is 0xfd901014 (the XFER probe above reads 0xfd900114, which is not it). Offsets from the phone's Android
+ * kernel (mdss_mdp_hwio.h, mdss_dsi_host.c). op2_fb_link_check() runs before every kick: was the last transfer really
+ * over, and did the DSI link report an error? Counted only; printed with the TEARDIAG line.
+ */
+static volatile uint32_t *op2_fb_mdpreg, *op2_fb_vbif, *op2_fb_lm0, *op2_fb_mmcc, *op2_fb_pipe;
+#define OP2_MDP_INTR_STATUS  (0x014 / 4)
+#define OP2_MDP_INTR_CLEAR   (0x018 / 4)
+#define OP2_MDP_PP0_DONE     (1u << 8)
+#define OP2_DSI_FIFO_ERR     0xcccc4489u
+static uint32_t op2_fb_lk_n, op2_fb_lk_early, op2_fb_lk_fifo, op2_fb_lk_fifo_bits, op2_fb_lk_ack, op2_fb_lk_ack_bits,
+    op2_fb_lk_phy, op2_fb_lk_tmo, op2_fb_lk_line;
+static uint32_t
+op2_fb_dsi_errors(void)
+{
+	uint32_t f = op2_fb_dsi0[0x0c / 4], a = op2_fb_dsi0[0x68 / 4], y = op2_fb_dsi0[0xb4 / 4], t = op2_fb_dsi0[0xc0 / 4];
+	if (f & OP2_DSI_FIFO_ERR) {
+		op2_fb_lk_fifo++;
+		op2_fb_lk_fifo_bits |= f & OP2_DSI_FIFO_ERR;
+		op2_fb_dsi0[0x0c / 4] = f;      /* write 1 to clear, as Linux's mdss_dsi_fifo_status */
+	}
+	if (a) {
+		op2_fb_lk_ack++;
+		op2_fb_lk_ack_bits |= a;
+		op2_fb_dsi0[0x68 / 4] = a;
+	}
+	op2_fb_lk_phy += (y & 0x11111) != 0;
+	op2_fb_lk_tmo += (t & 0x0111) != 0;
+	return f & OP2_DSI_FIFO_ERR;
+}
+static void
+op2_fb_link_check(void)
+{
+	if (op2_fb_mdpreg == NULL || op2_fb_dsi0 == NULL || op2_fb_pp0 == NULL) {
+		return;
+	}
+	op2_fb_lk_n++;
+	if ((op2_fb_mdpreg[OP2_MDP_INTR_STATUS] & OP2_MDP_PP0_DONE) == 0) {
+		op2_fb_lk_early++;
+		op2_fb_lk_line = op2_fb_pp0[0x2c / 4] & 0xffff;
+	}
+	op2_fb_mdpreg[OP2_MDP_INTR_CLEAR] = OP2_MDP_PP0_DONE;
+	op2_fb_dsi_errors();
+}
 static void
 op2_fb_xfer_probe(volatile uint32_t *ctl)
 {
@@ -470,6 +541,8 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
 		/* when the panel will have read this frame: INT_COUNT_VAL (+0x14) is reset to 1920 by each TE, 1932 lines a
 		 * refresh, 165 ticks of 19.2 MHz a line; the transfer starts at the next TE and takes ~12.2 ms (14 counted) */
 		uint64_t end = op2_fb_last_kick + 31ULL * 19200ULL;
+		uint64_t xf_start = op2_fb_last_kick, xf_end = end;
+		bool xf_counted = false;
 		if (op2_fb_te_on && op2_fb_pp0 != NULL) {
 			uint32_t line = op2_fb_pp0[0x14 / 4] & 0xffff;
 			if (line + 8 >= 1920 && line <= 1920 + 1932 + 64) {
@@ -480,11 +553,21 @@ op2_fb_kick_panel(volatile uint32_t *ctl)
 				}
 				end = op2_fb_last_kick + (uint64_t)(to_te + 1630 + 80) * 165ULL;
 				op2_fb_rel_counter_ok++;
+				xf_start = op2_fb_last_kick + (uint64_t)to_te * 165ULL;
+				xf_end = xf_start + OP2_FB_XFER_TICKS;
+				xf_counted = true;
 			}
 		}
 		op2_fb_scan_end = end;
+		__atomic_add_fetch(&op2_fb_xf_seq, 1, __ATOMIC_ACQ_REL);
+		op2_fb_xf_phys = op2_fb_scan_phys;
+		op2_fb_xf_start = xf_start;
+		op2_fb_xf_end = xf_end;
+		op2_fb_xf_counted = xf_counted;
+		__atomic_add_fetch(&op2_fb_xf_seq, 1, __ATOMIC_ACQ_REL);
 	}
 	op2_fb_kick_count++;
+	op2_fb_link_check();
 
 	__asm__ volatile("dsb sy" ::: "memory");
 	ctl[0x18 / 4] = 0x00020041;              /* CTL0_FLUSH: VIG0 (bit 0) | LM0 (bit 6) | CTL (bit 17) */
@@ -649,6 +732,7 @@ public:
 	uintptr_t           fFlipPixels;
 	uint64_t            fFlipPhys;
 	void flipAndKick(void);
+	IOWorkLoop *gateLoop(void) { return fWorkLoop; }   /* remote commands for the black lines */
 
 	static void presentNowFired(OSObject *owner, IOTimerEventSource *sender);
 	void presentPending(void);
@@ -1021,6 +1105,75 @@ op2_gov_start(void)
 static void op2_gov_start(void);
 
 extern "C" uint32_t op2_measure_cpu_mhz(void);
+extern "C" bool op2_spmi_read(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);   /* OP2Battery.cpp */
+
+/*
+ * The small cores' supply at 768 MHz (2026-12-16, heat). LK leaves it at 1.000 V (read: PM8994 S8, 0xB8). Android's limits
+ * for 768 MHz are 0.825 to 1.000 V (msm8994-regulator.dtsi, corner 7), and this chip's own factory start value for the
+ * speeds up to 768 MHz is 0.895 V (TWRP's dmesg, cpr_pvs_init), from where Android goes lower by measuring. We cannot
+ * measure, so nothing under 0.890 V is taken. op2apc=<mV>, 890 to 1000; 0 (default) = leave LK's. Only with the boost off
+ * and the clock where LK left it. Steps of 10 mV, each confirmed by the PMIC arbiter; the result is read back over SPMI.
+ */
+static void
+op2_apc0_lower(void)
+{
+	uint32_t want = 0;
+	PE_parse_boot_argn("op2apc", &want, sizeof(want));
+	if (want == 0) {
+		return;
+	}
+	if (want < 890 || want > 1000) {
+		IOLog("OP2 VOLT: op2apc=%u ignored (890 to 1000 mV)\n", want);
+		return;
+	}
+	volatile uint32_t *pll = (volatile uint32_t *)ml_io_map(0xf9015000, 0x1000);
+	volatile uint32_t *glb = (volatile uint32_t *)ml_io_map(0xf900d000, 0x1000);
+	volatile uint32_t *saw = (volatile uint32_t *)ml_io_map(0xf9065000, 0x1000);
+	uint8_t v[2] = { 0 };
+	if (pll == NULL || glb == NULL || saw == NULL || !op2_spmi_read(1, 0x2940, v, 2)) {
+		IOLog("OP2 VOLT: not lowered: no mapping, or S8 not readable\n");
+		return;
+	}
+	uint32_t mux = glb[0x54 / 4];
+	if (pll[0x04 / 4] != 0x50 || !(pll[0x10 / 4] & 0x8u) || ((mux >> 3) & 3) != 0 || ((mux >> 1) & 3) != 2 ||
+	    (glb[0x84 / 4] | glb[0x88 / 4] | glb[0x8c / 4] | glb[0x90 / 4]) != 0 || !((saw[0x04 / 4] >> 2) & 1) ||
+	    (saw[0xfd0 / 4] >> 28) != 3 || v[0] != 0 || v[1] != 0xb8) {
+		IOLog("OP2 VOLT: not lowered: clocks or voltage not as LK leaves them (L %x mux %x S8 %02x %02x)\n",
+		    pll[0x04 / 4], mux, v[0], v[1]);
+		return;
+	}
+	const uint32_t to = (want - 80 + 4) / 5;   /* 80 mV + 5 mV a step, rounded up */
+	if (saw[0x08 / 4] == 0) {
+		saw[0x08 / 4] = 0x01;                 /* as op2_cpu_boost: SAW2_CFG per the device tree */
+	}
+	saw[0x18 / 4] = 1;                        /* RST: state machine to idle */
+	__asm__ volatile("dsb sy" ::: "memory");
+	uint32_t now = v[1];
+	bool ok = true;
+	while (ok && now > to) {
+		uint32_t next = now - 2 < to ? to : now - 2;
+		saw[0x1c / 4] = next;
+		__asm__ volatile("dsb sy" ::: "memory");
+		ok = false;
+		for (int i = 0; i < 50 && !ok; i++) {
+			IODelay(20);
+			ok = (saw[0x14 / 4] & 0xff) == next;
+		}
+		if (ok) {
+			now = next;
+		}
+		IOSleep(5);
+	}
+	uint8_t r[2] = { 0 };
+	bool rd = op2_spmi_read(1, 0x2940, r, 2);
+	if (!ok || !rd || r[1] != to) {               /* back to LK's, whatever happened */
+		saw[0x1c / 4] = v[1];
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	IOLog("OP2 VOLT: small cores %u -> %u mV: %s (confirmed to %02x, S8 reads %02x)\n", 80 + 5 * (uint32_t)v[1],
+	    80 + 5 * to, ok && rd && r[1] == to ? "done" : "FAILED, back to LK's", now, r[1]);
+}
+
 static void
 op2_cpu_boost(void)
 {
@@ -1039,6 +1192,7 @@ op2_cpu_boost(void)
 	PE_parse_boot_argn("op2_cpuboost", &en, sizeof(en));
 	if (en == 0) {
 		IOLog("OP2 BOOST: disabled by boot-arg\n");
+		op2_apc0_lower();
 		return;
 	}
 	volatile uint32_t *pll = (volatile uint32_t *)ml_io_map(0xf9015000, 0x1000);
@@ -1074,8 +1228,12 @@ op2_cpu_boost(void)
 		return;
 	}
 
-	/* 2. APC0 voltage: FTS2 range0, 5 mV/step from 0 V. */
-	const uint32_t vlevel = 1145000 / 5000;   /* 0xE5 = 1.145 V */
+	/*
+	 * 2. APC0 voltage: 80 mV + 5 mV a step. CORRECTED 2026-12-16: this took the steps to start at 0 V, so 0xE5, meant as
+	 * 1.145 V, was really 1.225 V, over the stock 1.18 V ceiling (boots with the boost on, until 2026-12-09). Read in
+	 * TWRP next to Linux's own values: S8 (APC0) 0xCA = 1.090 V, S11 0xB4 = 0.980 V.
+	 */
+	const uint32_t vlevel = (1145000 - 80000) / 5000;   /* 0xD5 = 1.145 V */
 	uint32_t vlevel_lk = saw[0x14 / 4] & 0xff;   /* what LK left (NOMINAL, ~1.0 V): the throttle returns to it */
 	if (saw[0x08 / 4] == 0) {
 		saw[0x08 / 4] = 0x01;                 /* SAW2_CFG per DT (qcom,saw2-cfg) */
@@ -1107,9 +1265,9 @@ op2_cpu_boost(void)
 	op2_boost_mux_fast = newmux;
 	op2_boost_mux_slow = mux;
 	op2_vlevel_fast = vlevel;
-	/* PMIC_STS reads 0 before the first VCTL write (round fable-46): then LK's documented NOMINAL 1.0 V (0xC8),
+	/* PMIC_STS reads 0 before the first VCTL write (round fable-46): then LK's documented NOMINAL 1.0 V (0xB8),
 	 * the stock voltage LK itself runs 768 MHz at */
-	op2_vlevel_slow = (vlevel_lk >= 0xb4 && vlevel_lk < vlevel) ? vlevel_lk : 1000000 / 5000;
+	op2_vlevel_slow = (vlevel_lk >= 0xa4 && vlevel_lk < vlevel) ? vlevel_lk : (1000000 - 80000) / 5000;
 	IOLog("OP2 BOOST: throttle returns to vlevel 0x%x (LK's)\n", op2_vlevel_slow);
 	op2_cpu_lock = IOLockAlloc();
 	op2_cpu_fast_now = 1;
@@ -1844,6 +2002,10 @@ AppleCLCD::start(IOService *provider)
 	fDsi0                   = (volatile uint32_t *)ml_io_map(0xfd998000, 0x1000);
 	op2_fb_mdptop           = (volatile uint32_t *)ml_io_map(0xfd900000, 0x1000);   /* 2026-12-08: XFER probe */
 	op2_fb_dsi0             = fDsi0;
+	op2_fb_mdpreg           = (volatile uint32_t *)ml_io_map(0xfd901000, 0x1000);   /* 2026-12-17: black lines */
+	op2_fb_vbif             = (volatile uint32_t *)ml_io_map(0xfd9c8000, 0x1000);   /* not 0xfd9cc000, the SMMU */
+	op2_fb_lm0              = lm0;
+	op2_fb_mmcc             = mmcc;
 	op2_fb_pp0              = fMdpPP;
 
 	if (mmcc != NULL) {
@@ -2133,6 +2295,7 @@ AppleCLCD::start(IOService *provider)
 	registerService();
 	IOLog("OP2 FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, flush every %u vsyncs, client-ui %s\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fFlushTicks, fClientUI ? "on" : "off");
+	op2_fb_pipe = fActivePipe;
 	op2_fb_instance = this;
 	op2_backlight_publish(this);   /* iOS's brightness slider -> WLED; op2blios=0 off */
 
@@ -2311,6 +2474,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  * screen, nothing else. At most once every 3 s. After unlocking, Auto-Lock "Never" means no requests at all.
  */
 extern "C" void op2_home_button_post(uint32_t down);   /* OP2Digitizer.cpp */
+extern "C" void op2_menu_start_ok(void);   /* bsd/dev/op2_emmc.c: iOS draws its screen, for the boot menu */
 extern "C" void op2_power_button_post(uint32_t down);  /* OP2Buttons.cpp: the display-sleep answer */
 static thread_call_t op2_fb_nosleep_call;
 static uint64_t op2_fb_nosleep_last;
@@ -2494,6 +2658,7 @@ AppleCLCD::presentPending(void)
 		op2_fb_lock_abs = op2_fb_last_present_abs;
 		printf("OP2 FB: frame %u at %llu s: the lock screen is drawing\n", (unsigned)OP2_LOCK_UP,
 		    (unsigned long long)(op2_fb_last_present_abs / 19200000ULL));
+		op2_menu_start_ok();
 	}
 	op2_fb_perf_n++;
 	op2_fb_perf_sum_us += us;
@@ -2627,13 +2792,669 @@ op2_fb_sample_nz_fast(OP2Surface *s, uint32_t cap)
  * caller at a time (its one thread). RGB565, every div-th pixel; rows past the surface come out black.
  */
 static OP2Surface *op2_fb_shot_s;
+/*
+ * Remote commands for the black lines (2026-12-17; op2_usb.c, only with op2remote=1). All run with the work loop's gate
+ * closed, so no page is presented meanwhile:
+ *   mdp            print the display chip's data supply settings
+ *   mdp smp 1|0    give the pipe more line buffer / back to the start's
+ *   mdp qos 1|0    memory priority and panic signals as the phone's Android sets them / back
+ *   lines N [load] send the page on screen N times; each time the layer mixer's checksum (MISR) must be the same.
+ *                  load 1: two threads copy memory meanwhile
+ */
+extern "C" void op2_fb_lines_cmd(uint32_t n, uint32_t load);
+extern "C" void op2_fb_mdp_cmd(uint32_t what, uint32_t on);
+
+static uint32_t op2_fb_smp_orig[2][15], op2_fb_wm_orig[3], op2_fb_qos_orig[16];
+static bool op2_fb_mdp_saved;
+#define OP2_SMP_W0(i)  op2_fb_mdpreg[(0x080 + 4 * (i)) / 4]
+#define OP2_SMP_R0(i)  op2_fb_mdpreg[(0x130 + 4 * (i)) / 4]
+
+static bool
+op2_fb_mdp_ready(void)
+{
+	return op2_fb_mdpreg != NULL && op2_fb_vbif != NULL && op2_fb_lm0 != NULL && op2_fb_pipe != NULL &&
+	       op2_fb_dsi0 != NULL && op2_fb_pp0 != NULL && op2_fb_mmcc != NULL;
+}
+
+static void
+op2_fb_mdp_wait_idle(void)
+{
+	for (int i = 0; i < 50 && mach_absolute_time() < op2_fb_scan_end; i++) {
+		IOSleep(1);
+	}
+}
+
+static void
+op2_fb_mdp_dump(void)
+{
+	char b[220];
+	int k = 0;
+	for (int i = 0; i < 15; i++) {
+		k += snprintf(b + k, sizeof(b) - k, " %06x%s", OP2_SMP_W0(i), OP2_SMP_W0(i) == OP2_SMP_R0(i) ? "" : "!");
+	}
+	IOLog("OP2 FB MDP: SMP clients, blocks 0-44, last of three first:%s\n", b);
+	IOLog("OP2 FB MDP: pipe WM %x %x %x QOS %x FETCH %x OPMODE %x FMT %x; PANIC ctl %x LUT %x %x robust %x; traffic %x %x; "
+	    "VBIF remap %x %x %x %x sort %x %x lim %x %x %x %x\n",
+	    op2_fb_pipe[0x50 / 4], op2_fb_pipe[0x54 / 4], op2_fb_pipe[0x58 / 4], op2_fb_pipe[0x6c / 4], op2_fb_pipe[0x48 / 4],
+	    op2_fb_pipe[0x38 / 4], op2_fb_pipe[0x30 / 4], op2_fb_mdpreg[0x178 / 4], op2_fb_mdpreg[0x17c / 4],
+	    op2_fb_mdpreg[0x180 / 4], op2_fb_mdpreg[0x184 / 4], op2_fb_mdpreg[0x1e0 / 4], op2_fb_mdpreg[0x1e4 / 4],
+	    op2_fb_vbif[0x20 / 4], op2_fb_vbif[0x24 / 4], op2_fb_vbif[0x28 / 4], op2_fb_vbif[0x2c / 4], op2_fb_vbif[0x30 / 4],
+	    op2_fb_vbif[0x34 / 4], op2_fb_vbif[0xb0 / 4], op2_fb_vbif[0xb4 / 4], op2_fb_vbif[0xc0 / 4], op2_fb_vbif[0xc4 / 4]);
+	IOLog("OP2 FB MDP: clocks MDP rcg %x %x BYTE0 %x %x AXI %x %x; INTR en %x status %x; DSI ctrl %x status %x fifo %x ack %x "
+	    "phy %x timeout %x cmdcfg %x %x trig %x clkout %x; PP line %u done-count %u\n",
+	    op2_fb_mmcc[0x2040 / 4], op2_fb_mmcc[0x2044 / 4], op2_fb_mmcc[0x2120 / 4], op2_fb_mmcc[0x2124 / 4],
+	    op2_fb_mmcc[0x5040 / 4], op2_fb_mmcc[0x5044 / 4], op2_fb_mdpreg[0x10 / 4], op2_fb_mdpreg[0x14 / 4],
+	    op2_fb_dsi0[0x04 / 4], op2_fb_dsi0[0x08 / 4], op2_fb_dsi0[0x0c / 4], op2_fb_dsi0[0x68 / 4], op2_fb_dsi0[0xb4 / 4],
+	    op2_fb_dsi0[0xc0 / 4], op2_fb_dsi0[0x3c / 4], op2_fb_dsi0[0x40 / 4], op2_fb_dsi0[0x80 / 4], op2_fb_dsi0[0xc4 / 4],
+	    op2_fb_pp0[0x2c / 4] & 0xffff, op2_fb_pp0[0x28 / 4]);
+}
+
+static void
+op2_fb_mdp_save(void)
+{
+	if (op2_fb_mdp_saved) {
+		return;
+	}
+	for (int i = 0; i < 15; i++) {
+		op2_fb_smp_orig[0][i] = OP2_SMP_W0(i);
+		op2_fb_smp_orig[1][i] = OP2_SMP_R0(i);
+	}
+	for (int i = 0; i < 3; i++) {
+		op2_fb_wm_orig[i] = op2_fb_pipe[0x50 / 4 + i];
+	}
+	op2_fb_qos_orig[0] = op2_fb_mdpreg[0x178 / 4];
+	op2_fb_qos_orig[1] = op2_fb_mdpreg[0x17c / 4];
+	op2_fb_qos_orig[2] = op2_fb_mdpreg[0x180 / 4];
+	op2_fb_qos_orig[3] = op2_fb_mdpreg[0x184 / 4];
+	for (int i = 0; i < 4; i++) {
+		op2_fb_qos_orig[4 + i] = op2_fb_vbif[0x20 / 4 + i];
+	}
+	op2_fb_mdp_saved = true;
+}
+
+static void
+op2_fb_smp_set(uint32_t mmb, uint32_t client)
+{
+	uint32_t i = mmb / 3, sh = (mmb % 3) * 8, v = (OP2_SMP_W0(i) & ~(0xffu << sh)) | (client << sh);
+	OP2_SMP_W0(i) = v;
+	OP2_SMP_R0(i) = v;
+}
+
+/* Line buffer: Android gives VIG0 (client 1) its two fixed blocks, 20 and 24, of 8 KB; a 32-bit line of 1080 pixels needs
+ * 8640 bytes for the two lines it keeps. LK set the pipe up for 24 bits a pixel. on: those two plus two free ones, with
+ * the request watermarks at a quarter, half and three quarters of it (entries of 16 bytes). */
+static void
+op2_fb_mdp_smp(bool on)
+{
+	op2_fb_mdp_save();
+	op2_fb_mdp_wait_idle();
+	if (!on) {
+		for (int i = 0; i < 15; i++) {
+			OP2_SMP_W0(i) = op2_fb_smp_orig[0][i];
+			OP2_SMP_R0(i) = op2_fb_smp_orig[1][i];
+		}
+		for (int i = 0; i < 3; i++) {
+			op2_fb_pipe[0x50 / 4 + i] = op2_fb_wm_orig[i];
+		}
+	} else {
+		uint32_t have = 0;
+		for (uint32_t m = 0; m < 44; m++) {
+			have += ((OP2_SMP_W0(m / 3) >> ((m % 3) * 8)) & 0xff) == 1;
+		}
+		static const uint8_t pick[] = { 20, 24, 28, 29, 30, 31, 32, 33 };
+		for (uint32_t i = 0; i < sizeof(pick) && have < 4; i++) {
+			if (((OP2_SMP_W0(pick[i] / 3) >> ((pick[i] % 3) * 8)) & 0xff) == 0) {
+				op2_fb_smp_set(pick[i], 1);
+				have++;
+			}
+		}
+		uint32_t q = have * 8192 / 16 / 4;
+		op2_fb_pipe[0x50 / 4] = q;
+		op2_fb_pipe[0x54 / 4] = 2 * q;
+		op2_fb_pipe[0x58 / 4] = 3 * q;
+		IOLog("OP2 FB MDP: smp on: the pipe has %u blocks of 8 KB, watermarks %u/%u/%u\n", have, q, 2 * q, 3 * q);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* The phone's Android (device tree qcom,mdp-settings 0x117c/0x1184, qcom,mdss-vbif-qos-rt-setting <1 2 2 2>, panic
+ * control bit 0 = VIG0): how urgent the display's reads are when its buffer runs low. */
+static void
+op2_fb_mdp_qos(bool on)
+{
+	static const uint32_t rt[4] = { 1, 2, 2, 2 };
+	op2_fb_mdp_save();
+	op2_fb_mdp_wait_idle();
+	op2_fb_mdpreg[0x17c / 4] = on ? 0xffffu : op2_fb_qos_orig[1];
+	op2_fb_mdpreg[0x184 / 4] = on ? 0xc000ff00u : op2_fb_qos_orig[3];
+	for (int i = 0; i < 4; i++) {
+		op2_fb_vbif[0x20 / 4 + i] = on ? ((op2_fb_qos_orig[4 + i] & ~3u) | rt[i]) : op2_fb_qos_orig[4 + i];
+	}
+	op2_fb_mdpreg[0x178 / 4] = on ? (op2_fb_qos_orig[0] | 1u) : op2_fb_qos_orig[0];
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static volatile int op2_fb_load_run, op2_fb_load_n;
+static void
+op2_fb_load_thread(__unused void *param, __unused wait_result_t wr)
+{
+	const vm_size_t len = 4 << 20;
+	uint8_t *a = (uint8_t *)IOMallocData(2 * len);
+	if (a != NULL) {
+		while (op2_fb_load_run) {
+			memcpy(a, a + len, len);
+			op2_civac((vm_offset_t)a, len);
+		}
+		IOFreeData(a, 2 * len);
+	}
+	OSDecrementAtomic(&op2_fb_load_n);
+}
+
+static void
+op2_fb_lines_run(volatile uint32_t *ctl, uint32_t n, uint32_t load)
+{
+	uint32_t sig[8] = { 0 }, cnt[8] = { 0 }, first[8] = { 0 }, ns = 0, other = 0, nosig = 0, notdone = 0, fifo = 0, bits = 0;
+	uint32_t tmin = ~0u, tmax = 0, smax = 0, sline = 0;
+	uint64_t tsum = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		op2_fb_mdp_wait_idle();
+		for (int w = 0; w < 400 && (op2_fb_mdpreg[OP2_MDP_INTR_STATUS] & OP2_MDP_PP0_DONE) == 0 && i > 0; w++) {
+			IODelay(50);
+		}
+		op2_fb_lm0[0x380 / 4] = 1u << 10;                 /* MISR: clear the status */
+		__asm__ volatile("dsb sy" ::: "memory");
+		op2_fb_lm0[0x380 / 4] = (1u << 8) | 1u;           /* on, one frame */
+		op2_fb_kick_panel(ctl);                           /* clears PP0_DONE just before the start */
+		uint64_t t0 = mach_absolute_time(), t1 = 0, tl = t0;
+		uint32_t last = op2_fb_pp0[0x2c / 4] & 0xffff;
+		bool done = false;
+		while (mach_absolute_time() - t0 < 45ULL * 19200ULL) {
+			uint64_t now = mach_absolute_time();
+			uint32_t l = op2_fb_pp0[0x2c / 4] & 0xffff;
+			if (l != last) {
+				if (t1 == 0) {
+					t1 = now;
+				} else if (l > last) {
+					uint32_t gap = (uint32_t)((now - tl) * 10 / 192);
+					if (gap > smax) {
+						smax = gap;
+						sline = l;
+					}
+				}
+				last = l;
+				tl = now;
+			}
+			if (op2_fb_mdpreg[OP2_MDP_INTR_STATUS] & OP2_MDP_PP0_DONE) {
+				done = true;
+				break;
+			}
+			IODelay(5);
+		}
+		uint32_t us = (uint32_t)((mach_absolute_time() - (t1 ? t1 : t0)) * 10 / 192);
+		notdone += !done;
+		tmin = us < tmin ? us : tmin;
+		tmax = us > tmax ? us : tmax;
+		tsum += us;
+		for (int w = 0; w < 100 && (op2_fb_lm0[0x380 / 4] & (1u << 9)) == 0; w++) {
+			IODelay(20);
+		}
+		nosig += (op2_fb_lm0[0x380 / 4] & (1u << 9)) == 0;
+		uint32_t v = op2_fb_lm0[0x384 / 4], e = op2_fb_dsi_errors(), k;
+		fifo += e != 0;
+		bits |= e;
+		for (k = 0; k < ns && sig[k] != v; k++) {
+		}
+		if (k < ns) {
+			cnt[k]++;
+		} else if (ns < 8) {
+			sig[ns] = v;
+			first[ns] = i;
+			cnt[ns++] = 1;
+		} else {
+			other++;
+		}
+	}
+	op2_fb_lm0[0x380 / 4] = 0;
+	char b[240];
+	int len = 0;
+	b[0] = '\0';
+	for (uint32_t k = 0; k < ns; k++) {
+		len += snprintf(b + len, sizeof(b) - len, " %08x x%u (from %u)", sig[k], cnt[k], first[k]);
+	}
+	IOLog("OP2 FB LINES: %u sends, load %u: %u checksums%s:%s, %u more; without a checksum %u, not done %u; DSI FIFO errors %u "
+	    "(%08x); rows took %u..%u us, avg %u, longest pause %u us before line %u\n", n, load, ns, ns == 1 ? " (all the same)" : "",
+	    b, other, nosig, notdone, fifo, bits, tmin, tmax, n ? (uint32_t)(tsum / n) : 0, smax, sline);
+}
+
+static IOReturn
+op2_fb_lines_action(__unused OSObject *o, void *a, void *b, void *c, __unused void *d)
+{
+	uint32_t what = (uint32_t)(uintptr_t)a, x = (uint32_t)(uintptr_t)b, y = (uint32_t)(uintptr_t)c;
+	if (what == 0) {
+		op2_fb_lines_run(op2_fb_instance->fMdpCtl, x, y);
+	} else if (what == 2) {
+		op2_fb_mdp_smp(x != 0);
+	} else if (what == 3) {
+		op2_fb_mdp_qos(x != 0);
+	}
+	if (what != 0) {
+		op2_fb_mdp_dump();
+	}
+	return kIOReturnSuccess;
+}
+
+static void
+op2_fb_gated(uint32_t what, uint32_t x, uint32_t y)
+{
+	AppleCLCD *fb = op2_fb_instance;
+	if (fb == NULL || !op2_fb_mdp_ready() || fb->gateLoop() == NULL) {
+		IOLog("OP2 FB MDP: not ready\n");
+		return;
+	}
+	fb->gateLoop()->runAction(op2_fb_lines_action, fb, (void *)(uintptr_t)what, (void *)(uintptr_t)x, (void *)(uintptr_t)y);
+}
+
+extern "C" void
+op2_fb_lines_cmd(uint32_t n, uint32_t load)
+{
+	if (load) {
+		op2_fb_load_run = 1;
+		for (int i = 0; i < 2; i++) {
+			thread_t th;
+			if (kernel_thread_start(op2_fb_load_thread, NULL, &th) == KERN_SUCCESS) {
+				OSIncrementAtomic(&op2_fb_load_n);
+				thread_deallocate(th);
+			}
+		}
+		IOSleep(50);
+	}
+	op2_fb_gated(0, n == 0 ? 60 : n > 120 ? 120 : n, load);
+	op2_fb_load_run = 0;
+	for (int i = 0; i < 100 && op2_fb_load_n > 0; i++) {
+		IOSleep(10);
+	}
+}
+
+extern "C" void
+op2_fb_mdp_cmd(uint32_t what, uint32_t on)
+{
+	op2_fb_gated(what, on, 0);
+}
+
 extern "C" int op2_fb_shot_begin(uint32_t *id, uint32_t *w, uint32_t *h);
 extern "C" void op2_fb_shot_row(uint32_t y, uint32_t div, uint16_t *out, uint32_t n);
 extern "C" void op2_fb_shot_end(void);
 
+/*
+ * watch SECS (remote command, 2026-12-17, black lines): is the picture in memory right when the panel gets it? The cores
+ * are slow (a whole page took up to 226 ms here), so an eighth of a page at a time, the eighths in turn: copied right
+ * after the kick, copied again once its last row has left; a difference is something the panel may have shown. A page
+ * whose copies came too late is thrown away. The first copy is searched for thin black bars: 48 pixels or more, at most
+ * 24 rows high, between rows that are not black there. Vertical ones too (48 rows
+ * or more). Rows read again only after the transfer's end do not count: the page is free then. The first part with a bar is
+ * kept for "shot" (the rest grey).
+ */
+extern "C" void op2_fb_watch_cmd(uint32_t secs);
+#define OP2_WATCH_ROWS 240u
+static uint8_t *op2_fb_bad;
+static bool op2_fb_bad_full;
+static uint32_t op2_fb_bad_y0, op2_fb_bad_off;
+
+/* The pages' own kernel mapping is not cached: 2 MB took 21 ms to read. A cached one of the carveout, only read here and
+ * cleaned and invalidated before each read, so it holds no dirty line. */
+extern "C" vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags);
+static uintptr_t
+op2_fb_watch_map(uint64_t phys)
+{
+	static uintptr_t va;
+	if (phys < OP2_CARVEOUT_BASE || phys + 1920 * 4352 > OP2_CARVEOUT_BASE + OP2_CARVEOUT_SIZE) {
+		return 0;
+	}
+	if (va == 0) {
+		va = io_map(OP2_CARVEOUT_BASE, OP2_CARVEOUT_SIZE, 0x2 /* VM_WIMG_COPYBACK: coherent, cached */);
+	}
+	return va != 0 ? va + (uintptr_t)(phys - OP2_CARVEOUT_BASE) : 0;
+}
+
+/* returns the rows copied before `until` (0: no limit, all) */
+static uint32_t
+op2_fb_watch_copy(uint32_t *dst, uintptr_t src, uint32_t bpr, uint64_t until)
+{
+	uint32_t in_time = 0;
+	op2_civac((vm_offset_t)src, (vm_size_t)bpr * OP2_WATCH_ROWS);
+	for (uint32_t y = 0; y < OP2_WATCH_ROWS; y++) {
+		memcpy(dst + y * 1080, (const void *)(src + (uint64_t)y * bpr), 1080 * 4);
+		in_time += until == 0 || mach_absolute_time() < until;
+	}
+	return in_time;
+}
+
+/* longest run in row b that is black there and not black in row a: start in *x0 */
+static uint32_t
+op2_fb_black_run(const uint32_t *a, const uint32_t *b, uint32_t w, uint32_t *x0)
+{
+	uint32_t best = 0, run = 0;
+	for (uint32_t x = 0; x < w; x++) {
+		if ((b[x] & 0x00ffffff) == 0 && (a[x] & 0x00f0f0f0) != 0) {
+			if (++run > best) {
+				best = run;
+				*x0 = x + 1 - run;
+			}
+		} else {
+			run = 0;
+		}
+	}
+	return best;
+}
+
+/*
+ * film SECS / filmsend (remote commands, 2026-12-17): every page sent to the panel, as drawn, small: each 8th row and 4th
+ * pixel (270 x 240, RGB565), copied right after its kick, 180 pages at most. About 2 ms a page, so 60 fps goes on. For
+ * rows of a list that are black for a moment (camera, 17 December 19:57). Then op2_usb.c sends them as small shots.
+ * film SECS 1: each row is copied when the panel reads it (30 rows at a time), not right after the kick: shows what is
+ * drawn into the page during its transfer. The plain film of 20:28 was clean while the camera saw black rows.
+ */
+#define OP2_FILM_MAX 180u
+#define OP2_FILM_W   270u
+#define OP2_FILM_H   240u
+extern "C" void op2_fb_film_cmd(uint32_t secs, uint32_t beam);
+extern "C" const uint16_t *op2_fb_film_get(uint32_t n, uint32_t *ms);
+static uint16_t *op2_fb_film[OP2_FILM_MAX];
+static uint32_t op2_fb_film_ms[OP2_FILM_MAX];
+static volatile uint32_t op2_fb_film_n;
+
+extern "C" const uint16_t *
+op2_fb_film_get(uint32_t n, uint32_t *ms)
+{
+	if (n >= op2_fb_film_n) {
+		return NULL;
+	}
+	*ms = op2_fb_film_ms[n];
+	return op2_fb_film[n];
+}
+
+extern "C" void
+op2_fb_film_cmd(uint32_t secs, uint32_t beam)
+{
+	uint32_t n = 0, missed = 0, late = 0, behind = 0;
+	op2_fb_film_n = 0;
+	for (uint32_t i = 0; i < OP2_FILM_MAX; i++) {
+		if (op2_fb_film[i] == NULL) {
+			op2_fb_film[i] = (uint16_t *)IOMallocData(OP2_FILM_W * OP2_FILM_H * 2);
+		}
+		if (op2_fb_film[i] == NULL) {
+			IOLog("OP2 FB FILM: no memory\n");
+			return;
+		}
+	}
+	uint32_t seq = op2_fb_xf_seq;
+	uint64_t start = mach_absolute_time(), t_end = start + (uint64_t)secs * 19200000ULL, worst = 0;
+	while (mach_absolute_time() < t_end && n < OP2_FILM_MAX) {
+		uint32_t q = op2_fb_xf_seq;
+		if (q == seq || (q & 1)) {
+			IOSleep(1);
+			continue;
+		}
+		missed += (q - seq) / 2 - 1;
+		seq = q;
+		uint64_t phys, xs, xe, t0 = mach_absolute_time();
+		bool counted;
+		if (!op2_fb_transfer(&phys, &xs, &xe, &counted)) {
+			continue;
+		}
+		uintptr_t src = op2_fb_watch_map(phys);
+		uint32_t bpr = op2_fb_pipe != NULL ? op2_fb_pipe[0x24 / 4] & 0xffff : 0;
+		if (src == 0 || bpr < 1080 * 4 || bpr > 4352) {
+			continue;
+		}
+		uint16_t *d = op2_fb_film[n];
+		bool follow = beam && counted && xe > xs;
+		for (uint32_t y = 0; y < OP2_FILM_H; y++) {
+			if (follow && y % 30 == 0) {
+				uint64_t at = xs + (xe - xs) * y / OP2_FILM_H, nowy = mach_absolute_time();
+				if (nowy > at + 28800) {          /* 1.5 ms: this part was copied after the panel read it */
+					behind++;
+				}
+				while (nowy < at) {
+					if (at - nowy > 28800) {
+						IOSleep(1);
+					} else {
+						delay(50);
+					}
+					nowy = mach_absolute_time();
+				}
+			}
+			const uint32_t *px = (const uint32_t *)(src + (uint64_t)(y * 8 + 4) * bpr);
+			op2_civac((vm_offset_t)px, 1080 * 4);
+			for (uint32_t x = 0; x < OP2_FILM_W; x++) {
+				uint32_t v = px[x * 4 + 2];
+				*d++ = (uint16_t)(((v >> 8) & 0xf800) | ((v >> 5) & 0x07e0) | ((v >> 3) & 0x001f));
+			}
+		}
+		uint64_t t1 = mach_absolute_time();
+		worst = t1 - t0 > worst ? t1 - t0 : worst;
+		if (counted && t1 > xe + (follow ? 19200 : 0)) {
+			late++;         /* may already be the next picture: not kept */
+			continue;
+		}
+		op2_fb_film_ms[n++] = (uint32_t)((t0 - start) / 19200);
+		op2_fb_film_n = n;
+	}
+	IOLog("OP2 FB FILM: %u pages kept in %llu ms%s, %u missed, %u too late, %u parts behind, a copy at most %llu us\n", n,
+	    (mach_absolute_time() - start) / 19200, beam ? " as the panel read them" : "", missed, late, behind,
+	    worst * 10 / 192);
+}
+
+extern "C" void
+op2_fb_watch_cmd(uint32_t secs)
+{
+	const vm_size_t len = OP2_WATCH_ROWS * 1080 * 4;
+	static uint32_t *one, *two;
+	if (one == NULL) {
+		one = (uint32_t *)IOMallocData(len);
+		two = (uint32_t *)IOMallocData(len);
+		op2_fb_bad = (uint8_t *)IOMallocData(len);
+	}
+	if (one == NULL || two == NULL || op2_fb_bad == NULL) {
+		return;
+	}
+	op2_fb_bad_full = false;
+	uint32_t seq = op2_fb_xf_seq, pages = 0, changed = 0, bars = 0, logged = 0, late = 0, band = 0, rows = 0, vbars = 0, seams = 0, seen[8] = { 0 };
+	uint64_t t_end = mach_absolute_time() + (uint64_t)secs * 19200000ULL, sum = 0, worst = 0;
+	while (mach_absolute_time() < t_end) {
+		if (op2_fb_xf_seq == seq || (op2_fb_xf_seq & 1)) {
+			IODelay(50);
+			if (mach_absolute_time() - op2_fb_last_kick > 384000ULL) {
+				IOSleep(1);             /* nothing for 20 ms: idle screen */
+			}
+			continue;
+		}
+		seq = op2_fb_xf_seq;
+		uint64_t phys, xs, xe;
+		bool counted;
+		if (!op2_fb_transfer(&phys, &xs, &xe, &counted) || !counted) {
+			continue;
+		}
+		OP2Surface *s = NULL;
+		for (int i = 0; i < 4 && s == NULL; i++) {      /* the kick comes a little before last_shown */
+			s = op2_surface_copy(op2_fb_last_shown);
+			IOPhysicalLength seg = 0;
+			if (s != NULL && (s->memory == NULL || s->kernelAddress() == 0 || s->width != 1080 || s->height != 1920 ||
+			    s->bytesPerRow > 4352 || s->memory->getPhysicalSegment(0, &seg) != phys)) {
+				s->release();
+				s = NULL;
+				IODelay(200);
+			}
+		}
+		if (s == NULL) {
+			continue;
+		}
+		uint32_t y0 = (band++ & 7) * OP2_WATCH_ROWS, bpr = (uint32_t)s->bytesPerRow;
+		uintptr_t src = op2_fb_watch_map(phys);
+		if (src == 0) {
+			s->release();
+			continue;
+		}
+		src += s->offset + (uint64_t)y0 * bpr;
+		uint64_t first = xs + OP2_FB_XFER_TICKS * y0 / 1920, past = xs + OP2_FB_XFER_TICKS * (y0 + OP2_WATCH_ROWS) / 1920 + 3840;
+		uint64_t t0 = mach_absolute_time();
+		op2_fb_watch_copy(one, src, bpr, 0);
+		uint64_t t1 = mach_absolute_time();
+		sum += t1 - t0;
+		worst = t1 - t0 > worst ? t1 - t0 : worst;
+		if (t1 > xe) {
+			late++;
+			s->release();
+			continue;
+		}
+		/* 2026-12-17, second version: a copy made after the first row left cannot show a change, but the search for
+		 * bars needs only an unchanged page (until xe). At 60 fps the top quarter was never in time before. */
+		uint32_t valid = 0;
+		seen[y0 / OP2_WATCH_ROWS]++;
+		if (t1 <= first) {
+			while (mach_absolute_time() < past) {
+				IODelay(50);
+			}
+			valid = op2_fb_watch_copy(two, src, bpr, xe + 4800);   /* the hold lets go 0.3 ms after the end */
+		}
+		rows += valid;
+		bool reused = op2_fb_xf_seq != seq && mach_absolute_time() > op2_fb_scan_end;
+		uint32_t id = s->id;
+		s->release();
+		pages++;
+		uint32_t diff = 0, d0 = 0, d1 = 0;
+		for (uint32_t y = 0; y < valid; y++) {
+			if (memcmp(one + y * 1080, two + y * 1080, 1080 * 4) != 0) {
+				if (diff++ == 0) {
+					d0 = y;
+				}
+				d1 = y;
+			}
+		}
+		changed += diff != 0;
+		if (diff != 0 && logged < 60) {
+			logged++;
+			IOLog("OP2 FB WATCH: surface %u changed while it was sent: %u rows, %u..%u%s\n", id, diff, y0 + d0, y0 + d1,
+			    reused ? " (next page already going)" : "");
+		}
+		for (uint32_t y = 1; y < OP2_WATCH_ROWS; y++) {
+			uint32_t x0 = 0, l = op2_fb_black_run(one + (y - 1) * 1080, one + y * 1080, 1080, &x0);
+			if (l < 48) {
+				continue;
+			}
+			for (uint32_t h = 1; h <= 24 && y + h < OP2_WATCH_ROWS; h++) {   /* bright again under the bar? */
+				uint32_t lit = 0;
+				for (uint32_t x = x0; x < x0 + l; x++) {
+					lit += (one[(y + h) * 1080 + x] & 0x00f0f0f0) != 0;
+				}
+				if (lit * 10 < l * 9) {
+					continue;
+				}
+				bars++;
+				if (logged < 60) {
+					logged++;
+					IOLog("OP2 FB WATCH: black bar on surface %u: rows %u..%u, x %u..%u (above %08x, below %08x)%s\n", id,
+					    y0 + y, y0 + y + h - 1, x0, x0 + l - 1, one[(y - 1) * 1080 + x0 + l / 2],
+					    one[(y + h) * 1080 + x0 + l / 2],
+					    valid <= y || (two[y * 1080 + x0 + l / 2] & 0xffffff) == 0 ? "" : " gone once it was sent");
+				}
+				if (!op2_fb_bad_full) {
+					memcpy(op2_fb_bad, one, len);
+					op2_fb_bad_y0 = y0;
+					op2_fb_bad_off = y & 1;
+					op2_fb_bad_full = true;
+				}
+				y += h;
+				break;
+			}
+		}
+		/* dark seams: 1 to 4 rows (or columns), 40 pixels or longer, less than half as bright as both sides, which are
+		 * about equally bright */
+#define OP2_LUM(p) (((p) & 0xff) + (((p) >> 8) & 0xff) + (((p) >> 16) & 0xff))
+		static uint16_t lum[OP2_WATCH_ROWS][1080];
+		for (uint32_t i = 0; i < OP2_WATCH_ROWS * 1080; i++) {
+			lum[i / 1080][i % 1080] = (uint16_t)OP2_LUM(one[i]);
+		}
+		for (uint32_t vert = 0; vert < 2; vert++) {
+			uint32_t n1 = vert ? 1080 : OP2_WATCH_ROWS, n2 = vert ? OP2_WATCH_ROWS : 1080;
+			for (uint32_t h = 1; h <= 4; h++) {
+				for (uint32_t i = 1; i + h < n1; i++) {
+					uint32_t len2 = 0;
+					for (uint32_t j = 0; j < n2; j++) {
+						uint32_t a = vert ? lum[j][i - 1] : lum[i - 1][j], b = vert ? lum[j][i] : lum[i][j],
+						    e = vert ? lum[j][i + h - 1] : lum[i + h - 1][j], c = vert ? lum[j][i + h] : lum[i + h][j];
+						uint32_t d = a > c ? a - c : c - a;
+						len2 = (a >= 48 && b * 2 < a && e * 2 < c && d * 4 < a) ? len2 + 1 : 0;
+						if (len2 != 40) {
+							continue;
+						}
+						seams++;
+						if (logged < 60) {
+							logged++;
+							IOLog("OP2 FB WATCH: dark %s on surface %u: %u wide at %s %u, from %s %u (beside %u, inside %u, beside %u)\n",
+							    vert ? "column" : "row", id, h, vert ? "x" : "y", vert ? i : y0 + i, vert ? "y" : "x",
+							    vert ? y0 + j - 39 : j - 39, a, b, c);
+						}
+						if (!op2_fb_bad_full) {
+							memcpy(op2_fb_bad, one, len);
+							op2_fb_bad_y0 = y0;
+							op2_fb_bad_off = vert ? 0 : (y0 + i) & 1;
+							op2_fb_bad_full = true;
+						}
+					}
+				}
+			}
+		}
+		static uint16_t run[1080];
+		bzero(run, sizeof(run));
+		for (uint32_t y = 0; y < OP2_WATCH_ROWS; y++) {
+			const uint32_t *b = one + y * 1080;
+			for (uint32_t x = 1; x < 1080; x++) {
+				if ((b[x] & 0xffffff) != 0 || (b[x - 1] & 0xf0f0f0) == 0) {
+					run[x] = 0;
+					continue;
+				}
+				if (++run[x] != 48) {
+					continue;
+				}
+				uint32_t h = 1;
+				while (h <= 24 && x + h < 1080 && (b[x + h] & 0xf0f0f0) == 0) {
+					h++;
+				}
+				if (h > 24 || x + h >= 1080) {
+					continue;
+				}
+				vbars++;
+				if (logged < 60) {
+					logged++;
+					IOLog("OP2 FB WATCH: vertical black bar on surface %u: x %u..%u, rows %u and up (left %08x, right %08x)\n", id, x,
+					    x + h - 1, y0 + y - 47, b[x - 1], b[x + h]);
+				}
+				if (!op2_fb_bad_full) {
+					memcpy(op2_fb_bad, one, len);
+					op2_fb_bad_y0 = y0;
+					op2_fb_bad_off = 0;
+					op2_fb_bad_full = true;
+				}
+			}
+		}
+	}
+	IOLog("OP2 FB WATCH: dark seams %u; parts seen, top to bottom: %u %u %u %u %u %u %u %u\n", seams, seen[0], seen[1], seen[2],
+	    seen[3], seen[4], seen[5], seen[6], seen[7]);
+	IOLog("OP2 FB WATCH: %u parts of pages (%u rows compared) in %u s: %u changed while being sent, %u black bars, %u vertical; %u more too late; a copy "
+	    "takes %llu us, at most %llu%s\n", pages, rows, secs, changed, bars, vbars, late, pages + late ? sum * 10 / 192 / (pages + late) : 0,
+	    worst * 10 / 192, op2_fb_bad_full ? "; one kept for shot" : "");
+}
+
 extern "C" int
 op2_fb_shot_begin(uint32_t *id, uint32_t *w, uint32_t *h)
 {
+	if (op2_fb_bad_full) {          /* watch kept a page: that one, once */
+		*id = 9999;
+		*w = 1080;
+		*h = 1920;
+		return 0;
+	}
 	OP2Surface *s = op2_surface_copy(op2_fb_last_shown);
 	if (s == NULL) {
 		return -1;
@@ -2654,6 +3475,16 @@ extern "C" void
 op2_fb_shot_row(uint32_t y, uint32_t div, uint16_t *out, uint32_t n)
 {
 	OP2Surface *s = op2_fb_shot_s;
+	if (op2_fb_bad_full && s == NULL) {
+		uint32_t yy = y * div + op2_fb_bad_off;
+		bool in = yy >= op2_fb_bad_y0 && yy < op2_fb_bad_y0 + OP2_WATCH_ROWS;
+		const uint32_t *px = (const uint32_t *)op2_fb_bad + (in ? yy - op2_fb_bad_y0 : 0) * 1080;
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t p = !in ? 0x808080 : i * div < 1080 ? px[i * div] : 0;
+			out[i] = (uint16_t)(((p >> 8) & 0xf800) | ((p >> 5) & 0x07e0) | ((p >> 3) & 0x001f));
+		}
+		return;
+	}
 	if (s == NULL || y * div >= s->height) {
 		bzero(out, n * sizeof(*out));
 		return;
@@ -2668,6 +3499,9 @@ op2_fb_shot_row(uint32_t y, uint32_t div, uint16_t *out, uint32_t n)
 extern "C" void
 op2_fb_shot_end(void)
 {
+	if (op2_fb_shot_s == NULL) {
+		op2_fb_bad_full = false;
+	}
 	OSSafeReleaseNULL(op2_fb_shot_s);
 }
 
@@ -3307,6 +4141,10 @@ AppleCLCD::present(const uint8_t *rec)
 			    op2_fb_td_poll[3], op2_fb_td_poll[4], op2_fb_td_block[0], op2_fb_td_block[1], op2_fb_td_block[2],
 			    op2_fb_td_block[3], op2_fb_td_block[4], op2_fb_td_busy, op2_fb_rel_n,
 			    op2_fb_rel_n ? op2_fb_rel_us_sum / op2_fb_rel_n : 0, op2_fb_rel_counter_ok);
+			IOLog("OP2 FB LINK: %u transfers: %u started before the last one was done (line %u), DSI FIFO errors %u (bits %08x), "
+			    "panel error reports %u (bits %x), PHY errors %u, timeouts %u\n", op2_fb_lk_n, op2_fb_lk_early, op2_fb_lk_line,
+			    op2_fb_lk_fifo, op2_fb_lk_fifo_bits, op2_fb_lk_ack, op2_fb_lk_ack_bits, op2_fb_lk_phy, op2_fb_lk_tmo);
+			op2_fb_lk_n = op2_fb_lk_early = op2_fb_lk_fifo = op2_fb_lk_ack = op2_fb_lk_phy = op2_fb_lk_tmo = 0;
 			op2_fb_td_same = op2_fb_td_same_young = op2_fb_td_busy = 0;
 			op2_fb_rel_n = op2_fb_rel_counter_ok = 0;
 			op2_fb_rel_us_sum = 0;
@@ -4084,6 +4922,7 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
  * Boot-args: op2_therm=0 off (and with it the boost), op2_thot, op2_tcrit.
  */
 extern "C" void op2_fs_sync(void);
+extern "C" bool op2_spmi_read(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);   /* OP2Battery.cpp */
 extern "C" void op2_prof_start(void);
 static volatile uint32_t *op2_tsens, *op2_tsens_fuse;
 static int32_t op2_t_slope[16], op2_t_offset[16];   /* x1000, as the Linux driver */
@@ -4180,9 +5019,32 @@ op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
 			IOLog("OP2 THERM: %d valid; C: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", valid, t[0], t[1],
 			    t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
 		}
+		if ((tick % 150) == 15) {   /* 30 s after the start, then every 5 min */
+			/* every switching supply, reads only (2026-12-16, heat: the whole chip is warm, not just the cores): PM8994 S1 to
+			 * S12 (slave 1) and PMI8994 S1 to S3 (slave 3), as volt/mode/enable. Compare with TWRP's in HANDOVER. */
+			char ln[220];
+			int at = 0;
+			for (int i = 0; i < 15 && at < (int)sizeof(ln) - 16; i++) {
+				uint8_t r[7] = { 0 };
+				uint16_t base = (uint16_t)(0x1440 + 0x300 * (i < 12 ? i : i - 12));
+				bool ok = op2_spmi_read(i < 12 ? 1 : 3, base, r, 7);
+				at += snprintf(ln + at, sizeof(ln) - (size_t)at, ok ? " %s%d %02x/%02x/%02x" : " %s%d -", i < 12 ? "S" : "P",
+				    i < 12 ? i + 1 : i - 11, r[1], r[5], r[6]);
+			}
+			IOLog("OP2 RAILS:%s\n", ln);
+		}
 		if ((tick % 30) == 0) {   /* once a minute */
 			IOLog("OP2 THERM: max %d C (peak %d), %s, cpu ~%u MHz at last measure\n", mx, peak,
 			    op2_temp_throttled ? "THROTTLED to 768 MHz" : "not throttled", op2_cpu_mhz_now);
+			/* the small cores' supply, PM8994 S8 (slave 1, 0x2900), reads only: 80 mV + 5 mV a step; 0x45/0x46 are
+			 * the mode and the enable (2026-12-16, heat) */
+			uint8_t vs[7] = { 0 };
+			if (op2_spmi_read(1, 0x2940, vs, 7)) {
+				IOLog("OP2 VOLT: small cores %u mV (S8 range %02x set %02x/%02x mode %02x on %02x)\n",
+				    80 + 5 * (uint32_t)vs[1], vs[0], vs[1], vs[2], vs[5], vs[6]);
+			} else {
+				IOLog("OP2 VOLT: S8 not readable\n");
+			}
 		}
 		if (valid > 0 && mx > -40 && mx < 150) {   /* plausible readings only drive decisions */
 			if (!op2_temp_throttled && mx >= (int)hot) {

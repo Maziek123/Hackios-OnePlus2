@@ -184,3 +184,23 @@ links `/bin/sh` to dash (dropbear runs the login shell through it), and starts `
 - Build recipes: `tools/build-toybox.sh`, `tools/build-dropbear.sh`, then `tools/build-op2shell.sh --install`
   (phone in TWRP). Host paths are portable via `tools/env.sh` (`XCODE_ROOT`, default `$HOME/xcode-10.3`).
 - Replicate from scratch: `docs/SETUP.md`.
+
+## SSH on iOS 15: works (17 December 2026, 16:35 boot, snapshot `ssh1`)
+
+- **Start:** iOS 15's launchd takes its jobs from a signed list (`/System/Library/xpc/launchd.plist`), so nothing is added there. With
+  the saved setting `op2ssh=1` the kernel runs `/usr/local/bin/op2ssh` for launchd's first start of `/usr/libexec/misd` (tethering, not
+  used here; once per boot, as root). op2ssh forks the server's starter and then execs the real misd. Code: `bsd/kern/kern_exec.c`
+  `op2_ssh_redirect`, `userland/op2ssh/op2ssh.c`. Default off; a missing file means misd starts as always.
+- **Programs:** op2ssh carries dash 0.5.12, dropbear 2026.94 with scp, and op2box (our own ls, cat, cp, mv, rm, ps, killall, sha256...;
+  no recursive delete) and writes them to `/usr/local/bin` at the first start. Build: `bash tools/build-op2ssh.sh`.
+- **Access:** root at 192.168.7.2 only, so not over Wi-Fi; one ed25519 key (`~/.ssh/op2_ios15`), no passwords, no forwarding
+  (not compiled in). The login shell is fixed (`tools/op2ssh-dropbear.patch`), so `/bin` and `/etc` stay as they are.
+- **Install (TWRP, each needs the user's OK):** `op2hfsw.py --adb <serial> replay`, `mkdir /usr/local/bin`,
+  `put out/op2ssh/op2ssh /usr/local/bin/op2ssh --mode 755`; then `op2menu.py <serial> set "... op2ssh=1"`.
+- **Use:** the Mac's USB interface needs 192.168.7.1/24. `ssh -i ~/.ssh/op2_ios15 root@192.168.7.2`; copies with `scp -O`.
+- **Tested on the Mac only** (`HOST_TEST=1`, 127.0.0.1): commands, exit codes, terminal, 3 MB copied both ways unchanged; a login without the
+  key and port forwarding refused; op2ssh in a scratch folder installed its programs and started the real job's stand-in.
+- **On the phone (16:35 boot, first try):** root login over the cable 95 s after the start, all programs installed by op2ssh, the real misd running;
+  a 25 MB file copied off in 23 s, identical. Up until the shutdown from the phone about 6 minutes in; disk OK. The phone's clock is wrong, so
+  file dates are too. Saved setting `op2ssh=1` and the Mac's manual address on "OP2 USB console" stay. 16:52 boot: 25 MB
+  copied to the phone, the Metal driver replaced with `mv`, `killall -9 backboardd`: new driver in use, SpringBoard back within 26 s.

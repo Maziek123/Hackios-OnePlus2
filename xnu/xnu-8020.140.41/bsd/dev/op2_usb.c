@@ -51,6 +51,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, void *physicalAddress);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void IOSleep(unsigned milliseconds);
+extern void thread_set_thread_name(thread_t th, const char *name);
 extern void IODelay(unsigned microseconds);
 extern void (*op2_usb_putc_hook)(int c);   /* pexpert/arm/pe_serial.c op2_ramoops_td0 */
 
@@ -331,6 +332,73 @@ remote_arg(const char **p, uint32_t max, uint32_t dflt)
 }
 
 static void
+remote_watch(void *param, __unused wait_result_t wr)
+{
+	extern void op2_fb_watch_cmd(uint32_t secs);
+	static int busy;
+	if (__sync_bool_compare_and_swap(&busy, 0, 1)) {
+		op2_fb_watch_cmd(*(uint32_t *)param);
+		busy = 0;
+	}
+}
+
+static void
+remote_film(void *param, __unused wait_result_t wr)
+{
+	extern void op2_fb_film_cmd(uint32_t secs, uint32_t beam);
+	static int busy;
+	if (__sync_bool_compare_and_swap(&busy, 0, 1)) {
+		op2_fb_film_cmd(((uint32_t *)param)[0], ((uint32_t *)param)[1]);
+		busy = 0;
+	}
+}
+
+/* the film's pages as shots with the number 20000 + n and "@T ms" before each */
+static void
+remote_film_send(void)
+{
+	extern const uint16_t *op2_fb_film_get(uint32_t n, uint32_t *ms);
+	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	const uint32_t w = 270, ht = 240;
+	const uint16_t *f;
+	uint32_t ms = 0, n = 0;
+	char h[64];
+	remote_dump = 1;
+	IOSleep(2);
+	for (; (f = op2_fb_film_get(n, &ms)) != NULL && usb_configured; n++) {
+		snprintf(h, sizeof(h), "\n@S %u %u %u\n", 20000 + n * 100000 + ms, w, ht);
+		ring_puts(h);
+		for (uint32_t y = 0; y < ht && usb_configured; y++) {
+			const uint16_t *r = f + y * w;
+			for (int i = 0; ring_head - ring_tail > RING - 4096 && i < 500 && usb_configured; i++)
+				IOSleep(1);
+			if (y > 0 && memcmp(r, r - w, w * 2) == 0) {
+				snprintf(h, sizeof(h), "@R %u =\n", y);
+				ring_puts(h);
+				continue;
+			}
+			const uint8_t *b = (const uint8_t *)r;
+			uint32_t sum = 0, len = w * 2;
+			for (uint32_t i = 0; i < len; i++)
+				sum = sum * 31 + b[i];
+			snprintf(h, sizeof(h), "@R %u %08x ", y, sum);
+			ring_puts(h);
+			for (uint32_t i = 0; i < len; i += 3) {   /* 540 bytes: a multiple of 3 */
+				uint32_t v = (uint32_t)b[i] << 16 | (uint32_t)b[i + 1] << 8 | b[i + 2];
+				ring_put(b64[v >> 18]);
+				ring_put(b64[(v >> 12) & 63]);
+				ring_put(b64[(v >> 6) & 63]);
+				ring_put(b64[v & 63]);
+			}
+			ring_put('\n');
+		}
+		ring_puts("@E\n");
+	}
+	remote_dump = 0;
+	printf("OP2 REMOTE: film of %u pages sent\n", n);
+}
+
+static void
 remote_run(const char *c)
 {
 	if (strncmp(c, "tap ", 4) == 0) {
@@ -361,6 +429,44 @@ remote_run(const char *c)
 	} else if (strncmp(c, "shot", 4) == 0) {
 		const char *p = c + 4;
 		remote_shot(remote_arg(&p, 8, 2));
+	} else if (strncmp(c, "tone", 4) == 0) {
+		const char *p = c + 4;
+		extern bool op2_audio_tone(uint32_t ms);
+		printf("OP2 REMOTE: tone %s\n", op2_audio_tone(remote_arg(&p, 5000, 2000)) ? "coming" : "not possible now");
+	} else if (strncmp(c, "stack ", 6) == 0) {   /* where one program's waiting threads stand (OP2 TSTACK lines) */
+		extern void op2_psnap_task(const char *name);
+		op2_psnap_task(c + 6);
+	} else if (strncmp(c, "lines", 5) == 0) {    /* black lines: OP2Framebuffer.cpp */
+		extern void op2_fb_lines_cmd(uint32_t n, uint32_t load);
+		const char *p = c + 5;
+		uint32_t n = remote_arg(&p, 120, 60), load = remote_arg(&p, 1, 0);
+		op2_fb_lines_cmd(n, load);
+	} else if (strncmp(c, "watch", 5) == 0) {    /* in its own thread: touches go on meanwhile */
+		const char *p = c + 5;
+		static uint32_t secs;
+		secs = remote_arg(&p, 60, 10);
+		thread_t th;
+		if (kernel_thread_start(remote_watch, &secs, &th) == KERN_SUCCESS)
+			thread_deallocate(th);
+	} else if (strncmp(c, "filmsend", 8) == 0) {
+		remote_film_send();
+	} else if (strncmp(c, "film", 4) == 0) {     /* in its own thread: touches go on meanwhile */
+		const char *p = c + 4;
+		static uint32_t fsecs[2];
+		fsecs[0] = remote_arg(&p, 30, 5);
+		fsecs[1] = remote_arg(&p, 1, 0);
+		thread_t th;
+		if (kernel_thread_start(remote_film, fsecs, &th) == KERN_SUCCESS)
+			thread_deallocate(th);
+	} else if (strncmp(c, "mdp", 3) == 0) {
+		extern void op2_fb_mdp_cmd(uint32_t what, uint32_t on);
+		const char *p = c + 3;
+		uint32_t what = 1;
+		if (strncmp(p, " smp ", 5) == 0 || strncmp(p, " qos ", 5) == 0) {
+			what = p[1] == 's' ? 2 : 3;
+			p += 5;
+		}
+		op2_fb_mdp_cmd(what, remote_arg(&p, 1, 0));
 	} else if (strncmp(c, "ping", 4) == 0) {
 		printf("OP2 REMOTE: pong\n");
 	} else {
@@ -371,6 +477,7 @@ remote_run(const char *c)
 __attribute__((noreturn)) static void
 remote_thread(__unused void *param, __unused wait_result_t wr)
 {
+	thread_set_thread_name(current_thread(), "op2.remote");
 	for (;;) {
 		while (remote_tail != remote_head) {
 			char c[80];
@@ -1162,6 +1269,7 @@ pump_in(void)
 }
 
 static uint32_t evt_pos;
+static uint32_t ev_seen;   /* events other than "bulk IN done": someone is talking to us (op2_usb_thread's pace) */
 
 static void
 poll_events(void)
@@ -1174,9 +1282,12 @@ poll_events(void)
 		cnt -= 4;
 		WR(GEVNTCOUNT, 4);
 		if (ev & 1) {
+			ev_seen++;
 			if (((ev >> 1) & 0x7f) == 0)
 				device_event((ev >> 8) & 0xf);
 		} else {
+			if (((ev >> 1) & 0x1f) != EP_BULK_IN)
+				ev_seen++;
 			ep_event((ev >> 1) & 0x1f, (ev >> 6) & 0xf, (ev >> 12) & 0xf);
 		}
 	}
@@ -1432,6 +1543,7 @@ static struct cdevsw op2usb_cdevsw = {
 __attribute__((noreturn)) static void
 op2_usb_thread(__unused void *param, __unused wait_result_t wr)
 {
+	thread_set_thread_name(current_thread(), "op2.usb");
 	ecm_desc_check();
 	/* 1. stop, device soft reset */
 	WR(DCTL, RD(DCTL) & ~DCTL_RUN_STOP);
@@ -1461,13 +1573,25 @@ op2_usb_thread(__unused void *param, __unused wait_result_t wr)
 	    halted, reset, running, RD(DCFG), RD(DCTL), RD(DSTS), RD(GEVNTSIZ), mem_pa);
 	op2_usb_putc_hook = op2_usb_putc;   /* the console from here on also goes to the ring */
 	bool node_made = false;
-	for (uint32_t n = 0;; n++) {
+	/*
+	 * The pace (2026-12-16, heat): this loop woke a CPU every millisecond, always. Now 1 ms only while there is
+	 * traffic (setup, OUT, Ethernet, not configured yet, or over 4 kB of log waiting) and 100 ms after it, otherwise
+	 * 8 ms: 8 kB of log a turn is still 1 MB/s. op2usbpace=1: 1 ms always, as before. n counts milliseconds, about.
+	 */
+	uint32_t pace = 8, seen = 0, fast_until = 0;
+	PE_parse_boot_argn("op2usbpace", &pace, sizeof(pace));
+	if (pace < 1 || pace > 20)
+		pace = 8;
+	uint32_t next_node = 0, step = 1;
+	bool said30 = false;
+	uint32_t next_min = 60000;
+	for (uint32_t n = 0;; n += step) {
 		poll_events();
 		pump_in();
 		/* /dev/op2usb once devfs exists: this thread starts long before it (round fable-51: devfs_make_node from
 		 * here at boot panicked "Invalid mutex"); the root filesystem being mounted means devfs is up */
 		extern struct vnode *rootvnode;
-		if (!node_made && rootvnode != NULL && (n % 100) == 0) {
+		if (!node_made && rootvnode != NULL && n >= next_node) {
 			node_made = true;
 			int cmajor = cdevsw_add(-1, &op2usb_cdevsw);
 			if (cmajor >= 0)
@@ -1476,14 +1600,21 @@ op2_usb_thread(__unused void *param, __unused wait_result_t wr)
 			if (ecm_ifp == NULL)   /* root mounted: dlil is up (bsd_init.c), ue0 is safe now */
 				ecm_if_create();
 		}
-		if (n == 30000)
+		if (!node_made)
+			next_node = n >= next_node ? n + 100 : next_node;
+		if (!said30 && n >= 30000 && (said30 = true))
 			printf("OP2 USB: 30 s: configured %d, line %u baud, %u bytes in\n", usb_configured,
 			    line_coding[0] | line_coding[1] << 8 | line_coding[2] << 16, (uint32_t)in_head);
-		if (n > 0 && (n % 60000) == 0)   /* late state survives the ramoops wrap */
+		if (n >= next_min && (next_min += 60000))   /* late state survives the ramoops wrap */
 			printf("OP2 USB: %us: cfg %d alt %d desc 0x%x setup %u sf %u rx %llu tx %llu\n", n / 1000,
 			    usb_configured, ecm_alt, ecm_desc_err, ev_logged, start_fail, ecm_rx_frames,
 			    ecm_tx_frames);
-		IOSleep(1);
+		if (ev_seen != seen || !usb_configured || ring_head - ring_tail > 4096) {
+			seen = ev_seen;
+			fast_until = n + 100;
+		}
+		step = (int32_t)(fast_until - n) > 0 ? 1 : pace;
+		IOSleep(step);
 	}
 }
 

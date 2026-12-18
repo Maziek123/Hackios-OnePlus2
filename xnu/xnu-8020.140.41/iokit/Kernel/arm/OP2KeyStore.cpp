@@ -44,6 +44,12 @@ enum {
  * Setting 0x6 indicates no PIN/passcode configured and unlocked since boot.
  */
 #define OP2_AKS_LOCK_STATE    0x6
+/*
+ * The device state's "sls" is what MobileKeyBag hands on as "ls", the lock state: 0 unlocked (a passcode exists), 1 locked,
+ * 2 locking, 3 disabled (no passcode). SpringBoard's -[SBFMobileKeyBag hasPasscodeSet] is "ls != 3". It was 0 until
+ * 2026-12-16: iOS believed in a passcode, and the power-off slider ended in "Enter Passcode".
+ */
+#define OP2_AKS_MKB_STATE     3
 
 class AppleKeyStore : public IOService {
 	OSDeclareDefaultStructors(AppleKeyStore);
@@ -128,7 +134,7 @@ op2_aks_device_state(IOExternalMethodArguments *args)
 		const char *key;
 		uint8_t value;
 	} fields[] = {
-		{ "ss", OP2_AKS_LOCK_STATE }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
+		{ "ss", OP2_AKS_LOCK_STATE }, { "sls", OP2_AKS_MKB_STATE }, { "sb", 0 }, { "sfa", 0 },
 		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
 	};
 	uint8_t buf[128];

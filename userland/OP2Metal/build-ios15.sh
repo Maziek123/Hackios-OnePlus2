@@ -11,7 +11,7 @@ O=../../out/op2metal-ios15/OP2Metal.bundle
 rm -rf "$O"; mkdir -p "$O"
 "$CC" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 -bundle -fobjc-arc -Oz \
   -Wl,-dead_strip -fvisibility=hidden -I../op2mtl -Wall -Wno-deprecated-declarations \
-  OP2Metal.m op2_metallib.c \
+  OP2Metal.m op2_metallib.c op2_msl.c op2_keyboard.m \
   -framework Foundation -framework Metal -framework QuartzCore -framework IOSurface -framework IOKit \
   -o "$O/OP2Metal"
 cp Info.plist "$O/Info.plist"

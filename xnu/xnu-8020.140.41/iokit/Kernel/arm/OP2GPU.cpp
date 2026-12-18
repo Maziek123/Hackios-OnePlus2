@@ -127,6 +127,125 @@ OP2GPU::getInstance(void)
  */
 static uint64_t op2_gpu_ticks_to_us(uint64_t ticks);
 extern "C" volatile uint64_t op2_fb_scan_phys, op2_fb_scan_kick;   /* OP2Framebuffer.cpp: tearing diagnostic */
+extern "C" bool op2_fb_transfer(uint64_t *phys, uint64_t *start, uint64_t *end, bool *counted);
+/*
+ * TEARPROOF (2026-12-17, log only): does the GPU draw into the page while the panel is being sent it? TEARDIAG below
+ * counts submissions that NAME the page, at any time after its kick. Here: only jobs whose commands set it as colour
+ * target, and the time is the GPU's own (start and end of the job, always-on counter) against the transfer's.
+ */
+struct op2_gpu_tp_job {
+	uint32_t fence, cnt0;            /* cnt0: the always-on counter at mach0 */
+	uint64_t mach0, start, end;      /* start/end of the page's transfer */
+	uint32_t page;
+	bool counted;
+};
+static struct op2_gpu_tp_job gTpJob[256];   /* by fence, as the timestamp slots */
+static struct {
+	uint32_t draw, name, none, before, during, after, lost, guess, rows, rows_max;
+} gTp;                                      /* since the last line */
+static uint32_t gTpAllDuring, gTpAllDraw;   /* since boot */
+
+/* 1: the commands set a colour target inside [lo, hi); 0: other targets only; -1: none found */
+static int
+op2_gpu_ib_target(const volatile uint32_t *ib, uint32_t words, uint64_t lo, uint64_t hi)
+{
+	int r = -1;
+	if (words > 4096) {
+		words = 4096;
+	}
+	for (uint32_t i = 0; i < words;) {
+		uint32_t h = ib[i];
+		if (h == 0x80000000u) {   /* type 2: filler */
+			i++;
+			continue;
+		}
+		uint32_t n = ((h >> 16) & 0x3fff) + 1;
+		if ((h >> 30) == 3) {
+			i += 1 + n;
+			continue;
+		}
+		if ((h >> 30) != 0) {
+			break;
+		}
+		uint32_t reg = h & 0x7fff;
+		for (uint32_t k = 0; k < n && i + 1 + k < words; k++) {
+			uint32_t a = reg + k;
+			/* RB_MRT[0..7].BASE (0x20a4 + 5 * n + 2), RB_COPY_DEST_BASE */
+			if ((a >= 0x20a4 && a < 0x20a4 + 40 && (a - 0x20a4) % 5 == 2) || a == 0x20fd) {
+				uint32_t v = ib[i + 1 + k];
+				if (v == 0) {
+					continue;
+				}
+				if (v >= lo && v < hi) {
+					return 1;
+				}
+				r = 0;
+			}
+		}
+		i += 1 + n;
+	}
+	return r;
+}
+
+/* the GPU's lock held, from loadCollect: a retired job's start and end (always-on counter) */
+static void
+op2_gpu_tp_eval(uint32_t fence, uint32_t st, uint32_t en, bool valid)
+{
+	struct op2_gpu_tp_job *j = &gTpJob[fence & 255];
+	if (j->fence != fence || fence == 0) {
+		return;
+	}
+	j->fence = 0;
+	if (!valid) {
+		gTp.lost++;
+		return;
+	}
+	if (!j->counted) {
+		gTp.guess++;   /* the transfer's times are not known */
+		return;
+	}
+	const int64_t slack = 9600;   /* 0.5 ms: closer than that to either end is not called "during" */
+	int64_t s = (int64_t)j->mach0 + (int32_t)(st - j->cnt0), e = s + (int64_t)(en - st);
+	int64_t a = (int64_t)j->start, b = (int64_t)j->end;
+	if (e <= a + slack) {
+		gTp.before++;
+	} else if (s >= b - slack) {
+		gTp.after++;
+	} else {
+		uint32_t y1 = s > a ? (uint32_t)((s - a) * 1920 / (b - a)) : 0;
+		uint32_t y2 = e < b ? (uint32_t)((e - a) * 1920 / (b - a)) : 1920;
+		gTp.during++;
+		gTpAllDuring++;
+		gTp.rows += y2 - y1;
+		if (y2 - y1 > gTp.rows_max) {
+			gTp.rows_max = y2 - y1;
+		}
+		if (gTpAllDuring <= 12 || (gTpAllDuring & 255) == 0) {
+			op2_gpu_log("OP2 GPU TEARPROOF: #%u: job %u drew into page 0x%x for %lld us while rows %u to %u of it went to "
+			    "the panel\n", gTpAllDuring, fence, j->page, (e - s) * 10 / 192, y1, y2);
+		}
+	}
+}
+/*
+ * HOLD (2026-12-17; boot-arg op2hold=0: off). TEARPROOF showed 213 jobs in one boot that drew into the page while its rows
+ * were going to the panel: CoreAnimation polls SwapWait and is told "free" ("busy" froze the
+ * welcome screen on 4 December). A pass that starts with a clear makes
+ * the page black first, so black or old strips could be sent. Such a job now waits here until the rows are out. Never longer
+ * than OP2_GPU_HOLD_MAX in all: a transfer starts at the panel's next refresh (16.6 ms at most) and takes 12.2 ms.
+ */
+#define OP2_GPU_HOLD_MARGIN 5760ULL      /* 0.3 ms after the last row, in ticks of 19.2 MHz */
+#define OP2_GPU_HOLD_MAX    614400ULL    /* 32 ms */
+static uint32_t gHoldN, gHoldUs, gHoldMaxUs, gHoldAll, gHoldCut;   /* since the last line; gHoldAll: since boot */
+/* until when a job that comes at `now` for the page of a transfer ending at `end` is held; 0: not at all. first: when its wait began */
+static uint64_t
+op2_gpu_hold_until(uint64_t now, uint64_t end, uint64_t first)
+{
+	uint64_t until = end + OP2_GPU_HOLD_MARGIN, last = first + OP2_GPU_HOLD_MAX;
+	if (end == 0 || until <= now || now >= last) {
+		return 0;
+	}
+	return until < last ? until : last;
+}
 #define OP2_GPU_SURF_FENCES 8
 static struct {
 	uint64_t phys, size;
@@ -496,12 +615,56 @@ OP2GPU::restoreSMMUSecureConfig(void)
 	return ok;
 }
 
-static uint32_t gOP2GPUInitSteps = 0x11;   /* gpu_init= bitmask (see initAdrenoRegisters): VBIF + SP/TP power (shaders need it; G3) */
+static uint32_t gOP2GPUInitSteps = 0x31;   /* gpu_init= bitmask (see initAdrenoRegisters): VBIF + SP/TP power (shaders need it; G3) */
 
 #define OP2_GPU_CP(n) do { if (fHangs == 0) op2_gpu_log("OP2 GPU: init checkpoint %s\n", n); } while (0)
 
 /*
- * gpu_init bits: 1 VBIF, 2 hang-detect, 4 UCHE, 8 SP regfile sleep, 16 SP/TP power
+ * Hardware clock gating (2026-12-17, heat; gpu_init bit 32, on by default; gpu_init=17: off). The GPU can stop the clock of each of its
+ * blocks by itself while that block has nothing to do. Nothing here ever switched that on. Linux does at every start
+ * (a4xx_enable_hwcg), with one exception: A430 before patch 2, where it is left off because of a timing problem with
+ * SP/TP power. Ours is patch 2 (live.dts qcom,chipid 0x4030002).
+ * Offsets: Mesa a4xx.xml. Values and order: compared with a4xx_enable_hwcg in Linux v6.6 (17 December).
+ * CLOCK_CTL is the master switch; 0 there puts everything back to ungated.
+ */
+static const struct { uint16_t reg; uint8_t count; uint32_t val; } kOP2GPUHwcg[] = {
+	{ 0x004, 4, 0x02222202 },   /* CLOCK_CTL_TP */
+	{ 0x008, 4, 0x00002222 },   /* CLOCK_CTL2_TP */
+	{ 0x00c, 4, 0x0e739ce7 },   /* CLOCK_HYST_TP */
+	{ 0x010, 4, 0x00111111 },   /* CLOCK_DELAY_TP */
+	{ 0x068, 4, 0x22222222 },   /* CLOCK_CTL_SP */
+	{ 0x06c, 4, 0x00222222 },   /* CLOCK_CTL2_SP */
+	{ 0x070, 4, 0x00000104 },   /* CLOCK_HYST_SP */
+	{ 0x074, 4, 0x00000081 },   /* CLOCK_DELAY_SP */
+	{ 0x014, 1, 0x22222222 },   /* CLOCK_CTL_UCHE */
+	{ 0x015, 1, 0x02222222 },   /* CLOCK_CTL2_UCHE */
+	{ 0x016, 1, 0x00000000 },   /* CLOCK_CTL3_UCHE */
+	{ 0x017, 1, 0x00000000 },   /* CLOCK_CTL4_UCHE */
+	{ 0x018, 1, 0x00004444 },   /* CLOCK_HYST_UCHE */
+	{ 0x019, 1, 0x00001112 },   /* CLOCK_DELAY_UCHE */
+	{ 0x078, 4, 0x22222222 },   /* CLOCK_CTL_RB */
+	{ 0x07c, 4, 0x00022020 },   /* CLOCK_CTL2_RB (A420 has 0x00002020) */
+	{ 0x082, 4, 0x00000922 },   /* CLOCK_CTL_MARB_CCU */
+	{ 0x086, 4, 0x00000000 },   /* CLOCK_HYST_RB_MARB_CCU */
+	{ 0x08e, 4, 0x00000001 },   /* CLOCK_DELAY_RB_MARB_CCU_L1 */
+	{ 0x01a, 1, 0x02222222 },   /* CLOCK_MODE_GPC */
+	{ 0x01c, 1, 0x04100104 },   /* CLOCK_HYST_GPC */
+	{ 0x01b, 1, 0x00022222 },   /* CLOCK_DELAY_GPC */
+	{ 0x081, 1, 0x00000022 },   /* CLOCK_CTL_COM_DCOM */
+	{ 0x080, 1, 0x0000010f },   /* CLOCK_HYST_COM_DCOM */
+	{ 0x08d, 1, 0x00000022 },   /* CLOCK_DELAY_COM_DCOM */
+	{ 0x01d, 1, 0x00222222 },   /* CLOCK_CTL_TSE_RAS_RBBM */
+	{ 0x01e, 1, 0x00004104 },   /* CLOCK_HYST_TSE_RAS_RBBM */
+	{ 0x01f, 1, 0x00000222 },   /* CLOCK_DELAY_TSE_RAS_RBBM */
+	{ 0x08a, 1, 0x00000000 },   /* CLOCK_CTL_HLSQ */
+	{ 0x08b, 1, 0x00000000 },   /* CLOCK_HYST_HLSQ */
+	{ 0x08c, 1, 0x00220000 },   /* CLOCK_DELAY_HLSQ */
+	{ A4XX_RBBM_CLOCK_CTL, 1, 0xaaaaaaaa },
+	{ 0x042, 1, 0x00000000 },   /* CLOCK_CTL2 */
+};
+
+/*
+ * gpu_init bits: 1 VBIF, 2 hang-detect, 4 UCHE, 8 SP regfile sleep, 16 SP/TP power, 32 hardware clock gating
  * (checkpoints are logged on the first start only, so a bus stall names its block)
  */
 bool
@@ -567,6 +730,11 @@ OP2GPU::initAdrenoRegisters(void)
 		writeGPU(A4XX_RBBM_SP_REGFILE_SLEEP_CNTL_1, 0x00000441);
 		OP2_GPU_CP("sp-regfile");
 	}
+	if (fHangs == 0) {   /* read only: what the reset leaves */
+		op2_gpu_log("OP2 GPU: clock gating: CLOCK_CTL=0x%08x SP0=0x%08x TP0=0x%08x RB0=0x%08x UCHE=0x%08x; gpu_init 32 %s\n",
+		      readGPU(A4XX_RBBM_CLOCK_CTL), readGPU(0x068), readGPU(0x004), readGPU(0x078), readGPU(0x014),
+		      (gOP2GPUInitSteps & 32) ? "on" : "off");
+	}
 	uint32_t pwr = readGPU(A4XX_RBBM_POWER_STATUS);
 	bool sptp = (pwr & A4XX_SP_TP_PWR_ON) != 0;
 	if ((gOP2GPUInitSteps & 16) && !sptp) {
@@ -578,6 +746,14 @@ OP2GPU::initAdrenoRegisters(void)
 			IODelay(5);
 		}
 		OP2_GPU_CP("sp-tp");
+	}
+	if ((gOP2GPUInitSteps & 32) && sptp) {   /* after SP/TP power is up; runs again after every recovery */
+		for (uint32_t i = 0; i < sizeof(kOP2GPUHwcg) / sizeof(kOP2GPUHwcg[0]); i++) {
+			for (uint32_t n = 0; n < kOP2GPUHwcg[i].count; n++) {
+				writeGPU(kOP2GPUHwcg[i].reg + n, kOP2GPUHwcg[i].val);
+			}
+		}
+		OP2_GPU_CP("hwcg");
 	}
 	if (fHangs == 0) {
 		op2_gpu_log("OP2 GPU: core reset; RBBM_STATUS=0x%08x POWER_STATUS=0x%08x SP/TP=%s\n",
@@ -1064,6 +1240,131 @@ OP2GPU::mapDescriptor(IOMemoryDescriptor *md, uint64_t bytes, bool map)
 	}
 }
 
+/*
+ * The GPU window (2026-12-16). A buffer in scattered pages has no physical address the GPU could use from start to end:
+ * the GPU ran off its first page into other memory (apple.com in Safari, 06:33 boot, once the pool was full: a fault, a
+ * 2 s stall and a GPU restart). Such a buffer is mapped page by page into a range of GPU addresses that no memory and no
+ * identity mapping uses: DRAM ends at 0xac100000 (tools/mkadt.py, ramoops). First fit in 64 KB granules, one left
+ * unmapped after each buffer. mapWindow returns the GPU address, or 0.
+ */
+#define OP2_GPU_WIN_BASE     0xB0000000ULL
+#define OP2_GPU_WIN_BYTES    0x40000000ULL
+#define OP2_GPU_WIN_SHIFT    16
+#define OP2_GPU_WIN_GRANULES ((uint32_t)(OP2_GPU_WIN_BYTES >> OP2_GPU_WIN_SHIFT))
+static uint8_t  gWinUsed[OP2_GPU_WIN_GRANULES / 8];   /* fMapLock held */
+static uint32_t gWinBuffers;
+static uint64_t gWinMapped;
+
+static inline bool
+op2_win_used(uint32_t g)
+{
+	return (gWinUsed[g >> 3] >> (g & 7)) & 1;
+}
+
+static void
+op2_win_mark(uint32_t g, uint32_t n, bool used)
+{
+	for (; n != 0; g++, n--) {
+		if (used) gWinUsed[g >> 3] |= (uint8_t)(1u << (g & 7));
+		else gWinUsed[g >> 3] &= (uint8_t)~(1u << (g & 7));
+	}
+}
+
+static uint32_t
+op2_win_granules(uint64_t bytes)
+{
+	return (uint32_t)((bytes + (1ULL << OP2_GPU_WIN_SHIFT) - 1) >> OP2_GPU_WIN_SHIFT) + 1;
+}
+
+/* fMapLock held: clear [iova, iova+bytes) and make the GPU forget it */
+static void
+op2_win_clear(uint32_t **l2v, uint64_t iova, uint64_t bytes)
+{
+	for (uint64_t a = iova; a < iova + bytes; a += 4096) {
+		uint32_t *l2 = l2v[a >> 20], i = (uint32_t)((a >> 12) & 0xFF);
+		if (l2) l2[i] = 0;
+		if (l2 && (i == 0xFF || a + 4096 >= iova + bytes)) flushDcache((vm_offset_t)l2, 1024);
+	}
+}
+
+uint64_t
+OP2GPU::mapWindow(IOMemoryDescriptor *md, uint64_t bytes)
+{
+	if (!fPageTableVirt || !fXlate || !md || !bytes || bytes > (256ULL << 20)) return 0;
+	bytes = (bytes + 0xFFFULL) & ~0xFFFULL;
+	uint32_t need = op2_win_granules(bytes), run = 0, g = 0;
+	IOLockLock(fMapLock);
+	for (; g < OP2_GPU_WIN_GRANULES && run < need; g++) run = op2_win_used(g) ? 0 : run + 1;
+	if (run < need) {
+		IOLockUnlock(fMapLock);
+		op2_gpu_log("OP2 GPU WINDOW: no room for %llu bytes (%u buffers, %llu KB mapped)\n", bytes, gWinBuffers,
+		      gWinMapped >> 10);
+		return 0;
+	}
+	uint32_t first = g - need;
+	uint64_t iova = OP2_GPU_WIN_BASE + ((uint64_t)first << OP2_GPU_WIN_SHIFT);
+	const char *bad = NULL;
+	uint64_t off = 0;
+	while (off < bytes && !bad) {
+		IOByteCount len = 0;
+		uint64_t p = (uint64_t)md->getPhysicalSegment((IOByteCount)off, &len, kIOMemoryMapperNone);
+		if (!p || (p & 0xFFF) || p + 4096 > (1ULL << 32) || len == 0) {
+			bad = "no usable page";
+			break;
+		}
+		/* whole pages; the descriptor's last one may be cut short */
+		uint64_t n = ((uint64_t)len + 0xFFFULL) & ~0xFFFULL;
+		if (n > bytes - off) n = bytes - off;
+		for (uint64_t k = 0; k < n; k += 4096) {
+			uint64_t a = iova + off + k;
+			uint32_t *l2 = l2For((uint32_t)(a >> 20), true), i = (uint32_t)((a >> 12) & 0xFF);
+			if (!l2) {
+				bad = "no second-level table";
+				break;
+			}
+			l2[i] = (uint32_t)(p + k) | OP2_SL_ATTR;
+			if (i == 0xFF || off + k + 4096 >= bytes) flushDcache((vm_offset_t)l2, 1024);
+		}
+		off += n;
+	}
+	if (bad) {
+		op2_win_clear(fL2Virt, iova, bytes);
+	} else {
+		op2_win_mark(first, need, true);
+		gWinBuffers++;
+		gWinMapped += bytes;
+		fPagesMapped += (uint32_t)(bytes >> 12);
+	}
+	tlbInvalidateAll();
+	static uint32_t sLogged;
+	bool log = bad || sLogged < 12 || (sLogged % 64) == 0;
+	uint32_t buffers = gWinBuffers;
+	uint64_t mapped = gWinMapped;
+	if (!bad) sLogged++;
+	IOLockUnlock(fMapLock);
+	if (log) {
+		op2_gpu_log("OP2 GPU WINDOW: %llu KB at 0x%llx: %s (%u buffers, %llu KB now)\n", bytes >> 10, iova,
+		      bad ? bad : "mapped", buffers, mapped >> 10);
+	}
+	return bad ? 0 : iova;
+}
+
+void
+OP2GPU::unmapWindow(uint64_t iova, uint64_t bytes)
+{
+	if (!fPageTableVirt || iova < OP2_GPU_WIN_BASE || !bytes) return;
+	bytes = (bytes + 0xFFFULL) & ~0xFFFULL;
+	IOLockLock(fMapLock);
+	op2_win_clear(fL2Virt, iova, bytes);
+	/* the TLB must forget the pages before the caller frees them */
+	tlbInvalidateAll();
+	op2_win_mark((uint32_t)((iova - OP2_GPU_WIN_BASE) >> OP2_GPU_WIN_SHIFT), op2_win_granules(bytes), false);
+	gWinBuffers--;
+	gWinMapped -= bytes;
+	fPagesMapped -= (uint32_t)(bytes >> 12);
+	IOLockUnlock(fMapLock);
+}
+
 bool
 OP2GPU::isMapped(uint64_t phys)
 {
@@ -1477,8 +1778,10 @@ OP2GPU::loadCollect(void)
 		uint32_t dt = en - st;
 		if ((st == 0 && en == 0) || dt > 2U * 19200000U) {   /* never written, or stale: over 2 s */
 			fTsSkipped++;
+			op2_gpu_tp_eval(f, st, en, false);
 			continue;
 		}
+		op2_gpu_tp_eval(f, st, en, true);
 		uint8_t t = fTsTag[f & 255] ? 1 : 0;
 		fTsBusy[t] += dt;
 		fTsCount[t]++;
@@ -1554,8 +1857,16 @@ OP2GPU::waitForFence(uint32_t fence, uint32_t timeout_ms)
 		if (op2_gpu_ticks_to_us(now - start) / 1000ULL >= timeout_ms) {
 			break;
 		}
-		if (spin < 100) {
-			IODelay(20);         /* first ~2 ms: spin */
+		/*
+		 * 2026-12-16 (heat): this was 100 times IODelay(20), then IOSleep(1). IODelay does not spin here: the kernel
+		 * knows no idle latency (cpu_idle_latency 0), so ml_delay_should_spin says no and every 20 us was a timer
+		 * and two thread switches, about 100 a wait: most of Flappy Bird's 9,000 wake-ups a second. A frame's job
+		 * takes 2 to 5 ms: 5 short looks for the small ones, then one every 300 us up to ~12 ms, then every ms.
+		 */
+		if (spin < 5) {
+			IODelay(20);
+		} else if (spin < 45) {
+			IODelay(300);
 		} else {
 			IOSleep(1);
 		}
@@ -2076,6 +2387,14 @@ op2_gpu_pool_take(uint64_t bytes, IOMemoryDescriptor **desc, void **kaddr, uint6
 	return true;
 }
 
+/* true: the GPU can use scattered surfaces (mapWindow), so OP2Surface need not search for contiguous memory */
+extern "C" bool
+op2_gpu_window_ready(void)
+{
+	OP2GPU *gpu = OP2GPU::getInstance();
+	return gpu != NULL && gpu->windowReady();
+}
+
 extern "C" void
 op2_gpu_pool_give(uint64_t off, uint64_t len)
 {
@@ -2158,6 +2477,20 @@ OP2GPU::start(IOService *provider)
 
 	PE_parse_boot_argn("gpu_init", &gOP2GPUInitSteps, sizeof(gOP2GPUInitSteps));
 	/* KGSL sets the core clock before it touches the core: vote first */
+	/* Memory clock (2026-12-16): nothing here ever asked for one, so the RPM ran the RAM at whatever was left. A GPU 30 %
+	 * faster made jobs only 11 % shorter. Android pairs each GPU step with a memory clock (msm8994-v2.dtsi bus-freq):
+	 * 305 MHz -> 460, 390 -> 691, 510 -> 1036, 630 -> 1296; the most its table has is 1555. The RPM sets the RAM's voltage
+	 * itself. op2ddr=<MHz>, 0 = do not ask (default). Before the GPU's own clock, as KGSL does. */
+	uint32_t op2ddr = 0;
+	PE_parse_boot_argn("op2ddr", &op2ddr, sizeof(op2ddr));
+	if (op2ddr >= 300 && op2ddr <= 1555) {
+		uint32_t key = OP2_RPM_KEY_KHZ, khz = op2ddr * 1000;
+		bool ok = op2_rpm_request(OP2_RPM_SET_ACTIVE, OP2_RPM_RSC_CLK2, 0 /* bimc */, &key, &khz, 1);
+		op2_gpu_log("OP2 GPU: RPM memory clock vote %u kHz: %s\n", khz, ok ? "ACK" : "FAIL");
+		IODelay(1000);
+	} else if (op2ddr) {
+		op2_gpu_log("OP2 GPU: op2ddr=%u ignored (300 to 1555)\n", op2ddr);
+	}
 	if (gpu_khz) {
 		voteCoreClock(gpu_khz);
 		IODelay(1000);
@@ -2474,7 +2807,8 @@ OP2GPUUserClient::releaseBuffer(struct op2_gpu_client_buffer *b, uint32_t handle
 	/* after the fence: the GPU is done with it. Unmapped either way, so a late GPU access faults instead of
 	 * landing in memory that is about to be reused. (Owned buffers are contiguous; surfaces go by segment.) */
 	if (fOwner && b->size) {
-		if (b->desc && !b->owned) fOwner->mapDescriptor(b->desc, b->size, false);
+		if (b->window) fOwner->unmapWindow(b->phys_addr, b->size);
+		else if (b->desc && !b->owned) fOwner->mapDescriptor(b->desc, b->size, false);
 		else if (b->phys_addr) fOwner->unmapRange(b->phys_addr, b->size);
 	}
 	if (b->desc) {
@@ -2498,7 +2832,7 @@ OP2GPUUserClient::releaseBuffer(struct op2_gpu_client_buffer *b, uint32_t handle
 			/* from the pool: back to it (never held: the pool is what large buffers need) */
 			b->desc->release();
 			op2_pool_free(b->pool_off, b->pool_len);
-		} else if (b->owned && held && gHeldLock) {
+		} else if (b->owned && held && gHeldLock && !b->window) {
 			IOLockLock(gHeldLock);
 			op2_held_add(b->desc, (uint32_t *)b->kernel_addr, b->phys_addr, b->alloc_size, handle);
 			IOLockUnlock(gHeldLock);
@@ -2513,6 +2847,7 @@ OP2GPUUserClient::releaseBuffer(struct op2_gpu_client_buffer *b, uint32_t handle
 	b->alloc_size = 0;
 	b->pool_off = 0;
 	b->pool_len = 0;
+	b->window = false;
 	b->user_mapped = false;
 	b->fence = 0;
 	b->owned = false;
@@ -2661,7 +2996,7 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 			}
 		}
 	}
-	if (!desc && pass == 0) {
+	if (!desc && pass == 0 && (aligned_size < sNoContig || !fOwner || !fOwner->fXlate)) {   /* else: the window below */
 		/* G5b: below 4 GB (the identity map's GPU addresses are 32-bit), physically contiguous */
 		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 			kernel_task,
@@ -2679,6 +3014,26 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 			      aligned_size);
 		}
 	}
+	}
+	bool window = false;
+	if (!desc && fOwner) {
+		/* 2026-12-16: the pool is full and there is no contiguous block: scattered pages in the GPU window */
+		IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+			kernel_task,
+			kIODirectionInOut | kIOMemoryKernelUserShared |
+			(op2_gpu_wc_alloc() ? ((req->flags & 1) ? kIOMapInhibitCache : kIOMapWriteCombineCache) : 0),
+			(vm_size_t)(aligned_size + OP2_GPU_GUARD),
+			0x00000000FFFFF000ULL);
+		if (bmd) {
+			phys = fOwner->mapWindow(bmd, aligned_size);
+			if (phys) {
+				desc = bmd;
+				kaddr = bmd->getBytesNoCopy();
+				window = true;
+			} else {
+				bmd->release();
+			}
+		}
 	}
 	if (!desc) {
 		IOLockUnlock(fLock);
@@ -2713,19 +3068,20 @@ OP2GPUUserClient::gemNew(struct msm_gem_new *req)
 	fBuffers[slot].owned = true;
 	fBuffers[slot].pool_off = pool_off;
 	fBuffers[slot].pool_len = pool_len;
+	fBuffers[slot].window = window;
 	fBuffers[slot].flags = req->flags;
 	fBuffers[slot].wc = op2_gpu_wc_alloc() != 0 && (pool_len == 0 || op2_gpu_wc_alloc() == 1);
 	fBuffers[slot].fence = 0;
 	fBuffers[slot].in_use = true;
 	fBufferCount++;
-	if (fOwner) fOwner->mapRange(phys, aligned_size);
+	if (fOwner && !window) fOwner->mapRange(phys, aligned_size);
 
 	req->handle = (uint32_t)(slot + 1);
 	static uint32_t sGemNewLogged = 0;
 	if (sGemNewLogged < 4 || aligned_size >= (4ULL << 20)) {   /* first few, and big ones */
 		sGemNewLogged++;
 		op2_gpu_log("OP2 GPU Client: gemNew handle %u (size %llu bytes, phys 0x%llx%s)\n",
-		      req->handle, aligned_size, phys, pool_len ? ", pool" : "");
+		      req->handle, aligned_size, phys, pool_len ? ", pool" : window ? ", window" : "");
 	}
 
 	IOLockUnlock(fLock);
@@ -2908,7 +3264,7 @@ op2_gpu_wc_probe(struct op2_gpu_client_buffer *b, uint32_t handle, uint32_t flag
 		}
 	}
 	char ptes0[200] = "", ptes1[200] = "";
-	if (!again && sProbes[k] < budget[k] && len != 0 && b->phys_addr != 0) {
+	if (!again && sProbes[k] < budget[k] && len != 0 && b->phys_addr != 0 && !b->window) {
 		/* before ml_io_map, so that the probe's own uncached view is not among them */
 		op2_gpu_pte_line(ptes0, sizeof(ptes0), b->phys_addr);
 		op2_gpu_pte_line(ptes1, sizeof(ptes1), b->phys_addr + ((b->size / 2) & ~(uint64_t)PAGE_MASK));
@@ -3039,6 +3395,19 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 	/* tearing diagnostic (2026-12-13, log only): does this submission name the page the panel is transferring?
 	 * (OP2Framebuffer.cpp op2_fb_scan_phys/op2_fb_scan_kick; by ms since that page's kick, 4 ms buckets, 8 = 32+) */
 	static uint32_t sTdSurf, sTdHit[9];
+	struct op2_gpu_tp_job tp;   /* the last transfer, when this submission names its page (page 0: it does not) */
+	uint64_t tpPhys = 0, tpHi = 0;
+	bzero(&tp, sizeof(tp));
+	if (op2_fb_transfer(&tpPhys, &tp.start, &tp.end, &tp.counted)) {
+		for (uint32_t i = 0; i < req->nr_bos; i++) {
+			struct op2_gpu_client_buffer *b = getBuffer(bos[i].handle);
+			if (b && !b->owned && b->phys_addr != 0 && tpPhys >= b->phys_addr && tpPhys < b->phys_addr + b->size) {
+				tp.page = (uint32_t)b->phys_addr;
+				tpHi = b->phys_addr + b->size;
+				break;
+			}
+		}
+	}
 	{
 		uint64_t sp = op2_fb_scan_phys, sk = op2_fb_scan_kick;
 		bool surf = false, hit = false;
@@ -3116,6 +3485,16 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		for (int i = 0; i < 9; i++) {
 			sTdHit[i] = 0;
 		}
+		op2_gpu_log("OP2 GPU TEARPROOF: drew into the page on the panel DURING its transfer: %u jobs (%u since boot, of %u); "
+		    "rows sent meanwhile avg %u max %u\n", gTp.during, gTpAllDuring, gTpAllDraw,
+		    gTp.during ? gTp.rows / gTp.during : 0, gTp.rows_max);
+		op2_gpu_log("OP2 GPU TEARPROOF: all 512: %u jobs draw into the page last sent, %u only name it, %u show no target; "
+		    "%u ended before its rows left, %u began after them, %u unknown\n", gTp.draw, gTp.name, gTp.none,
+		    gTp.before, gTp.after, gTp.lost + gTp.guess);
+		bzero(&gTp, sizeof(gTp));
+		op2_gpu_log("OP2 GPU HOLD: %u jobs waited for the page on the panel (%u since boot), avg %u us max %u us, %u went on too early\n",
+		    gHoldN, gHoldAll, gHoldN ? gHoldUs / gHoldN : 0, gHoldMaxUs, gHoldCut);
+		gHoldN = gHoldUs = gHoldMaxUs = gHoldCut = 0;
 	}
 	if ((++sSubmits & 511) == 0) {
 		op2_gpu_log("OP2 GPU: 512 submissions: cache cleaned over %llu KB (%llu KB of it pool buffers), skipped %llu KB "
@@ -3150,10 +3529,68 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		uint64_t ib_phys = b->phys_addr + cmds[i].submit_offset;
 		uint32_t ib_words = cmds[i].size / 4;
 		uint32_t fence = 0;
+		int tpDraws = 0;
+		if (tp.page != 0 && b->kernel_addr) {
+			tpDraws = op2_gpu_ib_target((const volatile uint32_t *)((uintptr_t)b->kernel_addr + cmds[i].submit_offset),
+			    ib_words, tp.page, tpHi);
+			static int hold_on = -1;
+			if (hold_on < 0) {
+				int v = 1;
+				PE_parse_boot_argn("op2hold", &v, sizeof(v));
+				hold_on = v != 0;
+				op2_gpu_log("OP2 GPU HOLD: jobs wait for the page on the panel: %s\n", hold_on ? "on" : "off (op2hold=0)");
+			}
+			if (tpDraws == 1 && hold_on) {
+				/* only this client's lock is held: the display's own threads go on. Twice at most: the same page may have
+				 * been kicked again meanwhile. */
+				uint64_t first = mach_absolute_time(), until = 0, phys = 0;
+				bool held = false;
+				for (int n = 0; n < 2 && (until = op2_gpu_hold_until(mach_absolute_time(), tp.end, first)) != 0; n++) {
+					held = true;
+					clock_delay_until(until);
+					struct op2_gpu_tp_job again;
+					bzero(&again, sizeof(again));
+					if (!op2_fb_transfer(&phys, &again.start, &again.end, &again.counted) || phys != tpPhys) {
+						break;   /* another page is being sent by now */
+					}
+					tp.start = again.start;
+					tp.end = again.end;
+					tp.counted = again.counted;
+				}
+				if (held) {
+					uint32_t us = (uint32_t)op2_gpu_ticks_to_us(mach_absolute_time() - first);
+					gHoldN++;
+					gHoldAll++;
+					gHoldUs += us;
+					gHoldMaxUs = us > gHoldMaxUs ? us : gHoldMaxUs;
+					gHoldCut += phys == tpPhys && mach_absolute_time() < tp.end;   /* went on although its rows were not out */
+				}
+			}
+			if (tpDraws == 1) {
+				gTp.draw++;
+				gTpAllDraw++;
+				tp.cnt0 = fOwner->readGPU(A4XX_RBBM_ALWAYSON_COUNTER_LO);
+				tp.mach0 = mach_absolute_time();
+			} else if (tpDraws == 0) {
+				gTp.name++;
+			} else {
+				gTp.none++;
+			}
+		}
 
 		if (!fOwner->submitIndirectBuffer(ib_phys, ib_words, &fence, true)) {
 			ret = kIOReturnTimeout;
 			break;
+		}
+		if (tpDraws == 1) {
+			struct op2_gpu_tp_job *j = &gTpJob[fence & 255];
+			IOLockLock(fOwner->fLock);
+			if (j->fence != 0) {
+				gTp.lost++;   /* never collected */
+			}
+			*j = tp;
+			j->fence = fence;
+			IOLockUnlock(fOwner->fLock);
 		}
 		b->fence = fence;
 		last_fence = fence;
@@ -3452,6 +3889,16 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 			s->memory->retain();
 		}
 
+		/* 2026-12-16: scattered pages get one range of GPU addresses (before, the GPU was given the first page's) */
+		bool window = false;
+		if (s->memory && segLen < buf_size && fOwner) {
+			uint64_t iova = fOwner->mapWindow(s->memory, buf_size);
+			if (iova) {
+				phys = iova;
+				window = true;
+			}
+		}
+
 		fBuffers[slot].desc = s->memory;
 		fBuffers[slot].kernel_addr = (void *)s->kernelAddress();
 		fBuffers[slot].phys_addr = phys;
@@ -3463,11 +3910,12 @@ OP2GPUUserClient::externalMethod(uint32_t selector,
 		fBuffers[slot].fence = 0;
 		fBuffers[slot].in_use = true;
 		fBufferCount++;
-		if (fOwner) {
+		fBuffers[slot].window = window;
+		if (fOwner && !window) {
 			if (s->memory) fOwner->mapDescriptor(s->memory, buf_size, true);
 			else fOwner->mapRange(phys, buf_size);   /* the panel carveout (physically contiguous) */
 		}
-		if (s->memory && segLen < buf_size) {
+		if (s->memory && segLen < buf_size && !window) {
 			op2_gpu_log("OP2 GPU Client: surface %u is NOT physically contiguous (first segment %llu of %llu bytes): "
 			      "the GPU sees it at phys 0x%llx as if it were\n", sid, (uint64_t)segLen, buf_size, phys);
 		}

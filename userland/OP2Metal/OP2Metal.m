@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <sys/sysctl.h>
@@ -27,7 +28,15 @@
 #include <signal.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include "op2_keyboard.h"
 #include "op2_metallib.h"
+#include "op2_msl.h"
+
+#if TARGET_OS_OSX
+#define OP2_MSL_OS "macos"
+#else
+#define OP2_MSL_OS "ios"
+#endif
 #include "op2mtl.h"   /* userland/op2mtl: the GPU driver core this shim maps Metal onto (G5b) */
 
 #ifndef MTLHazardTrackingModeDefault
@@ -178,7 +187,12 @@ static void __attribute__((constructor)) initPassLock(void)
 	pthread_mutex_init(&gPassLock, &attr);
 	pthread_mutexattr_destroy(&attr);
 }
-static void gpuCommit(void);
+static void gpuCommit(BOOL wait, uint64_t *fenceOut);
+static void gpuDrain(void);
+static void surfaceWritten(id texture);
+static BOOL mayRunAhead(id drawable);
+static double msSince(uint64_t t0);
+static int gNoWait;          /* frames the app may be ahead of the GPU; 0: every commit waits (see gpuDrain's comment) */
 static void *watchdogThread(void *arg);
 
 static void
@@ -193,6 +207,12 @@ mtlLogSink(const char *line)
 		return;
 	}
 	op2_trace("L %.100s", line);
+}
+
+static void
+keyboardLog(const char *line)
+{
+	op2_trace("%s", line);
 }
 
 static void
@@ -221,7 +241,8 @@ mtlOpen(void)
 		return;
 	}
 	gMtl = d;
-	op2_trace("G GPU rendering through op2mtl (%.60s)", M.device_name(d));
+	op2_trace("G GPU rendering through op2mtl (%.60s); %s", M.device_name(d),
+	          gNoWait == 2 ? "frames run 2 ahead" : gNoWait ? "frames run ahead" : "every commit waits");
 	/* the last boot's frame captures are not this boot's: remove captures older than this boot (a backboardd
 	 * restarted in the same boot keeps them: round fable-25 lost its captures that way) */
 	if (!strcmp(getprogname(), "backboardd")) {
@@ -301,6 +322,37 @@ static void
 busyEnd(void)
 {
 	gBusySince = 0;
+}
+
+/*
+ * The pass lock for a new encoder. 2026-11-17: never wait forever. One global op2mtl context means one pass at a time;
+ * WebKit's WebContent started a pass on one thread and, mid-pass, dispatch_sync'ed to a queue that wanted its own pass:
+ * deadlock, white page. After 100 ms the pass is dropped (its draws are skipped).
+ * 2026-12-17: backboardd dropped passes as well: seen while an app closed, when the film of the panel's pages shows the
+ * icons drawn over the app's old picture, without the wallpaper. It draws the whole screen: there it waits up to 3 s.
+ * Every wait over 20 ms is logged with what the other thread was doing (the first 40).
+ */
+static BOOL
+passLock(const char *kind)
+{
+	static int limit;
+	if (!limit)
+		limit = strcmp(getprogname(), "backboardd") ? 100 : 3000;
+	if (pthread_mutex_trylock(&gPassLock) == 0)
+		return YES;
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), ms = 0;
+	const char *what = gBusyWhat;
+	BOOL got = NO;
+	while (!got && ms < (uint64_t)limit) {
+		usleep(500);
+		got = pthread_mutex_trylock(&gPassLock) == 0;
+		ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000;
+	}
+	static _Atomic unsigned said;
+	if ((!got || ms >= 20) && atomic_fetch_add(&said, 1) < 40)
+		op2_trace("G %s %s %llu ms for another thread's %s", kind, got ? "waited" : "SKIPPED after", ms,
+		          what ? what : "work");
+	return got;
 }
 
 static void
@@ -877,16 +929,53 @@ queueSetDispatchQueue(__unused id self, __unused SEL _cmd, __unused dispatch_que
 static void
 queueFinish(__unused id self, __unused SEL _cmd)
 {
+	gpuDrain();
 }
 
 /* ---- Command Buffer ---- */
 struct op2_cmd_buf {
 	id queue;
 	id presentedDrawable;
-	unsigned long status;
+	atomic_ulong status;        /* also written by the completion queue and by waitUntilCompleted */
 	NSMutableArray *handlers;   /* completed / scheduled handlers, run once the GPU is done (G5b) */
 	BOOL work;                  /* a render pass of this buffer went to the GPU */
+	BOOL ahead;                 /* committed without waiting: the GPU may still be at it (fence) */
+	BOOL finished;              /* presented, its handlers taken: a handler added now runs at once */
+	BOOL committed, handled;    /* under gCbLock: commit was called; its handlers have returned (waitUntilCompleted) */
+	uint64_t fence;
+	/* 2026-12-18 (SystemCheck metal.status, metal.event, metal.enqueue): */
+	double tKernel0, tKernel1, tGpu0, tGpu1;   /* kernelStart/EndTime, GPUStart/EndTime: host seconds (CACurrentMediaTime's) */
+	NSMutableArray *signals;    /* encodeSignalEvent:value: -- event, value, ...: set when the buffer is done */
+	BOOL enqueued;              /* -enqueue was called before commit: later commits on its queue wait for it */
+	BOOL held;                  /* under gCbLock: committed, waiting for a buffer enqueued before it (enqueueHold) */
 };
+static pthread_mutex_t gCbLock = PTHREAD_MUTEX_INITIALIZER;   /* handlers and finished, of every command buffer */
+static pthread_cond_t gCbHandled = PTHREAD_COND_INITIALIZER;  /* a buffer's `handled` was set */
+static _Thread_local unsigned tFinishing;                     /* this thread is inside a buffer's handlers */
+static atomic_uint gQueued;                                   /* command buffers waiting on a completion queue */
+
+/* host seconds, as CACurrentMediaTime: what Metal's kernel/GPU start and end times are in */
+static double
+hostSeconds(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (!tb.denom)
+		mach_timebase_info(&tb);
+	return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
+}
+
+/* the buffer is done: its GPU end time (once), then Completed */
+static void
+markCompleted(struct op2_cmd_buf *cb)
+{
+	if (cb->tGpu1 == 0) {
+		double now = hostSeconds();
+		if (cb->tKernel0 == 0)
+			cb->tKernel0 = cb->tKernel1 = cb->tGpu0 = now;
+		cb->tGpu1 = now;
+	}
+	cb->status = MTLCommandBufferStatusCompleted;
+}
 
 static void
 cmdBufFree(void *state)
@@ -958,29 +1047,247 @@ commandBufferError(__unused id self, __unused SEL _cmd)
 	return nil;
 }
 
+/* a command buffer the GPU is done with: its drawable goes to the screen, then its handlers run */
+static void
+commandBufferFinish(id self, struct op2_cmd_buf *cb)
+{
+	if (cb->presentedDrawable != nil) {
+		static atomic_uint sLogCommitCount;
+		unsigned n = atomic_fetch_add(&sLogCommitCount, 1) + 1;
+		if (n <= 3)
+			op2_trace("Presenting drawable %p at commit (#%u)", (__bridge void *)cb->presentedDrawable, n);
+		if ([cb->presentedDrawable respondsToSelector:@selector(present)]) {
+			[cb->presentedDrawable present];
+		}
+	}
+	markCompleted(cb);
+	pthread_mutex_lock(&gCbLock);
+	NSArray *signals = cb->signals;
+	cb->signals = nil;
+	pthread_mutex_unlock(&gCbLock);
+	for (NSUInteger i = 0; i + 1 < signals.count; i += 2) {   /* the GPU is done: what the buffer signals, before its handlers */
+		id ev = signals[i];
+		if ([ev respondsToSelector:@selector(setSignaledValue:)])
+			[ev setSignaledValue:[signals[i + 1] unsignedLongLongValue]];
+	}
+	pthread_mutex_lock(&gCbLock);
+	cb->finished = YES;
+	NSArray *handlers = cb->handlers;
+	cb->handlers = nil;
+	pthread_mutex_unlock(&gCbLock);
+	__attribute__((objc_precise_lifetime)) id keep = self;   /* a handler may let go of the last reference */
+	tFinishing++;
+	for (void (^h)(id) in handlers)
+		h(keep);
+	tFinishing--;
+	pthread_mutex_lock(&gCbLock);
+	cb->handled = YES;
+	pthread_cond_broadcast(&gCbHandled);
+	pthread_mutex_unlock(&gCbLock);
+}
+
+/* a Metal command queue's completion queue: serial, so frames are presented and handlers run in commit order. One per
+ * command queue, as Apple's: a handler of one may wait for another's work. */
+static dispatch_queue_t
+completionQueueOf(id queue)
+{
+	static char key;
+	static dispatch_queue_t orphans;
+	static dispatch_once_t once;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	dispatch_once(&once, ^{
+		orphans = dispatch_queue_create("op2metal.completion.orphans", DISPATCH_QUEUE_SERIAL);
+	});
+	if (!queue)
+		return orphans;
+	pthread_mutex_lock(&lock);
+	dispatch_queue_t q = objc_getAssociatedObject(queue, &key);
+	if (!q) {
+		q = dispatch_queue_create("op2metal.completion",
+		                          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+		                                                                  QOS_CLASS_USER_INTERACTIVE, 0));
+		objc_setAssociatedObject(queue, &key, q, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	pthread_mutex_unlock(&lock);
+	return q;
+}
+
+static void gpuFinished(uint64_t fence, uint64_t since);
+
+/*
+ * Enqueue order (2026-12-18, SystemCheck metal.enqueue; Flutter's Impeller relies on it): a queue's buffers are scheduled
+ * in the order they were ENQUEUED. A buffer committed while one enqueued before it on its queue is not yet committed is
+ * held -- status Committed, nothing finished, no handler run -- until that one is committed. The GPU work itself was
+ * already done at encode time (passes run as they are encoded), so only what the app can see waits. Safety: a buffer is
+ * held 2 s at most; if that ever runs out, holding is off for this process (an app that enqueues and never commits would
+ * otherwise wait 2 s a frame). gEnqueuePending counts enqueued, uncommitted buffers: 0, and commit does none of this.
+ */
+static atomic_int gEnqueuePending;
+static atomic_bool gHoldOff;
+static atomic_int gHeldCount;   /* held buffers in this process: 0, and a commit lets nothing go */
+static char gPendingKey, gHeldKey;
+static void commandBufferCommit(id self, SEL _cmd);
+
+static void
+enqueueNote(id self, struct op2_cmd_buf *cb)
+{
+	id queue = cb->queue;
+	if (!queue || atomic_load(&gHoldOff))
+		return;
+	pthread_mutex_lock(&gCbLock);
+	NSHashTable *pending = objc_getAssociatedObject(queue, &gPendingKey);
+	if (!pending) {
+		pending = [NSHashTable weakObjectsHashTable];
+		objc_setAssociatedObject(queue, &gPendingKey, pending, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	}
+	[pending addObject:self];
+	cb->enqueued = YES;
+	pthread_mutex_unlock(&gCbLock);
+	atomic_fetch_add(&gEnqueuePending, 1);
+}
+
+/* the held buffers of `queue`, committed now if nothing enqueued before them is left (or `force`) */
+static void
+enqueueRelease(id queue, BOOL force)
+{
+	pthread_mutex_lock(&gCbLock);
+	NSHashTable *pending = objc_getAssociatedObject(queue, &gPendingKey);
+	NSMutableArray *held = objc_getAssociatedObject(queue, &gHeldKey);
+	NSArray *go = nil;
+	if (held.count && (force || pending.allObjects.count == 0)) {
+		go = [held copy];
+		[held removeAllObjects];
+		atomic_fetch_sub(&gHeldCount, (int)go.count);
+		for (id b in go) {
+			void **slot = stateOf(b);
+			if (slot && *slot)
+				((struct op2_cmd_buf *)*slot)->held = NO;
+		}
+		pthread_cond_broadcast(&gCbHandled);
+	}
+	pthread_mutex_unlock(&gCbLock);
+	for (id b in go)
+		commandBufferCommit(b, NULL);
+}
+
+/* YES: `self` is held now (enqueueRelease commits it later) */
+static BOOL
+enqueueHold(id self, struct op2_cmd_buf *cb)
+{
+	id queue = cb->queue;
+	if (cb->enqueued) {   /* off its queue's list first: a buffer held for this one is let go after this commit */
+		cb->enqueued = NO;
+		atomic_fetch_sub(&gEnqueuePending, 1);
+		if (queue) {
+			pthread_mutex_lock(&gCbLock);
+			[(NSHashTable *)objc_getAssociatedObject(queue, &gPendingKey) removeObject:self];
+			pthread_mutex_unlock(&gCbLock);
+		}
+	}
+	if (!queue || atomic_load(&gEnqueuePending) <= 0 || atomic_load(&gHoldOff))
+		return NO;
+	pthread_mutex_lock(&gCbLock);
+	NSHashTable *pending = objc_getAssociatedObject(queue, &gPendingKey);
+	BOOL hold = pending.allObjects.count > 0;
+	if (hold) {
+		NSMutableArray *held = objc_getAssociatedObject(queue, &gHeldKey);
+		if (!held) {
+			held = [NSMutableArray array];
+			objc_setAssociatedObject(queue, &gHeldKey, held, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		}
+		[held addObject:self];
+		cb->held = YES;
+		atomic_fetch_add(&gHeldCount, 1);
+		cb->status = MTLCommandBufferStatusCommitted;
+	}
+	pthread_mutex_unlock(&gCbLock);
+	if (hold) {
+		static atomic_uint said;
+		if (atomic_fetch_add(&said, 1) < 3)
+			op2_log(@"G enqueue order: a buffer committed while one enqueued before it is not: held until it is");
+		__weak id weakQueue = queue;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+			pthread_mutex_lock(&gCbLock);
+			BOOL still = cb->held;
+			pthread_mutex_unlock(&gCbLock);
+			if (still) {
+				atomic_store(&gHoldOff, true);
+				op2_log(@"G enqueue order: a buffer waited 2 s for one enqueued before it; holding is off in this process");
+				id q = weakQueue;
+				if (q)
+					enqueueRelease(q, YES);
+			}
+		});
+		(void)self;
+	}
+	return hold;
+}
+
+/* a held buffer's waiters wait until it is let go (3 s at most) */
+static void
+enqueueWaitHeld(struct op2_cmd_buf *cb)
+{
+	if (!cb->held)
+		return;
+	struct timespec tick = { 0, 100000000 };
+	uint64_t t0 = mach_absolute_time();
+	pthread_mutex_lock(&gCbLock);
+	while (cb->held && msSince(t0) < 3000)
+		pthread_cond_timedwait_relative_np(&gCbHandled, &gCbLock, &tick);
+	pthread_mutex_unlock(&gCbLock);
+}
+
+static void commitNow(id self, struct op2_cmd_buf *cb);
+
 static void
 commandBufferCommit(id self, __unused SEL _cmd)
 {
 	void **slot = stateOf(self);
 	struct op2_cmd_buf *cb = slot ? (struct op2_cmd_buf *)*slot : NULL;
+	if (cb && cb->held)
+		return;   /* committed twice while held */
+	if (cb && enqueueHold(self, cb))
+		return;
+	id queue = cb ? cb->queue : nil;
+	commitNow(self, cb);
+	if (queue && atomic_load(&gHeldCount) > 0)
+		enqueueRelease(queue, NO);   /* buffers committed after this one but held for it */
+}
+
+static void
+commitNow(id self, struct op2_cmd_buf *cb)
+{
 	if (cb) {
+		cb->tKernel0 = hostSeconds();
 		cb->status = MTLCommandBufferStatusCommitted;
-		if (gMtl && cb->work)
-			gpuCommit();
-		if (cb->presentedDrawable != nil) {
-			static uint32_t sLogCommitCount = 0;
-			if (++sLogCommitCount <= 3) {
-				op2_log(@"Presenting drawable %p at commit (#%u)", cb->presentedDrawable, sLogCommitCount);
-			}
-			if ([cb->presentedDrawable respondsToSelector:@selector(present)]) {
-				[cb->presentedDrawable present];
-			}
+		pthread_mutex_lock(&gCbLock);
+		cb->committed = YES;
+		pthread_mutex_unlock(&gCbLock);
+		BOOL ahead = gMtl && cb->work && gNoWait && mayRunAhead(cb->presentedDrawable);
+		uint64_t t0 = ahead ? mach_absolute_time() : 0;
+		cb->tKernel1 = cb->tGpu0 = hostSeconds();
+		if (gMtl && cb->work) {
+			if (ahead)
+				atomic_fetch_add(&gQueued, 1);   /* before the GPU has it: whatever is committed from here on queues up behind */
+			gpuCommit(!ahead, &cb->fence);
+			cb->ahead = ahead;
 		}
-		cb->status = MTLCommandBufferStatusCompleted;
-		NSArray *handlers = cb->handlers;
-		cb->handlers = nil;
-		for (void (^h)(id) in handlers)
-			h(self);
+		if (!ahead) {
+			if (atomic_load(&gQueued) == 0) {   /* nothing before it is unfinished: finish it here, as always */
+				commandBufferFinish(self, cb);
+				return;
+			}
+			markCompleted(cb);   /* the GPU is; its handlers wait for the frames before it */
+			atomic_fetch_add(&gQueued, 1);
+		}
+		dispatch_async(completionQueueOf(cb->queue), ^{
+			@autoreleasepool {
+				if (ahead)
+					gpuFinished(cb->fence, t0);
+				commandBufferFinish(self, cb);   /* self: the block keeps the command buffer */
+			}
+			atomic_fetch_sub(&gQueued, 1);
+		});
 	}
 }
 
@@ -989,8 +1296,9 @@ commandBufferEnqueue(id self, __unused SEL _cmd)
 {
 	void **slot = stateOf(self);
 	struct op2_cmd_buf *cb = slot ? (struct op2_cmd_buf *)*slot : NULL;
-	if (cb) {
+	if (cb && cb->status == MTLCommandBufferStatusNotEnqueued) {
 		cb->status = MTLCommandBufferStatusEnqueued;
+		enqueueNote(self, cb);
 	}
 }
 
@@ -1010,17 +1318,55 @@ objectSetProtectionOptions(__unused id self, __unused SEL _cmd, __unused NSUInte
 {
 }
 
+/* a buffer that was not waited for at commit is now, on this thread (never on the completion queue: a handler may call this) */
+static void
+commandBufferWaitGPU(struct op2_cmd_buf *cb)
+{
+	enqueueWaitHeld(cb);
+	if (cb->ahead && cb->status != MTLCommandBufferStatusCompleted)
+		M.wait(gMtl, cb->fence, 2000000000ull);
+	if (cb->held)
+		return;   /* still waiting for the buffer enqueued before it (2 s at most, enqueueHold) */
+	markCompleted(cb);
+}
+
+/* waitUntilCompleted: the GPU is done, and the buffer's handlers have returned (commit did both when it waited for every
+ * frame). Not from inside a handler: the completion queue is serial, it would wait for itself. At most a second, so that a
+ * handler which waits for this thread costs a hitch and not a hang. */
 static void
 commandBufferWait(id self, __unused SEL _cmd)
 {
 	void **slot = stateOf(self);
 	struct op2_cmd_buf *cb = slot ? (struct op2_cmd_buf *)*slot : NULL;
-	if (cb) {
-		cb->status = MTLCommandBufferStatusCompleted;
+	if (!cb)
+		return;
+	commandBufferWaitGPU(cb);
+	if (!gNoWait || tFinishing)
+		return;
+	struct timespec second = { 1, 0 };
+	pthread_mutex_lock(&gCbLock);
+	if (cb->committed && !cb->handled) {
+		uint64_t t0 = mach_absolute_time();
+		while (!cb->handled && msSince(t0) < 1000)
+			pthread_cond_timedwait_relative_np(&gCbHandled, &gCbLock, &second);
+		if (!cb->handled)
+			op2_trace("G waitUntilCompleted: the buffer's handlers did not return in 1 s");
 	}
+	pthread_mutex_unlock(&gCbLock);
 }
 
-/* G5b: a handler runs when the buffer is done (commit waits for the GPU), or at once if it already is */
+/* waitUntilScheduled: callers present their drawable themselves after it, so it means "the GPU is done" here. A buffer
+ * that runs ahead presents its own drawable: nothing to wait for. */
+static void
+commandBufferWaitScheduled(id self, __unused SEL _cmd)
+{
+	void **slot = stateOf(self);
+	struct op2_cmd_buf *cb = slot ? (struct op2_cmd_buf *)*slot : NULL;
+	if (cb && !cb->ahead)
+		commandBufferWaitGPU(cb);
+}
+
+/* G5b: a handler runs when the buffer is done, or at once if it already is */
 static void
 commandBufferAddHandler(id self, __unused SEL _cmd, void (^handler)(id))
 {
@@ -1028,13 +1374,19 @@ commandBufferAddHandler(id self, __unused SEL _cmd, void (^handler)(id))
 		return;
 	void **slot = stateOf(self);
 	struct op2_cmd_buf *cb = slot ? (struct op2_cmd_buf *)*slot : NULL;
-	if (!cb || cb->status == MTLCommandBufferStatusCompleted) {
-		handler(self);
-		return;
+	BOOL now = !cb;
+	if (cb) {
+		pthread_mutex_lock(&gCbLock);
+		now = cb->finished || (cb->status == MTLCommandBufferStatusCompleted && !cb->ahead && atomic_load(&gQueued) == 0);
+		if (!now) {
+			if (!cb->handlers)
+				cb->handlers = [NSMutableArray array];
+			[cb->handlers addObject:[handler copy]];
+		}
+		pthread_mutex_unlock(&gCbLock);
 	}
-	if (!cb->handlers)
-		cb->handlers = [NSMutableArray array];
-	[cb->handlers addObject:[handler copy]];
+	if (now)
+		handler(self);
 }
 
 static void
@@ -1118,6 +1470,7 @@ blitCopyBuffer(__unused id self, __unused SEL _cmd, id src, unsigned long srcOff
 	struct op2_buffer *bs = bufferOf(src), *bd = bufferOf(dst);
 	op2mtl_device *dev = mtl();
 	blitLookup();
+	gpuDrain();
 	if (bs && bd && bs->gpu && bd->gpu && dev && BL.buffer_copy) {
 		if (!BL.buffer_copy(dev, bs->gpu, srcOff, bd->gpu, dstOff, size))
 			op2_log(@"G blit buffer copy: %s", M.last_error());
@@ -1136,6 +1489,7 @@ blitFillBuffer(__unused id self, __unused SEL _cmd, id buf, NSRange range, uint8
 	struct op2_buffer *b = bufferOf(buf);
 	op2mtl_device *dev = mtl();
 	blitLookup();
+	gpuDrain();
 	if (b && b->gpu && dev && BL.buffer_fill) {
 		if (!BL.buffer_fill(dev, b->gpu, range.location, range.length, val))
 			op2_log(@"G blit fill: %s", M.last_error());
@@ -1173,6 +1527,7 @@ struct op2_texture {
 	void *bytes;
 	op2mtl_texture *gpu;     /* G5b: the GPU texture; NULL = the CPU copy in `bytes` (or nothing) */
 	NSUInteger levels, storageMode;
+	uint8_t swz[4];          /* MTLTextureSwizzleChannels it was made with (view or descriptor); all 0: the identity */
 	/* newTextureWithBytesNoCopy (CA's layer images): CA's own memory, copied to `gpu` when made and again the
 	 * first time the texture is bound after each commit (CA may change the bytes; "no copy" means it can) */
 	const void *src;
@@ -1322,6 +1677,7 @@ blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSl
 		looked = 1;
 	}
 	bool ok = false;
+	gpuDrain();
 	if (gTexCopy)
 		ok = gTexCopy(sg, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y, (uint32_t)size.width,
 		              (uint32_t)size.height, dg, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y);
@@ -1336,6 +1692,7 @@ blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSl
 			free(tmp);
 		}
 	}
+	surfaceWritten(dst);
 	if (sLogged++ < 6 || !ok)
 		op2_log(@"G blit copy %lux%lu fmt %lu -> %lu (%s): %s", (unsigned long)size.width, (unsigned long)size.height,
 		        (unsigned long)s->pixelFormat, (unsigned long)d->pixelFormat, gTexCopy ? "GPU" : "CPU",
@@ -1368,6 +1725,7 @@ blitCopyBufferToTexture(__unused id self, __unused SEL _cmd, id buf, unsigned lo
 	blitLookup();
 	bool ok = false, temp = false;
 	op2mtl_texture *g = sliceOf(t, slice, &temp);
+	gpuDrain();
 	if (b && g && dev) {
 		if (b->gpu && BL.buffer_to_texture)
 			ok = BL.buffer_to_texture(dev, b->gpu, off, bpr, g, (uint32_t)level, (uint32_t)o.x, (uint32_t)o.y,
@@ -1378,6 +1736,7 @@ blitCopyBufferToTexture(__unused id self, __unused SEL _cmd, id buf, unsigned lo
 	}
 	if (temp)
 		M.texture_free(g);
+	surfaceWritten(tex);
 	if (sLogged++ < 6 || !ok)
 		op2_log(@"G blit buffer -> texture %lux%lu level %lu fmt %lu: %s", (unsigned long)size.width,
 		        (unsigned long)size.height, level, t ? (unsigned long)t->pixelFormat : 0UL,
@@ -1404,6 +1763,7 @@ blitCopyTextureToBuffer(__unused id self, __unused SEL _cmd, id tex, unsigned lo
 	blitLookup();
 	bool ok = false, temp = false;
 	op2mtl_texture *g = sliceOf(t, slice, &temp);
+	gpuDrain();
 	if (b && g && dev) {
 		if (b->gpu && BL.texture_to_buffer)
 			ok = BL.texture_to_buffer(dev, g, (uint32_t)level, (uint32_t)o.x, (uint32_t)o.y, (uint32_t)size.width,
@@ -1436,7 +1796,9 @@ blitGenerateMipmaps(__unused id self, __unused SEL _cmd, id tex)
 	op2mtl_device *dev = mtl();
 	static unsigned sLogged;
 	blitLookup();
+	gpuDrain();
 	bool ok = t && t->gpu && dev && BL.generate_mipmaps && BL.generate_mipmaps(dev, t->gpu);
+	surfaceWritten(tex);
 	if (sLogged++ < 6 || !ok)
 		op2_log(@"G mipmaps %lux%lu, %lu levels, fmt %lu, type %lu: %s", t ? (unsigned long)t->width : 0UL,
 		        t ? (unsigned long)t->height : 0UL, t ? (unsigned long)t->levels : 0UL,
@@ -1538,6 +1900,9 @@ formatBlock(NSUInteger fmt, unsigned *bw, unsigned *bh, unsigned *bytes)
 		*bw = astc[k][0];
 		*bh = astc[k][1];
 		*bytes = 16;
+	} else if (fmt >= 170 && fmt <= 183) {   /* ETC2 and EAC */
+		*bw = *bh = 4;
+		*bytes = fmt < 174 || fmt >= 180 ? 8 : 16;
 	} else {
 		*bw = *bh = 1;
 		*bytes = (unsigned)bytesPerPixel(fmt);
@@ -1584,6 +1949,7 @@ textureReplace(id self, __unused SEL _cmd, MTLRegion r, NSUInteger level, const 
 			          (unsigned long)r.size.height, (unsigned long)r.origin.x, (unsigned long)r.origin.y,
 			          (unsigned long)bpr, (unsigned long)t->width, (unsigned long)t->height, tx);
 		}
+		gpuDrain();
 		if (!M.texture_replace(t->gpu, (uint32_t)level, (uint32_t)r.origin.x, (uint32_t)r.origin.y,
 		                       (uint32_t)r.size.width, (uint32_t)r.size.height, bytes, bpr))
 			op2_log(@"G replaceRegion: %s", M.last_error());
@@ -1609,6 +1975,7 @@ textureReplaceSlice(id self, SEL _cmd, MTLRegion r, NSUInteger level, NSUInteger
 	}
 	bool temp = false;
 	op2mtl_texture *g = sliceOf(textureOf(self), slice, &temp);
+	gpuDrain();
 	if (g && bytes && !M.texture_replace(g, (uint32_t)level, (uint32_t)r.origin.x, (uint32_t)r.origin.y,
 	                                     (uint32_t)r.size.width, (uint32_t)r.size.height, bytes, bpr))
 		op2_log(@"G replaceRegion slice %lu: %s", (unsigned long)slice, M.last_error());
@@ -1624,6 +1991,7 @@ textureGetBytes(id self, __unused SEL _cmd, void *bytes, NSUInteger bpr, MTLRegi
 	if (!t || !bytes)
 		return;
 	if (t->gpu) {
+		gpuDrain();
 		if (!M.texture_read(t->gpu, (uint32_t)level, (uint32_t)r.origin.x, (uint32_t)r.origin.y,
 		                    (uint32_t)r.size.width, (uint32_t)r.size.height, bytes, bpr))
 			op2_log(@"G getBytes: %s", M.last_error());
@@ -1646,6 +2014,7 @@ textureGetBytesSlice(id self, SEL _cmd, void *bytes, NSUInteger bpr, __unused NS
 	if (slice) {
 		bool temp = false;
 		op2mtl_texture *g = sliceOf(textureOf(self), slice, &temp);
+		gpuDrain();
 		if (g && bytes && !M.texture_read(g, (uint32_t)level, (uint32_t)r.origin.x, (uint32_t)r.origin.y,
 		                                  (uint32_t)r.size.width, (uint32_t)r.size.height, bytes, bpr))
 			op2_log(@"G getBytes slice %lu: %s", (unsigned long)slice, M.last_error());
@@ -1662,8 +2031,43 @@ textureGetBytesSlice(id self, SEL _cmd, void *bytes, NSUInteger bpr, __unused NS
  * width and height are that level's. One slice; a CPU texture has no views.
  */
 OP2_RETURNS_RETAINED static id
-textureNewView(id self, __unused SEL _cmd, NSUInteger format, NSUInteger type, NSRange levels, NSRange slices)
+textureNewViewSwizzled(id self, SEL _cmd, NSUInteger format, NSUInteger type, NSRange levels, NSRange slices,
+                       const uint8_t *swizzle);
+
+OP2_RETURNS_RETAINED static id
+textureNewView(id self, SEL _cmd, NSUInteger format, NSUInteger type, NSRange levels, NSRange slices)
 {
+	return textureNewViewSwizzled(self, _cmd, format, type, levels, slices, NULL);
+}
+
+/* ...:swizzle: (2026-12-18, SystemCheck metal.swizzle gave nil): MTLTextureSwizzleChannels is four bytes, red green
+ * blue alpha, passed by value; op2mtl_texture_view_swizzle composes it into the view's sampler view */
+OP2_RETURNS_RETAINED static id
+textureNewViewSwizzle(id self, SEL _cmd, NSUInteger format, NSUInteger type, NSRange levels, NSRange slices,
+                      MTLTextureSwizzleChannels swizzle)
+{
+	const uint8_t swz[4] = { (uint8_t)swizzle.red, (uint8_t)swizzle.green, (uint8_t)swizzle.blue,
+	                         (uint8_t)swizzle.alpha };
+	return textureNewViewSwizzled(self, _cmd, format, type, levels, slices, swz);
+}
+
+OP2_RETURNS_RETAINED static id
+textureNewViewSwizzled(id self, __unused SEL _cmd, NSUInteger format, NSUInteger type, NSRange levels, NSRange slices,
+                       const uint8_t *swizzle)
+{
+	static op2mtl_texture *(*viewSwizzle)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+	                                      uint32_t, const uint8_t *);
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		if (gMtlHandle)
+			viewSwizzle = dlsym(gMtlHandle, "op2mtl_texture_view_swizzle");
+	});
+	if (swizzle && swizzle[0] == 2 && swizzle[1] == 3 && swizzle[2] == 4 && swizzle[3] == 5)
+		swizzle = NULL;   /* the identity */
+	if (swizzle && !viewSwizzle) {
+		op2_log(@"G texture view with a swizzle: this op2mtl has no op2mtl_texture_view_swizzle");
+		return nil;
+	}
 	struct op2_texture *s = textureOf(self);
 	blitLookup();
 	/* 2026-12-09: views of a cube's face (2D), of its six faces (2D array or cube) and of an array's slices */
@@ -1677,9 +2081,12 @@ textureNewView(id self, __unused SEL _cmd, NSUInteger format, NSUInteger type, N
 		        !s || !s->gpu ? "texture not on the GPU" : "not supported (2D, 2D array or cube views of what is there)");
 		return nil;
 	}
-	op2mtl_texture *g = BL.view_layers(s->gpu, format == s->pixelFormat ? 0 : (uint32_t)format,
-	                                   (uint32_t)levels.location, (uint32_t)levels.length, (uint32_t)slices.location,
-	                                   (uint32_t)slices.length, kind);
+	op2mtl_texture *g = swizzle
+	        ? viewSwizzle(s->gpu, format == s->pixelFormat ? 0 : (uint32_t)format, (uint32_t)levels.location,
+	                      (uint32_t)levels.length, (uint32_t)slices.location, (uint32_t)slices.length, kind, swizzle)
+	        : BL.view_layers(s->gpu, format == s->pixelFormat ? 0 : (uint32_t)format,
+	                         (uint32_t)levels.location, (uint32_t)levels.length, (uint32_t)slices.location,
+	                         (uint32_t)slices.length, kind);
 	if (!g) {
 		op2_log(@"G texture view fmt %lu -> %lu type %lu levels %lu+%lu slices %lu+%lu: %s",
 		        (unsigned long)s->pixelFormat, (unsigned long)format, (unsigned long)type, (unsigned long)levels.location,
@@ -1713,8 +2120,20 @@ textureNewView(id self, __unused SEL _cmd, NSUInteger format, NSUInteger type, N
 	t->parentLevel = levels.location;
 	t->parentSlice = slices.location;
 	t->gpu = g;
+	if (swizzle)
+		memcpy(t->swz, swizzle, 4);
 	*slot = t;
 	return tex;
+}
+
+/* -swizzle (2026-12-18, SystemCheck metal.swizzle: every texture said 0 0 0 0) */
+static MTLTextureSwizzleChannels
+textureSwizzle(id self, __unused SEL _cmd)
+{
+	struct op2_texture *t = textureOf(self);
+	if (!t || !(t->swz[0] | t->swz[1] | t->swz[2] | t->swz[3]))
+		return MTLTextureSwizzleChannelsDefault;
+	return MTLTextureSwizzleChannelsMake(t->swz[0], t->swz[1], t->swz[2], t->swz[3]);
 }
 
 OP2_RETURNS_RETAINED static id
@@ -1726,8 +2145,11 @@ textureNewViewFormat(id self, SEL _cmd, NSUInteger format)
 }
 
 static NSUInteger
-textureSampleCount(__unused id self, __unused SEL _cmd)
+textureSampleCount(id self, __unused SEL _cmd)
 {
+	struct op2_texture *t = textureOf(self);
+	if (t && t->textureType == 4 && [t->descriptor respondsToSelector:@selector(sampleCount)])
+		return [(MTLTextureDescriptor *)t->descriptor sampleCount];
 	return 1;
 }
 
@@ -1926,7 +2348,9 @@ deviceNewTextureIOSurface(id self, SEL _cmd, id descriptor, void *surface, NSUIn
 			                                     uint32_t);
 			static int looked;
 			if (!looked) {
-				fromPlane = dlsym(RTLD_DEFAULT, "op2mtl_texture_from_iosurface_plane");
+				/* op2mtl is opened RTLD_LOCAL: RTLD_DEFAULT never found it (2026-12-18, SystemCheck metal.cvtexture: every
+				 * chroma plane was left off the GPU) */
+				fromPlane = gMtlHandle ? dlsym(gMtlHandle, "op2mtl_texture_from_iosurface_plane") : NULL;
 				looked = 1;
 			}
 			uint32_t off = (uint32_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, plane) -
@@ -1942,7 +2366,7 @@ deviceNewTextureIOSurface(id self, SEL _cmd, id descriptor, void *surface, NSUIn
 			if (sLogged++ < 12)
 				op2_log(@"G iosurface %u plane %lu/%zu fmt %lu %lux%lu offset %u stride %u -> %s", IOSurfaceGetID(s),
 				        (unsigned long)plane, planes, (unsigned long)t->pixelFormat, (unsigned long)t->width,
-				        (unsigned long)t->height, off, stride, t->gpu ? "GPU" : "none");
+				        (unsigned long)t->height, off, stride, t->gpu ? "GPU" : M.last_error());
 		}
 		busyEnd();
 		if (!t->gpu)
@@ -1991,7 +2415,7 @@ deviceNewTexture(id self, __unused SEL _cmd, id descriptor)
 	/* G5b: 2D textures on the GPU; 2026-12-09 also 2D arrays (3) and cubes (5); anything else keeps the CPU copy */
 	op2mtl_device *dev = mtl();
 	blitLookup();
-	if (dev && t->textureType == 2 /* MTLTextureType2D */) {
+	if (dev && (t->textureType == 2 /* MTLTextureType2D */ || t->textureType == 4 /* 2DMultisample: one sample */)) {
 		t->gpu = M.texture_new(dev, (uint32_t)t->pixelFormat, (uint32_t)t->width, (uint32_t)t->height,
 		                       (uint32_t)t->levels, (uint32_t)t->usage);
 		if (!t->gpu)
@@ -2008,6 +2432,30 @@ deviceNewTexture(id self, __unused SEL _cmd, id descriptor)
 			        t->gpu ? "on the GPU" : M.last_error());
 	} else if (dev) {
 		op2_log(@"G texture type %lu not on the GPU", (unsigned long)t->textureType);
+	}
+	/* MTLTextureDescriptor.swizzle (2026-12-18, SystemCheck metal.swizzle: an R8 texture made red-red-red-one sampled as
+	 * plain red): a 2D texture's GPU texture becomes a swizzled view of itself, which keeps the memory alive on its own.
+	 * Sampling only, as Metal's: a pass or a kernel writes the channels as they are. */
+	if (t->gpu && t->textureType == 2 && [descriptor respondsToSelector:@selector(swizzle)]) {
+		MTLTextureSwizzleChannels sw = [descriptor swizzle];
+		const uint8_t swz[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
+		static op2mtl_texture *(*viewSwizzle)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+		                                      uint32_t, const uint8_t *);
+		static dispatch_once_t once;
+		dispatch_once(&once, ^{
+			if (gMtlHandle)
+				viewSwizzle = dlsym(gMtlHandle, "op2mtl_texture_view_swizzle");
+		});
+		if (!(swz[0] == 2 && swz[1] == 3 && swz[2] == 4 && swz[3] == 5) && viewSwizzle) {
+			op2mtl_texture *v = viewSwizzle(t->gpu, 0, 0, (uint32_t)MAX(t->levels, (NSUInteger)1), 0, 1, 0, swz);
+			if (v) {
+				M.texture_free(t->gpu);
+				t->gpu = v;
+				memcpy(t->swz, swz, 4);
+			} else {
+				op2_log(@"G texture with a swizzle: %s (left unswizzled)", M.last_error());
+			}
+		}
 	}
 	if (!t->gpu)
 		t->bytes = calloc(1, t->allocatedSize);
@@ -2047,6 +2495,7 @@ textureUploadSource(struct op2_texture *t)
 		t->srcUploaded = gFrameGen;
 		return;
 	}
+	gpuDrain();
 	if (!M.texture_replace(t->gpu, 0, 0, 0, (uint32_t)t->width, (uint32_t)t->height, t->src, t->srcBpr))
 		op2_log(@"G bytes texture upload: %s", M.last_error());
 	else
@@ -2226,7 +2675,7 @@ kernelLog(const char *line)
  * Values set by name cannot be matched to an index here: they are logged.
  */
 static char kFCKey;
-static IMP gFCSetIndex, gFCSetRange, gFCSetName;
+static IMP gFCSetIndex, gFCSetRange, gFCSetName, gFCCopy, gFCReset;
 static struct op2_function *functionOf(id self);
 
 static unsigned
@@ -2297,6 +2746,30 @@ fcSetName(id self, SEL cmd, const void *v, NSUInteger type, NSString *name)
 	((void (*)(id, SEL, const void *, NSUInteger, NSString *))gFCSetName)(self, cmd, v, type, name);
 }
 
+/*
+ * 2026-12-17: a copy keeps the values. Every MPS function arrived with "constants yes (0 kept)": MPS keeps its
+ * MTLFunctionConstantValues as dictionary keys (-hash, -isEqual:, setObject:forKey:), a dictionary copies its keys,
+ * and the copy had none of what fcStore recorded on the original. mps.histogram's kernel was then translated with
+ * MPSImageLinkingEnabled unknown, kept its absent `buffers` argument and was refused; MPS asserted and SystemCheck
+ * went down.
+ */
+static id
+fcCopy(id self, SEL cmd, NSZone *zone)
+{
+	id copy = ((id (*)(id, SEL, NSZone *))gFCCopy)(self, cmd, zone);
+	NSData *d = objc_getAssociatedObject(self, &kFCKey);
+	if (copy && copy != self && d)
+		objc_setAssociatedObject(copy, &kFCKey, [d mutableCopy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	return copy;
+}
+
+static void
+fcReset(id self, SEL cmd)
+{
+	objc_setAssociatedObject(self, &kFCKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	((void (*)(id, SEL))gFCReset)(self, cmd);
+}
+
 static void
 installFCHooks(void)
 {
@@ -2310,6 +2783,16 @@ installFCHooks(void)
 	gFCSetRange = class_replaceMethod(k, sel_registerName("setConstantValues:type:withRange:"), (IMP)fcSetRange,
 	                                  "v@:^vQ{_NSRange=QQ}");
 	gFCSetName = class_replaceMethod(k, sel_registerName("setConstantValue:type:withName:"), (IMP)fcSetName, "v@:^vQ@");
+	/* (the inherited implementation when the class has none of its own: class_replaceMethod then returns NULL) */
+	SEL sc = sel_registerName("copyWithZone:"), sr = sel_registerName("reset");
+	IMP ic = class_getInstanceMethod(k, sc) ? class_getMethodImplementation(k, sc) : NULL;
+	IMP ir = class_getInstanceMethod(k, sr) ? class_getMethodImplementation(k, sr) : NULL;
+	if (ic)
+		gFCCopy = class_replaceMethod(k, sc, (IMP)fcCopy, "@@:^v") ?: ic;
+	if (ir)
+		gFCReset = class_replaceMethod(k, sr, (IMP)fcReset, "v@:") ?: ir;
+	if (!gFCCopy || !gFCReset)
+		op2_log(@"G function constant hooks: copy %d reset %d", gFCCopy != NULL, gFCReset != NULL);
 	if (!gFCSetIndex || !gFCSetRange || !gFCSetName)
 		op2_log(@"G function constant hooks: index %d range %d name %d", gFCSetIndex != NULL,
 		        gFCSetRange != NULL, gFCSetName != NULL);
@@ -2326,7 +2809,16 @@ libraryNewFunctionConstants(id self, SEL _cmd, NSString *name, id constants, __u
 		memcpy(f->fc, d.bytes, n * sizeof(struct op2mtl_constant));
 		f->nfc = (unsigned)n;
 	}
-	op2_log(@"newFunction %@ constants %s (%u kept)", name, constants ? "yes" : "no", f ? f->nfc : 0);
+	/* (the values themselves, short: index=value, or n:value for one set by name) */
+	char vals[96] = "";
+	for (unsigned i = 0; f && i < f->nfc && strlen(vals) < sizeof vals - 24; i++) {
+		size_t l = strlen(vals);
+		if (f->fc[i].index == OP2MTL_FC_BY_NAME)
+			snprintf(vals + l, sizeof vals - l, " n:%llx", (unsigned long long)f->fc[i].bits);
+		else
+			snprintf(vals + l, sizeof vals - l, " %u=%llx", f->fc[i].index, (unsigned long long)f->fc[i].bits);
+	}
+	op2_log(@"newFunction %@ constants %s (%u kept)%s", name, constants ? "yes" : "no", f ? f->nfc : 0, vals);
 	return fn;
 }
 
@@ -2413,7 +2905,15 @@ static unsigned long
 functionType(id self, __unused SEL _cmd)
 {
 	struct op2_function *f = functionOf(self);
-	return f != NULL ? f->f.type : 0;
+	/* the file's numbers are not MTLFunctionType's (2026-12-17: they were handed out as they are) */
+	switch (f != NULL ? f->f.type : OP2_METALLIB_NO_TYPE) {
+	case OP2_METALLIB_VERTEX:       return 1;       /* MTLFunctionTypeVertex */
+	case OP2_METALLIB_FRAGMENT:     return 2;       /* MTLFunctionTypeFragment */
+	case OP2_METALLIB_KERNEL:       return 3;       /* MTLFunctionTypeKernel */
+	case OP2_METALLIB_VISIBLE:      return 5;       /* MTLFunctionTypeVisible */
+	case OP2_METALLIB_INTERSECTION: return 6;       /* MTLFunctionTypeIntersection */
+	default:                        return 0;
+	}
 }
 
 OP2_RETURNS_RETAINED static id
@@ -2473,7 +2973,8 @@ libraryMake(NSData *data, NSString *label, NSError **error)
 OP2_RETURNS_RETAINED static id
 deviceNewLibraryURL(id self, __unused SEL _cmd, NSURL *url, NSError **error)
 {
-	gDeviceInstance = self;
+	if (gDeviceInstance == nil)
+		gDeviceInstance = self;
 	NSData *data = [NSData dataWithContentsOfURL:url options:0 error:error];
 	if (data == nil) {
 		return nil;
@@ -2490,7 +2991,8 @@ deviceNewLibraryFile(id self, SEL _cmd, NSString *path, NSError **error)
 OP2_RETURNS_RETAINED static id
 deviceNewLibraryData(id self, __unused SEL _cmd, NSData *data, NSError **error)
 {
-	gDeviceInstance = self;
+	if (gDeviceInstance == nil)
+		gDeviceInstance = self;
 	return libraryMake(data, @"data", error);
 }
 
@@ -2989,6 +3491,14 @@ struct op2_encoder {
 	op2mtl_texture *zsView;   /* the depth/stencil attachment's, likewise */
 	id depthState;            /* kept until the pass ends (Metal's encoder keeps it: the app may let go of it) */
 	struct op2mtl_raster raster;   /* culling, winding, clip mode, bias as last set */
+	id resolveFrom[OP2MTL_MAX_COLOR], resolveTo[OP2MTL_MAX_COLOR];   /* copied when the pass ends */
+	NSUInteger resolveLevel[OP2MTL_MAX_COLOR], resolveSlice[OP2MTL_MAX_COLOR];
+	/* visibility results (2026-12-18): the pass's buffer, the query open now, and the ended ones, written at the end */
+	id visBuf;
+	void *visQ;
+	NSUInteger visOff, visMode;
+	unsigned visN;
+	struct { void *q; NSUInteger off, mode; } vis[64];
 };
 
 /* one whole frame logged, draw by draw (round fable-22: icons and dock missing under metal=2): the first commit
@@ -3006,11 +3516,110 @@ static struct {
 	double waitMs, maxMs;
 } gStat;
 
+static struct op2_encoder *encOf(id self);
+
+/* occlusion queries in op2mtl (op2mtl_occlusion_*): NULL where this op2mtl has none */
+static struct {
+	void *(*begin)(op2mtl_device *);
+	void (*end)(op2mtl_device *, void *);
+	bool (*result)(op2mtl_device *, void *, uint64_t *);
+} OC;
+
+static BOOL
+occlusionLookup(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		if (gMtlHandle) {
+			OC.begin = dlsym(gMtlHandle, "op2mtl_occlusion_begin");
+			OC.end = dlsym(gMtlHandle, "op2mtl_occlusion_end");
+			OC.result = dlsym(gMtlHandle, "op2mtl_occlusion_result");
+		}
+	});
+	return OC.begin && OC.end && OC.result;
+}
+
+/* the open query, ended and put with the others (inside the pass) */
+static void
+visEnd(struct op2_encoder *e)
+{
+	if (!e->visQ)
+		return;
+	OC.end(gMtl, e->visQ);
+	if (e->visN < sizeof e->vis / sizeof e->vis[0]) {
+		e->vis[e->visN].q = e->visQ;
+		e->vis[e->visN].off = e->visOff;
+		e->vis[e->visN].mode = e->visMode;
+		e->visN++;
+	} else {
+		uint64_t ignore;
+		OC.result(gMtl, e->visQ, &ignore);   /* (freed: more than 64 in one pass are not counted) */
+	}
+	e->visQ = NULL;
+}
+
+/* after the pass: every offset a query used gets its total (Counting: samples; Boolean: 1 if any) */
+static void
+visWrite(struct op2_encoder *e)
+{
+	if (!e->visN)
+		return;
+	id<MTLBuffer> vb = e->visBuf;
+	uint8_t *base = [vb respondsToSelector:@selector(contents)] ? (uint8_t *)vb.contents : NULL;
+	NSUInteger len = [vb respondsToSelector:@selector(length)] ? vb.length : 0;
+	uint64_t total[64];
+	for (unsigned i = 0; i < e->visN; i++) {
+		uint64_t n = 0;
+		OC.result(gMtl, e->vis[i].q, &n);
+		total[i] = n;
+	}
+	for (unsigned i = 0; i < e->visN; i++) {   /* the first query of each offset sums the offset's, in order */
+		BOOL first = YES;
+		for (unsigned j = 0; j < i; j++)
+			first = first && e->vis[j].off != e->vis[i].off;
+		if (!first)
+			continue;
+		uint64_t sum = 0;
+		BOOL boolean = NO;
+		for (unsigned j = i; j < e->visN; j++)
+			if (e->vis[j].off == e->vis[i].off) {
+				sum += total[j];
+				boolean = boolean || e->vis[j].mode == MTLVisibilityResultModeBoolean;
+			}
+		if (boolean)
+			sum = sum != 0;
+		if (base && e->vis[i].off + 8 <= len)
+			memcpy(base + e->vis[i].off, &sum, 8);
+	}
+	static unsigned said;
+	if (said++ < 4)
+		op2_log(@"G visibility: %u queries in a pass, written to %u-byte buffer", e->visN, (unsigned)len);
+	e->visN = 0;
+}
+
+static void
+encSetVisibility(id self, __unused SEL _cmd, NSUInteger mode, NSUInteger offset)
+{
+	struct op2_encoder *e = encOf(self);
+	if (!e || !e->gpu || !occlusionLookup())
+		return;
+	visEnd(e);
+	if (mode == MTLVisibilityResultModeDisabled || !e->visBuf)
+		return;
+	e->visQ = OC.begin(gMtl);
+	e->visOff = offset;
+	e->visMode = mode;
+}
+
 static void
 encoderClose(struct op2_encoder *e)
 {
 	if (e && e->gpu) {
+		if (e->visQ)
+			visEnd(e);
 		M.pass_end(gMtl);
+		if (e->visN)
+			visWrite(e);   /* waits for the GPU: only passes that asked for visibility results */
 		busyEnd();
 		e->gpu = NO;
 		pthread_mutex_unlock(&gPassLock);
@@ -3032,7 +3641,11 @@ encoderClose(struct op2_encoder *e)
 static void
 encoderFree(void *state)
 {
-	encoderClose((struct op2_encoder *)state);   /* an encoder dropped without endEncoding must not hold the lock */
+	struct op2_encoder *e = state;
+	encoderClose(e);   /* an encoder dropped without endEncoding must not hold the lock */
+	for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++)
+		e->resolveFrom[i] = e->resolveTo[i] = nil;
+	e->visBuf = nil;
 	free(state);
 }
 
@@ -3105,6 +3718,7 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 	*slot = e;
 	if (!gMtl || !rpd)
 		return enc;
+	e->visBuf = rpd.visibilityResultBuffer;
 
 	struct op2mtl_pass_attachment att[OP2MTL_MAX_COLOR];
 	memset(att, 0, sizeof att);
@@ -3120,10 +3734,27 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 			return enc;
 		}
 		MTLClearColor cc = a.clearColor;
+		NSUInteger lv = a.level, sl = a.slice;
+		/* 2026-12-17: multisampling is drawn with one sample (edges stay jagged; before, such a pass drew nothing).
+		 * A resolve-only pass draws straight into the resolve texture, the others copy into it at the end. */
+		struct op2_texture *rs = a.resolveTexture ? textureOf(a.resolveTexture) : NULL;
+		if (rs && rs->gpu && (a.storeAction == MTLStoreActionMultisampleResolve ||
+		                      a.storeAction == MTLStoreActionStoreAndMultisampleResolve)) {
+			if (a.storeAction == MTLStoreActionMultisampleResolve && a.loadAction != MTLLoadActionLoad) {
+				tex = a.resolveTexture;
+				t = rs;
+				lv = a.resolveLevel;
+				sl = a.resolveSlice;
+			} else {
+				e->resolveFrom[i] = tex;
+				e->resolveTo[i] = a.resolveTexture;
+				e->resolveLevel[i] = a.resolveLevel;
+				e->resolveSlice[i] = a.resolveSlice;
+			}
+		}
 		/* 2026-12-09: a pass into a mip level or a cube face / array slice draws into a one-level, one-layer view
 		 * (it drew into level 0, slice 0 whatever the attachment said: SystemCheck metal.view.range) */
 		op2mtl_texture *target = t->gpu;
-		NSUInteger lv = a.level, sl = a.slice;
 		if (lv || sl) {
 			blitLookup();
 			e->levelView[i] = BL.view_layers ? BL.view_layers(t->gpu, 0, (uint32_t)lv, 1, (uint32_t)sl, 1, 0) : NULL;
@@ -3174,21 +3805,9 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 	BOOL depth = passDepth(e, rpd, &zs);
 	if (!any && !depth)
 		return enc;
-	/* 2026-11-17: never wait forever. One global op2mtl context means one pass at a time; WebKit's
-	 * WebContent started a pass on one thread and, mid-pass, dispatch_sync'ed to a queue that wanted
-	 * its own pass: deadlock, white page. After 100 ms this pass is dropped instead (draws skipped). */
-	{
-		int tries = 0;
-		while (pthread_mutex_trylock(&gPassLock) != 0) {
-			if (++tries > 100) {
-				static unsigned sSkipLogged;
-				if (sSkipLogged++ < 5)
-					op2_log(@"G pass skipped: another thread held the GPU pass lock for 100 ms");
-				gStat.skipped++;
-				return enc;
-			}
-			usleep(1000);
-		}
+	if (!passLock("pass")) {
+		gStat.skipped++;
+		return enc;
 	}
 	{
 		static unsigned sEncN;
@@ -3207,6 +3826,11 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 		op2_log(@"G pass: %s", M.last_error());
 		pthread_mutex_unlock(&gPassLock);
 		return enc;
+	}
+	for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++)   /* under the pass lock: no commit can come between this and the draws */
+	{
+		surfaceWritten(rpd.colorAttachments[i].texture);
+		surfaceWritten(rpd.colorAttachments[i].resolveTexture);
 	}
 	M.set_pipeline(gMtl, NULL);   /* nothing carries over from another pass */
 	memset(gTraceTex, 0, sizeof gTraceTex);   /* never a texture from another pass (it may be freed by now) */
@@ -3232,11 +3856,20 @@ renderEndEncoding(id self, SEL _cmd)
 	op2mtl_texture *rb = ee && ee->gpu ? ee->att0 : NULL;
 	unsigned rbw = ee ? ee->att0w : 0, rbh = ee ? ee->att0h : 0, rbn = ee ? ee->passNo : 0;
 	unsigned rbd = ee ? gStat.draws - ee->drawsAtBegin : 0;
+	BOOL drew = ee && ee->gpu;
 	encoderClose(ee);
+	for (unsigned i = 0; ee && i < OP2MTL_MAX_COLOR; i++) {
+		struct op2_texture *f = ee->resolveFrom[i] ? textureOf(ee->resolveFrom[i]) : NULL;
+		if (drew && f)
+			blitCopyTexture(nil, NULL, ee->resolveFrom[i], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(f->width, f->height, 1),
+			                ee->resolveTo[i], ee->resolveSlice[i], ee->resolveLevel[i], MTLOriginMake(0, 0, 0));
+		ee->resolveFrom[i] = ee->resolveTo[i] = nil;
+	}
 	if (rb && rbw && rbh) {
 		uint32_t px[4] = { 0, 0, 0, 0 };
 		unsigned xs[4] = { 0, rbw / 2, rbw / 4, rbw - 1 }, ys[4] = { 0, rbh / 2, rbh / 4, rbh - 1 };
 		bool ok = true;
+		gpuDrain();
 		for (unsigned k = 0; k < 4; k++)
 			ok = M.texture_read(rb, 0, xs[k], ys[k], 1, 1, &px[k], 4) && ok;
 		op2_trace("R pass %u (%ux%u, %u draws): %s %08x %08x %08x %08x", rbn, rbw, rbh, rbd, ok ? "read" : "FAILED",
@@ -3486,6 +4119,7 @@ textureUploadYUV(struct op2_texture *t)
 	 * new (a tear); keep the previous picture and convert again at the next bind */
 	if (IOSurfaceGetSeed(s) != seed)
 		return;
+	gpuDrain();
 	M.texture_replace(t->gpu, 0, 0, 0, w, h, t->yuvBuf, (size_t)w * 4);
 	t->yuvSeed = seed;
 }
@@ -3674,9 +4308,247 @@ encDraw1(id self, SEL _cmd, NSUInteger prim, NSUInteger start, NSUInteger count)
 	encDraw(self, _cmd, prim, start, count, 1);
 }
 
-/* after a commit, under gPassLock: see the frame capture comment */
+/*
+ * 2026-12-17: the encoder calls SystemCheck's census found missing. A missing call was dropped with one `unimpl` line:
+ * Maps binds its buffers with setVertexBuffers:offsets:withRange: and drew with none, and an engine's
+ * drawIndexedPrimitives:...baseVertex:baseInstance: drew nothing. Indirect arguments are read back on the CPU (the GPU
+ * work that writes them is waited for), then drawn as usual.
+ */
+static struct {
+	bool (*draw_base)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+	bool (*draw_indexed_base)(op2mtl_device *, uint32_t, uint32_t, uint32_t, op2mtl_buffer *, size_t, uint32_t, int32_t,
+	                          uint32_t);
+	void (*set_blend_color)(op2mtl_device *, const float[4]);
+	bool (*buffer_read)(op2mtl_device *, op2mtl_buffer *, size_t, size_t, void *);
+} EX;
+
 static void
-captureMaybe(unsigned commit)
+extraLookup(void)
+{
+	static int looked;
+	if (looked || !gMtlHandle)
+		return;
+	looked = 1;
+	EX.draw_base = dlsym(gMtlHandle, "op2mtl_draw_base");
+	EX.draw_indexed_base = dlsym(gMtlHandle, "op2mtl_draw_indexed_base");
+	EX.set_blend_color = dlsym(gMtlHandle, "op2mtl_set_blend_color");
+	EX.buffer_read = dlsym(gMtlHandle, "op2mtl_buffer_read");
+}
+
+static BOOL
+indirectArgs(id buffer, NSUInteger offset, uint32_t *out, size_t n)
+{
+	struct op2_buffer *b = buffer ? bufferOf(buffer) : NULL;
+	extraLookup();
+	if (!b || offset + n > b->length)
+		return NO;
+	if (b->gpu && EX.buffer_read)
+		return EX.buffer_read(gMtl, b->gpu, offset, n, out);
+	if (!b->bytes)
+		return NO;
+	memcpy(out, (const uint8_t *)b->bytes + offset, n);
+	return YES;
+}
+
+static void
+encSetVertexBuffers(id self, __unused SEL _cmd, const id __unsafe_unretained *buffers, const NSUInteger *offsets,
+                    NSRange range)
+{
+	struct op2_encoder *e = encOf(self);
+	for (NSUInteger i = 0; e && buffers && i < range.length; i++)
+		encBind(e, 0, buffers[i], offsets ? offsets[i] : 0, range.location + i);
+}
+
+static void
+encSetFragmentBuffers(id self, __unused SEL _cmd, const id __unsafe_unretained *buffers, const NSUInteger *offsets,
+                      NSRange range)
+{
+	struct op2_encoder *e = encOf(self);
+	for (NSUInteger i = 0; e && buffers && i < range.length; i++)
+		encBind(e, 1, buffers[i], offsets ? offsets[i] : 0, range.location + i);
+}
+
+static void
+encSetVertexTextures(id self, __unused SEL _cmd, const id __unsafe_unretained *textures, NSRange range)
+{
+	for (NSUInteger i = 0; textures && i < range.length; i++)
+		encSetTexture(self, 0, textures[i], range.location + i);
+}
+
+static void
+encSetFragmentTextures(id self, __unused SEL _cmd, const id __unsafe_unretained *textures, NSRange range)
+{
+	for (NSUInteger i = 0; textures && i < range.length; i++)
+		encSetTexture(self, 1, textures[i], range.location + i);
+}
+
+static void
+encSetVertexSamplers(id self, SEL _cmd, const id __unsafe_unretained *samplers, NSRange range)
+{
+	for (NSUInteger i = 0; samplers && i < range.length; i++)
+		encSetVertexSampler(self, _cmd, samplers[i], range.location + i);
+}
+
+static void
+encSetFragmentSamplers(id self, SEL _cmd, const id __unsafe_unretained *samplers, NSRange range)
+{
+	for (NSUInteger i = 0; samplers && i < range.length; i++)
+		encSetFragmentSampler(self, _cmd, samplers[i], range.location + i);
+}
+
+/* the binding's own level-of-detail range (2026-12-18, SystemCheck metal.lod.clamp): op2mtl_sampler_lod gives the
+ * sampler with [lo, hi] in place of its descriptor's; an op2mtl without it binds the sampler's own range, as before */
+static op2mtl_sampler *
+samplerWithLod(id sampler, float lo, float hi)
+{
+	static op2mtl_sampler *(*lod)(op2mtl_sampler *, float, float);
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		if (gMtlHandle)
+			lod = dlsym(gMtlHandle, "op2mtl_sampler_lod");
+	});
+	op2mtl_sampler *s = samplerOf(sampler);
+	return s && lod ? lod(s, lo, hi) : s;
+}
+
+static void
+encSetVertexSamplerLod(id self, __unused SEL _cmd, id sampler, float lo, float hi, NSUInteger index)
+{
+	if (encOf(self))
+		M.set_sampler(gMtl, 0, (unsigned)index, samplerWithLod(sampler, lo, hi));
+}
+
+static void
+encSetFragmentSamplerLod(id self, __unused SEL _cmd, id sampler, float lo, float hi, NSUInteger index)
+{
+	if (encOf(self))
+		M.set_sampler(gMtl, 1, (unsigned)index, samplerWithLod(sampler, lo, hi));
+}
+
+/* one viewport and one scissor rectangle: the first, which is what a vertex function without viewport index uses */
+static void
+encSetViewports(id self, SEL _cmd, const MTLViewport *v, NSUInteger count)
+{
+	if (v && count)
+		encSetViewport(self, _cmd, v[0]);
+}
+
+static void
+encSetScissors(id self, SEL _cmd, const MTLScissorRect *r, NSUInteger count)
+{
+	if (r && count)
+		encSetScissor(self, _cmd, r[0]);
+}
+
+static void
+encSetBlendColor(id self, __unused SEL _cmd, float r, float g, float b, float a)
+{
+	extraLookup();
+	if (encOf(self) && EX.set_blend_color)
+		EX.set_blend_color(gMtl, (const float[4]){ r, g, b, a });
+}
+
+static void
+encDrawBase(id self, SEL _cmd, NSUInteger prim, NSUInteger start, NSUInteger count, NSUInteger instances,
+            NSUInteger baseInstance)
+{
+	struct op2_encoder *e = encOf(self);
+	extraLookup();
+	if (!count || !instances)
+		return;
+	if (!e || !e->drawable || !baseInstance || !EX.draw_base) {
+		encDraw(self, _cmd, prim, start, count, instances);
+		return;
+	}
+	drawDone(EX.draw_base(gMtl, (uint32_t)prim, (uint32_t)start, (uint32_t)count, (uint32_t)instances,
+	                      (uint32_t)baseInstance));
+}
+
+static void
+encDrawIndexedBase(id self, SEL _cmd, NSUInteger prim, NSUInteger count, NSUInteger itype, id ibuf, NSUInteger ioff,
+                   NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance)
+{
+	struct op2_encoder *e = encOf(self);
+	struct op2_buffer *ib = ibuf ? bufferOf(ibuf) : NULL;
+	extraLookup();
+	if (!count || !instances)
+		return;
+	if (!e || !e->drawable || !ib || !ib->gpu || (!baseVertex && !baseInstance) || !EX.draw_indexed_base) {
+		encDrawIndexed(self, _cmd, prim, count, itype, ibuf, ioff, instances);
+		return;
+	}
+	drawDone(EX.draw_indexed_base(gMtl, (uint32_t)prim, (uint32_t)count, (uint32_t)itype, ib->gpu, ioff,
+	                              (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance));
+}
+
+static void
+encDrawIndirect(id self, SEL _cmd, NSUInteger prim, id buffer, NSUInteger offset)
+{
+	uint32_t a[4];   /* MTLDrawPrimitivesIndirectArguments: vertex count, instances, first vertex, first instance */
+	if (encOf(self) && indirectArgs(buffer, offset, a, sizeof a))
+		encDrawBase(self, _cmd, prim, a[2], a[0], a[1], a[3]);
+}
+
+static void
+encDrawIndexedIndirect(id self, SEL _cmd, NSUInteger prim, NSUInteger itype, id ibuf, NSUInteger ioff, id buffer,
+                       NSUInteger offset)
+{
+	uint32_t a[5];   /* ...Indexed...: index count, instances, first index, base vertex (signed), first instance */
+	if (encOf(self) && indirectArgs(buffer, offset, a, sizeof a))
+		encDrawIndexedBase(self, _cmd, prim, a[0], itype, ibuf, ioff + (NSUInteger)a[2] * (itype ? 4 : 2), a[1],
+		                   (int32_t)a[3], a[4]);
+}
+
+static void encNothingV(__unused id self, __unused SEL _cmd) { }
+static void encNothing1(__unused id self, __unused SEL _cmd, __unused NSUInteger a) { }
+static void encNothing2(__unused id self, __unused SEL _cmd, __unused NSUInteger a, __unused NSUInteger b) { }
+static void encNothing3(__unused id self, __unused SEL _cmd, __unused NSUInteger a, __unused NSUInteger b,
+                        __unused NSUInteger c) { }
+static void encNothing4(__unused id self, __unused SEL _cmd, __unused NSUInteger a, __unused NSUInteger b,
+                        __unused NSUInteger c, __unused NSUInteger d) { }
+
+static void
+addEncoderExtras(Class E)
+{
+	static const struct { const char *sel; IMP imp; const char *types; } x[] = {
+		{ "setVertexBuffers:offsets:withRange:", (IMP)encSetVertexBuffers, "v@:r^@r^Q{_NSRange=QQ}" },
+		{ "setFragmentBuffers:offsets:withRange:", (IMP)encSetFragmentBuffers, "v@:r^@r^Q{_NSRange=QQ}" },
+		{ "setVertexTextures:withRange:", (IMP)encSetVertexTextures, "v@:r^@{_NSRange=QQ}" },
+		{ "setFragmentTextures:withRange:", (IMP)encSetFragmentTextures, "v@:r^@{_NSRange=QQ}" },
+		{ "setVertexSamplerStates:withRange:", (IMP)encSetVertexSamplers, "v@:r^@{_NSRange=QQ}" },
+		{ "setFragmentSamplerStates:withRange:", (IMP)encSetFragmentSamplers, "v@:r^@{_NSRange=QQ}" },
+		{ "setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:", (IMP)encSetVertexSamplerLod, "v@:@ffQ" },
+		{ "setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:", (IMP)encSetFragmentSamplerLod, "v@:@ffQ" },
+		{ "setViewports:count:", (IMP)encSetViewports, "v@:r^{?=dddddd}Q" },
+		{ "setScissorRects:count:", (IMP)encSetScissors, "v@:r^{?=QQQQ}Q" },
+		{ "setBlendColorRed:green:blue:alpha:", (IMP)encSetBlendColor, "v@:ffff" },
+		{ "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", (IMP)encDrawBase, "v@:QQQQQ" },
+		{ "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+		  (IMP)encDrawIndexedBase, "v@:QQQ@QQqQ" },
+		{ "drawPrimitives:indirectBuffer:indirectBufferOffset:", (IMP)encDrawIndirect, "v@:Q@Q" },
+		{ "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
+		  (IMP)encDrawIndexedIndirect, "v@:QQ@Q@Q" },
+		/* resources are always resident and every job runs in order: nothing to do */
+		{ "useResource:usage:", (IMP)encNothing2, "v@:@Q" },
+		{ "useResource:usage:stages:", (IMP)encNothing3, "v@:@QQ" },
+		{ "useResources:count:usage:", (IMP)encNothing3, "v@:r^@QQ" },
+		{ "useResources:count:usage:stages:", (IMP)encNothing4, "v@:r^@QQQ" },
+		{ "useHeap:", (IMP)encNothing1, "v@:@" },
+		{ "useHeap:stages:", (IMP)encNothing2, "v@:@Q" },
+		{ "updateFence:afterStages:", (IMP)encNothing2, "v@:@Q" },
+		{ "waitForFence:beforeStages:", (IMP)encNothing2, "v@:@Q" },
+		{ "setColorStoreAction:atIndex:", (IMP)encNothing2, "v@:QQ" },
+		{ "setDepthStoreAction:", (IMP)encNothing1, "v@:Q" },
+		{ "setStencilStoreAction:", (IMP)encNothing1, "v@:Q" },
+		{ "textureBarrier", (IMP)encNothingV, "v@:" },
+	};
+	for (unsigned i = 0; i < sizeof x / sizeof x[0]; i++)
+		class_addMethod(E, sel_registerName(x[i].sel), x[i].imp, x[i].types);
+}
+
+/* after a commit, under gPassLock: see the frame capture comment */
+static BOOL
+captureOn(void)
 {
 	/*
 	 * Off unless /private/var/tmp/op2capture exists when the process first draws (2026-12-14): the read-back and the
@@ -3686,7 +4558,13 @@ captureMaybe(unsigned commit)
 	static int on = -1;
 	if (on < 0)
 		on = access("/private/var/tmp/op2capture", F_OK) == 0;
-	if (!on)
+	return on;
+}
+
+static void
+captureMaybe(unsigned commit)
+{
+	if (!captureOn())
 		return;
 	if (gCapLast && msSince(gCapLast) < 40000)
 		return;
@@ -3742,18 +4620,154 @@ captureMaybe(unsigned commit)
 }
 
 /*
- * A command buffer with GPU work: flush, then wait for the GPU before the buffer reports completed (its
- * handlers run after this, and CA reuses the surfaces and buffers they release). Synchronous on purpose for
- * the first milestone; the wait time is what the stats line reports.
+ * RUNNING AHEAD (2026-12-17). Every commit used to wait for the GPU, so a game's frame cost its CPU time plus its GPU time
+ * (6 to 10 ms of 16.7). Now a command buffer that presents a drawable is not waited for: the app goes on with its next
+ * frame, and the completion queue waits, presents the drawable and runs the handlers, in commit order.
+ * What keeps that safe:
+ *  - nothing tells backboardd when the GPU is done with a surface, so a drawable is presented only after its fence;
+ *  - a commit waits as before when it presents nothing, or when anything encoded since the last commit wrote another
+ *    surface than the one presented (mayRunAhead): nobody is told when that one is ready;
+ *  - one frame ahead (op2nowait=2: two): a commit first waits for the frame before it, so two frames' work is
+ *    never queued at once, and backboardd's jobs wait for at most one;
+ *  - whatever the CPU does to a texture or buffer through op2mtl (uploads, read-back, blits) first waits for all the
+ *    work committed (gpuDrain), as it found things before. What an app writes into `contents` itself is its own to pace
+ *    with completion handlers, as Metal says;
+ *  - a freed texture or buffer the GPU still uses: freedreno reuses its memory only once the fence passed, and the
+ *    kernel waits for the fence before it unmaps one (OP2GPUUserClient::releaseBuffer).
+ * Off (every commit waits): boot-arg op2nowait=0, OP2METAL_WAIT=1 in the environment, or a file /usr/local/lib/op2metal.wait
+ * when the process starts. Never on in backboardd and SpringBoard.
+ */
+static pthread_mutex_t gAheadLock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t gAheadFence[2];              /* the last two frames not waited for, the newest first; 0: none */
+static _Atomic uint64_t gAheadLast, gAheadDone;   /* the newest fence of that kind, and the newest known to have passed */
+static void *gWritten[4];                    /* surfaces (IOSurfaceRef, compared only) written since the last commit */
+static unsigned gWrittenN;                   /* 5: more than fit */
+static unsigned gAheadN;                     /* under gAheadLock: frames that ran ahead, and their time from commit to done */
+static double gAheadMs;
+
+static void
+aheadPassed(uint64_t fence)
+{
+	uint64_t was = atomic_load(&gAheadDone);
+	while (was < fence && !atomic_compare_exchange_weak(&gAheadDone, &was, fence))
+		;
+}
+
+/* until the GPU has done everything that was committed without waiting; costs nothing when there is nothing */
+static void
+gpuDrain(void)
+{
+	uint64_t f = atomic_load(&gAheadLast);
+	if (!f || f <= atomic_load(&gAheadDone))
+		return;
+	M.wait(gMtl, f, 2000000000ull);
+	aheadPassed(f);   /* after 2 s too: the kernel restarted the GPU and dropped its work, or is about to */
+}
+
+/* the surface a texture (or a view of one) is made of; NULL for ordinary textures */
+static void *
+surfaceOf(id texture)
+{
+	for (int depth = 0; texture && depth < 8; depth++) {
+		struct op2_texture *t = textureOf(texture);
+		if (!t)
+			return NULL;
+		if (t->iosurface)
+			return t->iosurface;
+		texture = t->parent;
+	}
+	return NULL;
+}
+
+/* for every texture the GPU writes: under the pass lock, or after a blit (if a commit comes in between, the surface is
+ * counted once too often, which only makes a commit wait) */
+static void
+surfaceWritten(id texture)
+{
+	void *s = gNoWait ? surfaceOf(texture) : NULL;
+	if (!s)
+		return;
+	pthread_mutex_lock(&gAheadLock);
+	unsigned i = 0;
+	while (i < gWrittenN && i < 4 && gWritten[i] != s)
+		i++;
+	if (i == gWrittenN) {
+		if (i < 4)
+			gWritten[i] = s;
+		gWrittenN = i + 1;
+	}
+	pthread_mutex_unlock(&gAheadLock);
+}
+
+/* may this commit leave the GPU to it? The only surface written since the last commit is the one `drawable` presents. */
+static BOOL
+mayRunAhead(id drawable)
+{
+	if (!drawable || captureOn() || ![drawable respondsToSelector:@selector(texture)] ||
+	    ![drawable respondsToSelector:@selector(present)])
+		return NO;
+	pthread_mutex_lock(&gAheadLock);
+	void *s = gWrittenN == 1 ? gWritten[0] : NULL;
+	pthread_mutex_unlock(&gAheadLock);
+	if (!s || surfaceOf([(id<CAMetalDrawable>)drawable texture]) != s)
+		return NO;
+	/* presented with the caller's CoreAnimation transaction: on its thread, before commit returns, as before */
+	if ([drawable respondsToSelector:@selector(layer)]) {
+		id layer = [(id<CAMetalDrawable>)drawable layer];
+		if ([layer respondsToSelector:@selector(presentsWithTransaction)] && [(CAMetalLayer *)layer presentsWithTransaction])
+			return NO;
+	}
+	return YES;
+}
+
+/* on the completion queue: wait for a frame that ran ahead */
+static void
+gpuFinished(uint64_t fence, uint64_t since)
+{
+	BOOL done = M.wait(gMtl, fence, 2000000000ull);
+	aheadPassed(fence);
+	pthread_mutex_lock(&gAheadLock);
+	gAheadN++;
+	gAheadMs += msSince(since);
+	pthread_mutex_unlock(&gAheadLock);
+	if (!done)
+		op2_trace("G command buffer: the GPU did not finish in 2 s (fence %llu, not waited for at commit)", fence);
+}
+
+/*
+ * A command buffer with GPU work: flush it to the GPU, and with `wait` stay until the GPU is done (its handlers run after
+ * this, and the caller may read or reuse everything). Without: see above. The stats line reports the time spent in here.
  */
 static void
-gpuCommit(void)
+gpuCommit(BOOL wait, uint64_t *fenceOut)
 {
-	pthread_mutex_lock(&gPassLock);
 	uint64_t t0 = mach_absolute_time();
-	busyBegin("commit + wait");
+	if (!wait) {
+		/* one frame ahead, not more. Before the pass lock: another thread may encode meanwhile. */
+		pthread_mutex_lock(&gAheadLock);
+		uint64_t before = gAheadFence[gNoWait >= 2 ? 1 : 0];
+		pthread_mutex_unlock(&gAheadLock);
+		if (before > atomic_load(&gAheadDone)) {
+			M.wait(gMtl, before, 2000000000ull);
+			aheadPassed(before);
+		}
+	}
+	pthread_mutex_lock(&gPassLock);
+	busyBegin(wait ? "commit + wait" : "commit");
 	uint64_t fence = M.commit(gMtl);
-	BOOL done = M.wait(gMtl, fence, 2000000000ull);
+	pthread_mutex_lock(&gAheadLock);
+	gWrittenN = 0;
+	if (!wait && fence) {
+		gAheadFence[1] = gAheadFence[0];
+		gAheadFence[0] = fence;
+		atomic_store(&gAheadLast, fence);
+	}
+	pthread_mutex_unlock(&gAheadLock);
+	if (fenceOut)
+		*fenceOut = fence;
+	BOOL done = wait ? M.wait(gMtl, fence, 2000000000ull) : NO;
+	if (wait)
+		aheadPassed(fence);   /* one ring: everything before it is done as well */
 	busyEnd();
 	double ms = msSince(t0);
 	gStat.commits++;
@@ -3762,14 +4776,18 @@ gpuCommit(void)
 	gStat.waitMs += ms;
 	if (ms > gStat.maxMs)
 		gStat.maxMs = ms;
-	if (!done)
+	if (wait && !done)
 		op2_log(@"G command buffer: the GPU did not finish in 2 s (fence %llu)", fence);
 	if (gStat.commits == 1 || (gStat.commits % 300 == 0 && gStat.reports < 40)) {
 		gStat.reports++;
 		char line[128];
-		snprintf(line, sizeof line, "M %s: S %u commits, %u draws (%u failed, %u skipped), GPU %.1f ms avg %.1f max",
-		         getprogname(), gStat.commits, gStat.draws, gStat.failed, gStat.skipped,
-		         gStat.waitMs / gStat.commits, gStat.maxMs);
+		int k = snprintf(line, sizeof line, "M %s: S %u commits, %u draws (%u failed, %u skipped), GPU %.1f ms avg %.1f max",
+		                 getprogname(), gStat.commits, gStat.draws, gStat.failed, gStat.skipped,
+		                 gStat.waitMs / gStat.commits, gStat.maxMs);
+		pthread_mutex_lock(&gAheadLock);
+		if (gAheadN && k > 0 && (size_t)k < sizeof line)   /* "GPU" above is then the time commit took; this is the GPU's */
+			snprintf(line + k, sizeof line - (size_t)k, "; %u ahead %.1f", gAheadN, gAheadMs / gAheadN);
+		pthread_mutex_unlock(&gAheadLock);
 		kernelLog(line);
 		gStat.maxMs = 0;
 	}
@@ -3889,7 +4907,10 @@ deviceSupportsFamily(__unused id self, __unused SEL _cmd, NSUInteger family)
 static unsigned long long
 deviceIOSurfaceAlignment(__unused id self, __unused SEL _cmd)
 {
-	return 64ULL;
+	/* 64 until 2026-12-17. QuartzCore (WindowServer::IOSurface::check_alignment) drops a surface whose rows are not a
+	 * multiple of this. SpringBoard's App Library background is UIKit's createIOSurfaceWithContextIds: 1080 x 4 = 4320
+	 * bytes a row, a multiple of 32 only, so nothing was drawn into it (black). op2mtl takes 32 (odd_row). */
+	return 32ULL;
 }
 
 static NSUInteger
@@ -3951,6 +4972,9 @@ static struct {
 	unsigned (*kernel_max_threads)(op2mtl_kernel *);
 	unsigned (*kernel_static_threadgroup_bytes)(op2mtl_kernel *);
 	bool (*dispatch)(op2mtl_device *, op2mtl_kernel *, const uint32_t[3], const uint32_t[3]);
+	/* (optional: an older op2mtl.dylib has none, and its kernels then get no threadgroup lengths) */
+	bool (*dispatch_tg)(op2mtl_device *, op2mtl_kernel *, const uint32_t[3], const uint32_t[3], const uint32_t *,
+	                    unsigned);
 } K;
 static BOOL gHaveCompute;
 static Class gComputePipelineClass;
@@ -3968,6 +4992,7 @@ computeLookup(void)
 		K.kernel_max_threads = dlsym(gMtlHandle, "op2mtl_kernel_max_threads");
 		K.kernel_static_threadgroup_bytes = dlsym(gMtlHandle, "op2mtl_kernel_static_threadgroup_bytes");
 		K.dispatch = dlsym(gMtlHandle, "op2mtl_dispatch");
+		K.dispatch_tg = dlsym(gMtlHandle, "op2mtl_dispatch_tg");
 		gHaveCompute = K.kernel_new && K.kernel_free && K.kernel_max_threads && K.kernel_static_threadgroup_bytes &&
 		               K.dispatch;
 		if (!gHaveCompute)
@@ -4135,6 +5160,10 @@ struct op2_cenc {
 	__unsafe_unretained id pipeline;
 	__unsafe_unretained id buf[OP2MTL_MAX_BUFFERS];
 	unsigned dispatches;
+	/* setThreadgroupMemoryLength:atIndex:, encoder state like the buffers: kept across pipelines, and each dispatch
+	 * lays the kernel's [[threadgroup(n)]] arguments out from it (op2mtl_dispatch_tg) */
+	uint32_t tg_len[OP2MTL_MAX_THREADGROUP_ARGS];
+	unsigned num_tg;          /* highest index set + 1 */
 };
 
 static void
@@ -4182,16 +5211,9 @@ commandBufferComputeEncoder(id self, __unused SEL _cmd)
 		return enc;
 	}
 	*slot = e;
-	int tries = 0;
-	while (pthread_mutex_trylock(&gPassLock) != 0) {
-		if (++tries > 100) {
-			static unsigned said;
-			if (said++ < 5)
-				op2_log(@"G compute skipped: another thread held the GPU pass lock for 100 ms");
-			gStat.skipped++;
-			return enc;
-		}
-		usleep(1000);
+	if (!passLock("compute")) {
+		gStat.skipped++;
+		return enc;
 	}
 	busyBegin("a compute pass");
 	e->gpu = YES;
@@ -4305,6 +5327,7 @@ cencSetTexture(id self, __unused SEL _cmd, id texture, NSUInteger index)
 	if (t && !t->gpu)
 		op2_log(@"G compute texture %lu (fmt %lu) is not on the GPU: unbound", (unsigned long)index,
 		        (unsigned long)t->pixelFormat);
+	surfaceWritten(texture);   /* it may be */
 	M.set_texture(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, t ? t->gpu : NULL);
 }
 
@@ -4329,6 +5352,22 @@ cencSetSamplers(id self, SEL _cmd, const id __unsafe_unretained *samplers, NSRan
 		cencSetSampler(self, _cmd, samplers[i], range.location + i);
 }
 
+/* setSamplerState:lodMinClamp:lodMaxClamp:atIndex: was not answered ("unimpl", SystemCheck metal.lod.clamp) */
+static void
+cencSetSamplerLod(id self, __unused SEL _cmd, id sampler, float lo, float hi, NSUInteger index)
+{
+	if (cencOf(self))
+		M.set_sampler(gMtl, OP2MTL_STAGE_COMPUTE, (unsigned)index, samplerWithLod(sampler, lo, hi));
+}
+
+static void
+cencSetSamplersLod(id self, SEL _cmd, const id __unsafe_unretained *samplers, const float *lo, const float *hi,
+                   NSRange range)
+{
+	for (NSUInteger i = 0; samplers && lo && hi && i < range.length; i++)
+		cencSetSamplerLod(self, _cmd, samplers[i], lo[i], hi[i], range.location + i);
+}
+
 static void
 cencDispatchGroups(id self, __unused SEL _cmd, MTLSize groups, MTLSize threads)
 {
@@ -4342,7 +5381,7 @@ cencDispatchGroups(id self, __unused SEL _cmd, MTLSize groups, MTLSize threads)
 	}
 	uint32_t g[3] = { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth };
 	uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
-	if (!K.dispatch(gMtl, k->gpu, g, t)) {
+	if (!(K.dispatch_tg ? K.dispatch_tg(gMtl, k->gpu, g, t, e->tg_len, e->num_tg) : K.dispatch(gMtl, k->gpu, g, t))) {
 		gStat.failed++;
 		static unsigned said;
 		if (said++ < 20)
@@ -4375,6 +5414,14 @@ cencDispatchThreads(id self, SEL _cmd, MTLSize grid, MTLSize threads)
 }
 
 static void
+cencDispatchIndirect(id self, SEL _cmd, id buffer, NSUInteger offset, MTLSize threads)
+{
+	uint32_t a[3];   /* MTLDispatchThreadgroupsIndirectArguments */
+	if (cencOf(self) && indirectArgs(buffer, offset, a, sizeof a) && a[0] && a[1] && a[2])
+		cencDispatchGroups(self, _cmd, MTLSizeMake(a[0], a[1], a[2]), threads);
+}
+
+static void
 cencNothing(__unused id self, __unused SEL _cmd)
 {
 }
@@ -4389,9 +5436,24 @@ cencNothingIdQ(__unused id self, __unused SEL _cmd, __unused id a, __unused NSUI
 {
 }
 
+/* the length of [[threadgroup(index)]] for the dispatches after it; Metal wants a multiple of 16, and op2mtl rounds
+ * up what is not */
 static void
-cencNothingQQ(__unused id self, __unused SEL _cmd, __unused NSUInteger a, __unused NSUInteger b)
+cencSetThreadgroupMemoryLength(id self, __unused SEL _cmd, NSUInteger length, NSUInteger index)
 {
+	struct op2_cenc *e = cencOf(self);
+	if (!e)
+		return;
+	if (index >= OP2MTL_MAX_THREADGROUP_ARGS || length > UINT32_MAX) {
+		static unsigned said;
+		if (said++ < 10)
+			op2_trace("K setThreadgroupMemoryLength:%lu atIndex:%lu: past what is served (%u indices)",
+			          (unsigned long)length, (unsigned long)index, OP2MTL_MAX_THREADGROUP_ARGS);
+		return;
+	}
+	e->tg_len[index] = (uint32_t)length;
+	if (index + 1 > e->num_tg)
+		e->num_tg = (unsigned)index + 1;
 }
 
 static void
@@ -4406,34 +5468,123 @@ cencDispatchType(__unused id self, __unused SEL _cmd)
 	return 0;   /* MTLDispatchTypeSerial */
 }
 
-/* no Metal compiler on this phone: an error, as on a device whose compiler service is gone (2026-12-08: SceneKit and
- * SystemCheck crashed in MTLLibraryBuilder::newLibraryWithSource, NULL+0x30, from Apple's base implementation) */
+/* Stitched functions still have no compiler: an error, as on a device whose compiler service is gone */
 static NSError *
 noCompilerError(void)
 {
 	return [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:3 /* MTLLibraryErrorCompileFailure */ userInfo:@{
-		NSLocalizedDescriptionKey: @"OP2Metal: there is no Metal shader compiler on this device (precompiled "
-		                           @"libraries only)" }];
+		NSLocalizedDescriptionKey: @"OP2Metal: functions cannot be stitched on this device yet" }];
+}
+
+/* Shaders that come as source (2026-12-17): compiled by iOS's own front end (op2_msl.c), the options as Metal.framework
+ * gives them (MTLLibraryBuilder::newLibraryWithSource, 0x1997a206c in 15.6). Macros go in front of the source, where no
+ * value can be taken for an option; "#line 1" keeps the line numbers in what the compiler says. */
+static NSError *
+sourceError(NSString *why, NSInteger code)
+{
+	return [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:code
+	                       userInfo:@{ NSLocalizedDescriptionKey: why }];
+}
+
+static NSString *
+sourceWithMacros(NSString *source, NSDictionary *macros)
+{
+	if (macros.count == 0)
+		return source;
+	NSMutableString *all = [NSMutableString string];
+	for (id name in macros) {
+		NSString *value = [macros[name] description];
+		[all appendFormat:@"#define %@ %@\n", name, [value stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+	}
+	[all appendString:@"#line 1\n"];
+	[all appendString:source];
+	return all;
+}
+
+static NSString *
+sourceArguments(MTLCompileOptions *o)
+{
+	NSUInteger version = o ? (NSUInteger)o.languageVersion : 0;
+	if (version < (1u << 16) || version > ((2u << 16) | 4))
+		version = (2u << 16) | 4;       /* what iOS 15 has */
+	NSMutableString *args = [NSMutableString string];
+	SEL language = sel_registerName("sourceLanguage");
+	if (o && [o respondsToSelector:language] && ((unsigned long (*)(id, SEL))objc_msgSend)(o, language) == 1)
+		[args appendString:@"--driver-mode=openclc -x cl "];
+	else
+		[args appendFormat:@"--driver-mode=metal -x metal -std=" OP2_MSL_OS "-metal%lu.%lu ",
+		                   (unsigned long)(version >> 16), (unsigned long)(version & 0xffff)];
+	[args appendString:!o || o.fastMathEnabled ? @"-ffast-math " : @"-fno-fast-math "];
+	if (o && [o respondsToSelector:@selector(preserveInvariance)] && o.preserveInvariance)
+		[args appendString:@"-fpreserve-invariance "];
+	NSString *modules = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op2metal-modules"];
+	if ([modules rangeOfString:@"\""].location == NSNotFound)
+		[args appendFormat:@"-fmodules-cache-path=\"%@\" ", modules];
+	return args;
 }
 
 OP2_RETURNS_RETAINED static id
-deviceNewLibrarySource(__unused id self, __unused SEL _cmd, NSString *source, __unused id options, NSError **error)
+deviceNewLibrarySource(id self, __unused SEL _cmd, NSString *source, id options, NSError **error)
 {
-	static unsigned said;
-	if (said++ < 10)
-		op2_trace("G newLibraryWithSource: (%lu chars) from %s: no compiler", (unsigned long)source.length, getprogname());
+	MTLCompileOptions *o = options;
+	if (gDeviceInstance == nil)         /* (set once: libraries are made on several threads) */
+		gDeviceInstance = self;
 	if (error)
-		*error = noCompilerError();
-	return nil;
+		*error = nil;
+	if (source == nil) {
+		if (error)
+			*error = sourceError(@"source must not be nil", 3 /* MTLLibraryErrorCompileFailure */);
+		return nil;
+	}
+	if (o && [o respondsToSelector:@selector(libraryType)] && o.libraryType != MTLLibraryTypeExecutable) {
+		if (error)
+			*error = sourceError(@"OP2Metal: dynamic libraries are not supported", 1 /* MTLLibraryErrorUnsupported */);
+		return nil;
+	}
+
+	NSString *args = sourceArguments(o);
+	void *lib = NULL;
+	size_t size = 0;
+	char *said = NULL;
+	CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+	int r = op2_msl_compile(sourceWithMacros(source, o.preprocessorMacros).UTF8String, args.UTF8String, &lib, &size, &said);
+	NSString *log = said ? ([NSString stringWithUTF8String:said] ?: @"(not text)") : nil;
+	free(said);
+
+	static unsigned told;
+	if (told++ < 40 || r != 0)
+		op2_trace("G newLibraryWithSource: (%lu chars) from %s: %s, %zu bytes, %d ms%s%.400s", (unsigned long)source.length,
+		          getprogname(), r == 0 ? "ok" : "FAILED", size, (int)((CFAbsoluteTimeGetCurrent() - t0) * 1000),
+		          log ? ": " : "", log ? log.UTF8String : "");
+	if (r != 0) {
+		if (error)
+			*error = sourceError([@"Compilation failed: \n\n" stringByAppendingString:log ?: @"no reason given"],
+			                     3 /* MTLLibraryErrorCompileFailure */);
+		return nil;
+	}
+	NSError *bad = nil;
+	id made = libraryMake([NSData dataWithBytesNoCopy:lib length:size freeWhenDone:YES], @"source", &bad);
+	if (error) {
+		if (made == nil)
+			*error = bad ?: sourceError(@"OP2Metal: the compiled library cannot be read", 2 /* MTLLibraryErrorInternal */);
+		else if (log)
+			*error = sourceError([@"Compilation succeeded with: \n\n" stringByAppendingString:log],
+			                     4 /* MTLLibraryErrorCompileWarning */);
+	}
+	return made;
 }
 
 static void
 deviceNewLibrarySourceAsync(id self, SEL _cmd, NSString *source, id options, void (^handler)(id, NSError *))
 {
-	NSError *error = nil;
-	id lib = deviceNewLibrarySource(self, _cmd, source, options, &error);
-	if (handler)
-		handler(lib, error);
+	NSString *text = [source copy];
+	id how = [options copy];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSError *error = nil;
+		id lib = deviceNewLibrarySource(self, _cmd, text, how, &error);
+		if (handler)
+			handler(lib, error);
+	});
 }
 
 /* Function stitching (MTLStitchedLibraryDescriptor: CoreImage and MPS glue precompiled functions into one) needs the
@@ -4504,11 +5655,18 @@ installCompute(Class device)
 		class_addMethod(E, sel_registerName("setTextures:withRange:"), (IMP)cencSetTextures, "v@:r^@{_NSRange=QQ}");
 		class_addMethod(E, sel_registerName("setSamplerState:atIndex:"), (IMP)cencSetSampler, "v@:@Q");
 		class_addMethod(E, sel_registerName("setSamplerStates:withRange:"), (IMP)cencSetSamplers, "v@:r^@{_NSRange=QQ}");
-		class_addMethod(E, sel_registerName("setThreadgroupMemoryLength:atIndex:"), (IMP)cencNothingQQ, "v@:QQ");
+		class_addMethod(E, sel_registerName("setSamplerState:lodMinClamp:lodMaxClamp:atIndex:"), (IMP)cencSetSamplerLod,
+		                "v@:@ffQ");
+		class_addMethod(E, sel_registerName("setSamplerStates:lodMinClamps:lodMaxClamps:withRange:"),
+		                (IMP)cencSetSamplersLod, "v@:r^@r^fr^f{_NSRange=QQ}");
+		class_addMethod(E, sel_registerName("setThreadgroupMemoryLength:atIndex:"), (IMP)cencSetThreadgroupMemoryLength,
+		                "v@:QQ");
 		class_addMethod(E, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), (IMP)cencDispatchGroups,
 		                "v@:{?=QQQ}{?=QQQ}");
 		class_addMethod(E, sel_registerName("dispatchThreads:threadsPerThreadgroup:"), (IMP)cencDispatchThreads,
 		                "v@:{?=QQQ}{?=QQQ}");
+		class_addMethod(E, sel_registerName("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"),
+		                (IMP)cencDispatchIndirect, "v@:@Q{?=QQQ}");
 		class_addMethod(E, sel_registerName("dispatchType"), (IMP)cencDispatchType, "Q@:");
 		/* every launch is followed by a full barrier (op2mtl_dispatch), and resources are always resident */
 		class_addMethod(E, sel_registerName("memoryBarrierWithScope:"), (IMP)cencNothingQ, "v@:Q");
@@ -4555,6 +5713,551 @@ installCompute(Class device)
 	                (IMP)deviceNewLibraryStitchedAsync, "v@:@@?");
 	if (gLibraryClass)
 		class_addMethod(gLibraryClass, sel_registerName("externFunctionNames"), (IMP)libraryExternFunctionNames, "@@:");
+}
+
+static id
+deviceNoArgumentEncoder(__unused id self, __unused SEL _cmd, __unused id arguments)
+{
+	return nil;
+}
+
+/* -- events, heaps, parallel render encoders, command buffer times (2026-12-18) ---------------------------------------- *
+ * SystemCheck's metal.event, metal.heap, metal.parallel and metal.status; Metal answered nil (or 0) for all of them. */
+
+/* MTLSharedEvent (also what -newEvent gives): a value that only grows by the app's or a command buffer's say-so, and
+ * listeners told on their own dispatch queue once it reaches theirs. A command buffer's -encodeSignalEvent:value: sets
+ * it when the buffer is done (commandBufferFinish); -encodeWaitForEvent:value: waits for nothing: the GPU work of a
+ * buffer runs while it is encoded here, before any commit, so there is nothing left to hold back. */
+@interface OP2MetalSharedEvent : NSObject <MTLSharedEvent>
+@end
+
+@implementation OP2MetalSharedEvent {
+	uint64_t _value;
+	NSMutableArray *_waiting;   /* value, listener, block, ... */
+}
+@synthesize label = _label;
+
+- (id<MTLDevice>)device { return gDeviceInstance; }
+
+- (uint64_t)signaledValue
+{
+	@synchronized (self) {
+		return _value;
+	}
+}
+
+static void
+eventTell(id event, MTLSharedEventListener *listener, MTLSharedEventNotificationBlock block, uint64_t value)
+{
+	if ([(id)listener isKindOfClass:[NSNull class]])
+		listener = nil;
+	dispatch_queue_t q = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+	dispatch_async(q, ^{
+		block(event, value);
+	});
+}
+
+- (void)setSignaledValue:(uint64_t)value
+{
+	NSMutableArray *tell = [NSMutableArray array];
+	@synchronized (self) {
+		_value = value;
+		for (NSUInteger i = 0; i + 2 < _waiting.count; ) {
+			if ([_waiting[i] unsignedLongLongValue] <= value) {
+				[tell addObjectsFromArray:@[ _waiting[i + 1], _waiting[i + 2] ]];
+				[_waiting removeObjectsInRange:NSMakeRange(i, 3)];
+			} else {
+				i += 3;
+			}
+		}
+	}
+	for (NSUInteger i = 0; i + 1 < tell.count; i += 2)
+		eventTell(self, tell[i], tell[i + 1], value);
+}
+
+- (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
+{
+	if (!block)
+		return;
+	uint64_t now;
+	@synchronized (self) {
+		now = _value;
+		if (now < value) {
+			if (!_waiting)
+				_waiting = [NSMutableArray array];
+			[_waiting addObjectsFromArray:@[ @(value), listener ?: (id)[NSNull null], [block copy] ]];
+			return;
+		}
+	}
+	eventTell(self, listener, block, now);
+}
+
+- (MTLSharedEventHandle *)newSharedEventHandle
+{
+	return nil;   /* no other process can be given it here */
+}
+@end
+
+/* MTLSharedEventListener: Metal's -initWithDispatchQueue: registers with the GPU's kernel service, which this port
+ * has not, and answers nil (SystemCheck metal.event). Only when it does, a listener of NSObject's own init is made, its
+ * queue kept beside it. Metal's own initialiser runs first, always. */
+static char gListenerQueueKey;
+
+@interface MTLSharedEventListener (OP2Metal)
+- (instancetype)op2_initWithDispatchQueue:(dispatch_queue_t)q __attribute__((objc_method_family(init)));
+- (instancetype)op2_plainInitWithDispatchQueue:(dispatch_queue_t)q __attribute__((objc_method_family(init)));
+- (dispatch_queue_t)op2_dispatchQueue;
+@end
+
+@implementation MTLSharedEventListener (OP2Metal)
+- (instancetype)op2_initWithDispatchQueue:(dispatch_queue_t)q
+{
+	id made = [self op2_initWithDispatchQueue:q];   /* (exchanged: Metal's own) */
+	if (made)
+		return made;
+	return [[MTLSharedEventListener alloc] op2_plainInitWithDispatchQueue:q];
+}
+
+- (instancetype)op2_plainInitWithDispatchQueue:(dispatch_queue_t)q
+{
+	struct objc_super sup = { self, [NSObject class] };
+	id (*send)(struct objc_super *, SEL) = (id (*)(struct objc_super *, SEL))objc_msgSendSuper;
+	if (send(&sup, @selector(init)) == nil)
+		return nil;
+	objc_setAssociatedObject(self, &gListenerQueueKey,
+	                         q ?: dispatch_queue_create("op2metal.event.listener", DISPATCH_QUEUE_SERIAL),
+	                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	return self;
+}
+
+- (dispatch_queue_t)op2_dispatchQueue
+{
+	dispatch_queue_t q = objc_getAssociatedObject(self, &gListenerQueueKey);
+	return q ?: [self op2_dispatchQueue];   /* (exchanged: Metal's own) */
+}
+@end
+
+static void
+listenerFallbackInstall(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		/* +[MTLSharedEventListener allocWithZone:] makes an MTLSharedEventListenerInternal (iOS 15, read in the
+		 * shared cache): its -initWithDispatchQueue: is the one that answers nil. The category's methods are put on
+		 * that class itself before they are exchanged, so MTLSharedEventListener's own stay as they are. */
+		Class base = objc_getClass("MTLSharedEventListener");
+		Class L = objc_getClass("MTLSharedEventListenerInternal") ?: base;
+		if (!L || !base)
+			return;
+		const SEL pairs[2][2] = {
+			{ @selector(initWithDispatchQueue:), @selector(op2_initWithDispatchQueue:) },
+			{ @selector(dispatchQueue), @selector(op2_dispatchQueue) },
+		};
+		for (unsigned i = 0; i < 2; i++) {
+			Method orig = class_getInstanceMethod(L, pairs[i][0]);
+			Method ours = class_getInstanceMethod(base, pairs[i][1]);
+			if (!orig || !ours)
+				continue;
+			class_addMethod(L, pairs[i][1], method_getImplementation(ours), method_getTypeEncoding(ours));
+			Method mine = class_getInstanceMethod(L, pairs[i][1]);
+			if (class_addMethod(L, pairs[i][0], method_getImplementation(orig), method_getTypeEncoding(orig)))
+				orig = class_getInstanceMethod(L, pairs[i][0]);   /* (inherited: now L's own) */
+			method_exchangeImplementations(orig, mine);
+		}
+		op2_log(@"G shared events: listener fallback on %s", class_getName(L));
+	});
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewSharedEvent(__unused id self, __unused SEL _cmd)
+{
+	listenerFallbackInstall();
+	return [OP2MetalSharedEvent new];
+}
+
+OP2_RETURNS_RETAINED static id
+deviceNewSharedEventWithHandle(__unused id self, __unused SEL _cmd, __unused id handle)
+{
+	return nil;
+}
+
+static void
+commandBufferSignalEvent(id self, __unused SEL _cmd, id event, uint64_t value)
+{
+	void **slot = stateOf(self);
+	struct op2_cmd_buf *cb = slot ? (struct op2_cmd_buf *)*slot : NULL;
+	if (!cb || !event)
+		return;
+	pthread_mutex_lock(&gCbLock);
+	BOOL done = cb->finished;
+	if (!done) {
+		if (!cb->signals)
+			cb->signals = [NSMutableArray array];
+		[cb->signals addObjectsFromArray:@[ event, @(value) ]];
+	}
+	pthread_mutex_unlock(&gCbLock);
+	if (done && [event respondsToSelector:@selector(setSignaledValue:)])
+		[event setSignaledValue:value];
+}
+
+static void
+commandBufferWaitEvent(__unused id self, __unused SEL _cmd, __unused id event, __unused uint64_t value)
+{
+	static atomic_bool said;
+	if (!atomic_exchange(&said, true))
+		op2_log(@"G encodeWaitForEvent: nothing to wait for (work runs while it is encoded)");
+}
+
+static double
+cbTime(id self, int which)
+{
+	void **slot = stateOf(self);
+	struct op2_cmd_buf *cb = slot ? (struct op2_cmd_buf *)*slot : NULL;
+	if (!cb)
+		return 0;
+	return which == 0 ? cb->tKernel0 : which == 1 ? cb->tKernel1 : which == 2 ? cb->tGpu0 : cb->tGpu1;
+}
+static double commandBufferKernelStart(id self, __unused SEL _cmd) { return cbTime(self, 0); }
+static double commandBufferKernelEnd(id self, __unused SEL _cmd) { return cbTime(self, 1); }
+static double commandBufferGPUStart(id self, __unused SEL _cmd) { return cbTime(self, 2); }
+static double commandBufferGPUEnd(id self, __unused SEL _cmd) { return cbTime(self, 3); }
+
+/* MTLHeap: a budget, not memory of its own -- its buffers and textures are the device's, counted against its size.
+ * Placement (an offset in the heap) is not offered: nil, as Metal gives for a heap that cannot. */
+@interface OP2MetalHeap : NSObject <MTLHeap>
+- (instancetype)initWithDescriptor:(MTLHeapDescriptor *)d;
+@end
+
+@implementation OP2MetalHeap {
+	NSUInteger _size, _used;
+	MTLStorageMode _storage;
+	MTLCPUCacheMode _cache;
+	MTLHazardTrackingMode _hazard;
+	MTLHeapType _type;
+}
+@synthesize label = _label;
+
+- (instancetype)initWithDescriptor:(MTLHeapDescriptor *)d
+{
+	if ((self = [super init])) {
+		_size = d.size;
+		_storage = d.storageMode;
+		_cache = d.cpuCacheMode;
+		_hazard = d.hazardTrackingMode;
+		_type = d.type;
+	}
+	return self;
+}
+
+- (id<MTLDevice>)device { return gDeviceInstance; }
+- (MTLStorageMode)storageMode { return _storage; }
+- (MTLCPUCacheMode)cpuCacheMode { return _cache; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _hazard; }
+- (MTLResourceOptions)resourceOptions
+{
+	return ((MTLResourceOptions)_cache << MTLResourceCPUCacheModeShift) |
+	       ((MTLResourceOptions)_storage << MTLResourceStorageModeShift) |
+	       ((MTLResourceOptions)_hazard << MTLResourceHazardTrackingModeShift);
+}
+- (NSUInteger)size { return _size; }
+- (MTLHeapType)type { return _type; }
+- (NSUInteger)usedSize { @synchronized (self) { return _used; } }
+- (NSUInteger)currentAllocatedSize { return _size; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+	(void)alignment;
+	@synchronized (self) {
+		return _size > _used ? _size - _used : 0;
+	}
+}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+	(void)state;
+	return MTLPurgeableStateNonVolatile;
+}
+
+static BOOL
+heapTake(OP2MetalHeap *heap, NSUInteger *used, NSUInteger size, NSUInteger length)
+{
+	length = (length + 255) & ~(NSUInteger)255;
+	@synchronized (heap) {
+		if (*used + length > size)
+			return NO;
+		*used += length;
+	}
+	return YES;
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	if (!heapTake(self, &_used, _size, length))
+		return nil;
+	return [gDeviceInstance newBufferWithLength:length options:options];
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
+{
+	NSUInteger bytes = d.width * MAX(d.height, 1) * MAX(d.depth, 1) * MAX(d.arrayLength, 1) * 4 *
+	                   (d.mipmapLevelCount > 1 ? 2 : 1) * MAX(d.sampleCount, 1);
+	if (!heapTake(self, &_used, _size, bytes))
+		return nil;
+	return [gDeviceInstance newTextureWithDescriptor:d];
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
+{
+	(void)length; (void)options; (void)offset;
+	return nil;
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset
+{
+	(void)d; (void)offset;
+	return nil;
+}
+@end
+
+OP2_RETURNS_RETAINED static id
+deviceNewHeap(__unused id self, __unused SEL _cmd, MTLHeapDescriptor *d)
+{
+	if (!d || !d.size)
+		return nil;
+	return [[OP2MetalHeap alloc] initWithDescriptor:d];
+}
+
+static MTLSizeAndAlign
+deviceHeapBufferSizeAlign(__unused id self, __unused SEL _cmd, NSUInteger length, __unused MTLResourceOptions options)
+{
+	return (MTLSizeAndAlign){ (length + 255) & ~(NSUInteger)255, 256 };
+}
+
+static MTLSizeAndAlign
+deviceHeapTextureSizeAlign(__unused id self, __unused SEL _cmd, MTLTextureDescriptor *d)
+{
+	NSUInteger bytes = d.width * MAX(d.height, 1) * MAX(d.depth, 1) * MAX(d.arrayLength, 1) * 4 *
+	                   (d.mipmapLevelCount > 1 ? 2 : 1) * MAX(d.sampleCount, 1);
+	return (MTLSizeAndAlign){ (bytes + 4095) & ~(NSUInteger)4095, 4096 };
+}
+
+/*
+ * MTLParallelRenderCommandEncoder: one render pass, encoded by several sub-encoders, maybe on several threads, and run
+ * in the order the sub-encoders were MADE. Here a pass runs while it is encoded and holds gPassLock from its start to its
+ * end on one thread, so a sub-encoder records its calls instead (OP2MetalRecordingEncoder), and -endEncoding of the
+ * parallel encoder makes one ordinary render encoder for the whole pass, replays every sub-encoder into it in the order
+ * they were made, and ends it. Memory the caller passes by pointer (bytes, arrays of buffers, offsets, viewports) is
+ * copied when the call is recorded.
+ */
+@interface OP2MetalRecordingEncoder : NSProxy
+@property (copy) NSString *label;
+- (void)replayInto:(id)encoder;
+@end
+
+@implementation OP2MetalRecordingEncoder {
+	NSMutableArray<NSInvocation *> *_calls;
+	NSMutableArray *_keep;   /* copies of what the calls point to, and the objects in them */
+}
+
+- (instancetype)init
+{
+	_calls = [NSMutableArray array];
+	_keep = [NSMutableArray array];
+	return self;
+}
+
+- (BOOL)respondsToSelector:(SEL)sel
+{
+	return [gRenderEncoderClass instancesRespondToSelector:sel] || sel == @selector(label) || sel == @selector(setLabel:);
+}
+
+- (BOOL)conformsToProtocol:(Protocol *)p
+{
+	return p == @protocol(MTLRenderCommandEncoder) || p == @protocol(MTLCommandEncoder) || p == @protocol(NSObject);
+}
+
+- (id<MTLDevice>)device { return gDeviceInstance; }
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+	NSMethodSignature *sig = [gRenderEncoderClass instanceMethodSignatureForSelector:sel];
+	if (!sig) {
+		struct objc_method_description d = protocol_getMethodDescription(@protocol(MTLRenderCommandEncoder), sel, YES, YES);
+		if (!d.types)
+			d = protocol_getMethodDescription(@protocol(MTLRenderCommandEncoder), sel, NO, YES);
+		if (!d.types)
+			d = protocol_getMethodDescription(@protocol(MTLCommandEncoder), sel, YES, YES);
+		sig = d.types ? [NSMethodSignature signatureWithObjCTypes:d.types] : [NSMethodSignature signatureWithObjCTypes:"v@:"];
+	}
+	return sig;
+}
+
+/* how many elements a pointer argument of `inv` covers: the NSRange's length, else the count after it, else 0 */
+static NSUInteger
+recordedCount(NSInvocation *inv, const char *name)
+{
+	NSMethodSignature *sig = inv.methodSignature;
+	NSUInteger n = sig.numberOfArguments;
+	for (NSUInteger a = 2; a < n; a++) {
+		const char *t = [sig getArgumentTypeAtIndex:a];
+		if (!strncmp(t, "{_NSRange=", 10)) {
+			NSRange r;
+			[inv getArgument:&r atIndex:a];
+			return r.length;
+		}
+	}
+	if (strstr(name, "count:") || strstr(name, "Count:")) {
+		const char *t = [sig getArgumentTypeAtIndex:n - 1];
+		if (t[0] == 'Q' || t[0] == 'L' || t[0] == 'I') {
+			NSUInteger c = 0;
+			[inv getArgument:&c atIndex:n - 1];
+			return c;
+		}
+		/* setViewports:count: and the like: the count is the last argument; some have it before others */
+		for (NSUInteger a = 2; a < n; a++) {
+			t = [sig getArgumentTypeAtIndex:a];
+			if (t[0] == 'Q') {
+				NSUInteger c = 0;
+				[inv getArgument:&c atIndex:a];
+				return c;
+			}
+		}
+	}
+	return 0;
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+	SEL sel = inv.selector;
+	const char *name = sel_getName(sel);
+	if (sel == @selector(endEncoding))
+		return;   /* the parallel encoder ends the pass */
+	NSMethodSignature *sig = inv.methodSignature;
+	if (sig.methodReturnLength && *sig.methodReturnType != 'v') {
+		/* a question (nothing of the pass's state is asked this way in practice): answered as if from no encoder */
+		char zero[64] = { 0 };
+		if (sig.methodReturnLength <= sizeof zero)
+			[inv setReturnValue:zero];
+		return;
+	}
+	NSUInteger n = sig.numberOfArguments;
+	for (NSUInteger a = 2; a < n; a++) {
+		const char *t = [sig getArgumentTypeAtIndex:a];
+		while (*t == 'r' || *t == 'n' || *t == 'N' || *t == 'o' || *t == 'O' || *t == 'R' || *t == 'V')
+			t++;
+		if (*t != '^')
+			continue;
+		const void *p = NULL;
+		[inv getArgument:&p atIndex:a];
+		if (!p)
+			continue;
+		NSUInteger bytes = 0, size = 0, align = 0;
+		if (!strcmp(t, "^v")) {   /* set...Bytes:length:atIndex: */
+			if (a + 1 < n)
+				[inv getArgument:&bytes atIndex:a + 1];
+		} else {
+			NSGetSizeAndAlignment(t + 1, &size, &align);
+			bytes = size * recordedCount(inv, name);
+		}
+		if (!bytes) {
+			static atomic_uint said;
+			if (atomic_fetch_add(&said, 1) < 4)
+				op2_log(@"G parallel encoder: %s: argument %lu points to memory of unknown size, recorded as it is",
+				        name, (unsigned long)a);
+			continue;
+		}
+		NSMutableData *copy = [NSMutableData dataWithBytes:p length:bytes];
+		[_keep addObject:copy];
+		if (t[1] == '@') {   /* an array of objects: kept alive with the copy */
+			__unsafe_unretained id const *objs = (__unsafe_unretained id const *)p;
+			for (NSUInteger i = 0; i < bytes / sizeof(id); i++)
+				if (objs[i])
+					[_keep addObject:objs[i]];
+		}
+		void *q = copy.mutableBytes;
+		[inv setArgument:&q atIndex:a];
+	}
+	[inv retainArguments];
+	@synchronized (self) {
+		[_calls addObject:inv];
+	}
+}
+
+- (void)replayInto:(id)encoder
+{
+	NSArray *calls;
+	@synchronized (self) {
+		calls = [_calls copy];
+	}
+	for (NSInvocation *inv in calls)
+		[inv invokeWithTarget:encoder];
+}
+@end
+
+@interface OP2MetalParallelEncoder : NSObject <MTLParallelRenderCommandEncoder>
+- (instancetype)initWithBuffer:(id)buffer descriptor:(MTLRenderPassDescriptor *)d;
+@end
+
+@implementation OP2MetalParallelEncoder {
+	id _buffer;
+	MTLRenderPassDescriptor *_pass;
+	NSMutableArray<OP2MetalRecordingEncoder *> *_subs;
+	BOOL _ended;
+}
+@synthesize label = _label;
+
+- (instancetype)initWithBuffer:(id)buffer descriptor:(MTLRenderPassDescriptor *)d
+{
+	if ((self = [super init])) {
+		_buffer = buffer;
+		_pass = [d copy];
+		_subs = [NSMutableArray array];
+	}
+	return self;
+}
+
+- (id<MTLDevice>)device { return gDeviceInstance; }
+
+- (id<MTLRenderCommandEncoder>)renderCommandEncoder
+{
+	OP2MetalRecordingEncoder *r = [[OP2MetalRecordingEncoder alloc] init];
+	@synchronized (self) {
+		[_subs addObject:r];
+	}
+	return (id<MTLRenderCommandEncoder>)r;
+}
+
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { _pass.colorAttachments[i].storeAction = a; }
+- (void)setDepthStoreAction:(MTLStoreAction)a { _pass.depthAttachment.storeAction = a; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { _pass.stencilAttachment.storeAction = a; }
+- (void)setColorStoreActionOptions:(MTLStoreActionOptions)o atIndex:(NSUInteger)i { (void)o; (void)i; }
+- (void)setDepthStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
+- (void)setStencilStoreActionOptions:(MTLStoreActionOptions)o { (void)o; }
+- (void)insertDebugSignpost:(NSString *)s { (void)s; }
+- (void)pushDebugGroup:(NSString *)s { (void)s; }
+- (void)popDebugGroup {}
+
+- (void)endEncoding
+{
+	NSArray *subs;
+	@synchronized (self) {
+		if (_ended)
+			return;
+		_ended = YES;
+		subs = [_subs copy];
+		_subs = nil;
+	}
+	id e = commandBufferRenderEncoder(_buffer, @selector(renderCommandEncoderWithDescriptor:), _pass);
+	for (OP2MetalRecordingEncoder *r in subs)
+		[r replayInto:e];
+	[e endEncoding];
+}
+@end
+
+static id
+commandBufferParallelEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *d)
+{
+	if (!d)
+		return nil;
+	return [[OP2MetalParallelEncoder alloc] initWithBuffer:self descriptor:d];
 }
 
 /* Descriptor Stubs */
@@ -4641,6 +6344,11 @@ deviceInit(__attribute__((ns_consumed)) id self, SEL _cmd, unsigned int port)
 }
 
 static void
+devicePurge(__unused id self, __unused SEL _cmd)
+{
+}
+
+static void
 deviceInitLimits(__unused id self, __unused SEL _cmd)
 {
 	op2_log(@"[OP2MetalDevice initLimits] called");
@@ -4680,6 +6388,7 @@ shownToThisProcess(void)
 	const char *prog = getprogname();
 	int level = 1;
 
+	gNoWait = 0;   /* off: waittest failed on the phone with frames ahead (17 December 2026); op2nowait=1 or 2 turns it on */
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
 		/* op2barrier=N (2026-12-13): draws a GPU job may have and still go on after a framebuffer-fetch barrier;
 		 * 0 ends the job at every barrier, as before */
@@ -4697,6 +6406,9 @@ shownToThisProcess(void)
 			snprintf(n, sizeof n, "%d", MAX(0, atoi(z + 9)));
 			setenv("OP2MTL_DEPTH", n, 1);
 		}
+		const char *nw = strstr(args, "op2nowait=");   /* 2026-12-17: RUNNING AHEAD, above gpuCommit */
+		if (nw != NULL)
+			gNoWait = MIN(2, MAX(0, atoi(nw + 10)));
 		const char *at = strstr(args, "metal=");
 		if (at != NULL) {
 			/*
@@ -4731,6 +6443,9 @@ shownToThisProcess(void)
 	if (prog == NULL) {
 		return NO;
 	}
+	if (getenv("OP2METAL_WAIT") || access("/usr/local/lib/op2metal.wait", F_OK) == 0 || strcmp(prog, "backboardd") == 0 ||
+	    strcmp(prog, "SpringBoard") == 0)
+		gNoWait = 0;
 
 	/*
 	 * Level policy:
@@ -5042,9 +6757,14 @@ registerOP2Metal(void)
 		}
 	}
 
+	op2_keyboard_fix(keyboardLog);   /* here: the bundle is loaded at an app's start, before any keyboard */
+
 	/* Bind essential MTLDevice methods */
 	class_addMethod(device, @selector(initWithAcceleratorPort:), (IMP)deviceInit, "@@:I");
 	class_addMethod(device, sel_registerName("initLimits"), (IMP)deviceInitLimits, "v@:");
+	/* WebKit's GPU process asks for this when a page is done; without it the process crashed (2026-12-15). Nothing is
+	 * cached for the device that could be dropped here. */
+	class_addMethod(device, sel_registerName("_purgeDevice"), (IMP)devicePurge, "v@:");
 	class_addMethod(device, @selector(name), (IMP)deviceName, "@@:");
 	class_addMethod(device, @selector(registryID), (IMP)deviceRegistryID, "Q@:");
 	class_addMethod(device, sel_registerName("maxBufferLength"), (IMP)deviceMaxBufferLength, "Q@:");
@@ -5061,6 +6781,19 @@ registerOP2Metal(void)
 	class_addMethod(device, sel_registerName("isRemovable"), (IMP)deviceNo, "B@:");
 	class_addMethod(device, sel_registerName("isHeadless"), (IMP)deviceNo, "B@:");
 	class_addMethod(device, sel_registerName("supportsRenderTargetTextureRotation"), (IMP)deviceNo, "B@:");
+	/* The Adreno 430 filters 32-bit float textures (freedreno: texture_float_linear on a4xx). Unanswered, the inherited
+	 * NO made MPS filter them in software: four reads at whole-pixel spots through a linear sampler, which Apple's
+	 * GPUs of that class read as nearest and ours filters, so every blur tap was blurred again (mps.blur, 2026-12-18). */
+	class_addMethod(device, sel_registerName("supports32BitFloatFiltering"), (IMP)deviceYes, "B@:");
+	/* 2026-12-18: shared events and heaps (SystemCheck metal.event, metal.heap); -newEvent is a shared event too */
+	class_addMethod(device, sel_registerName("newSharedEvent"), (IMP)deviceNewSharedEvent, "@@:");
+	class_addMethod(device, sel_registerName("newEvent"), (IMP)deviceNewSharedEvent, "@@:");
+	class_addMethod(device, sel_registerName("newSharedEventWithHandle:"), (IMP)deviceNewSharedEventWithHandle, "@@:@");
+	class_addMethod(device, sel_registerName("newHeapWithDescriptor:"), (IMP)deviceNewHeap, "@@:@");
+	class_addMethod(device, sel_registerName("heapBufferSizeAndAlignWithLength:options:"), (IMP)deviceHeapBufferSizeAlign,
+	                "{?=QQ}@:QQ");
+	class_addMethod(device, sel_registerName("heapTextureSizeAndAlignWithDescriptor:"), (IMP)deviceHeapTextureSizeAlign,
+	                "{?=QQ}@:@");
 	class_addMethod(device, sel_registerName("supportsFeatureSet:"), (IMP)deviceSupportsFeatureSet, "B@:Q");
 	class_addMethod(device, sel_registerName("targetDeviceInfo"), (IMP)deviceTargetDeviceInfo, "^v@:");
 
@@ -5076,6 +6809,8 @@ registerOP2Metal(void)
 	class_addMethod(device, sel_registerName("maxFramebufferHeight"), (IMP)deviceMaxTextureDimension2D, "Q@:");
 
 	class_addMethod(device, sel_registerName("newPipelineLibraryWithFilePath:error:"), (IMP)deviceNewPipelineLibrary, "@@:@^@");
+	/* argument buffers are tier 0 here; Metal's own method ends in abort() in newIndirectArgumentEncoderWithLayout: */
+	class_addMethod(device, sel_registerName("newArgumentEncoderWithArguments:"), (IMP)deviceNoArgumentEncoder, "@@:@");
 	class_addMethod(device, sel_registerName("newCommandQueue"), (IMP)deviceNewQueue, "@@:");
 	class_addMethod(device, sel_registerName("newCommandQueueWithMaxCommandBufferCount:"), (IMP)deviceNewQueueMax, "@@:Q");
 
@@ -5144,7 +6879,7 @@ registerOP2Metal(void)
 		class_addMethod(gCommandBufferClass, sel_registerName("commitWithDeadline:"), (IMP)commandBufferCommit, "v@:d");
 		class_addMethod(gCommandBufferClass, sel_registerName("enqueue"), (IMP)commandBufferEnqueue, "v@:");
 		class_addMethod(gCommandBufferClass, sel_registerName("waitUntilCompleted"), (IMP)commandBufferWait, "v@:");
-		class_addMethod(gCommandBufferClass, sel_registerName("waitUntilScheduled"), (IMP)commandBufferWait, "v@:");
+		class_addMethod(gCommandBufferClass, sel_registerName("waitUntilScheduled"), (IMP)commandBufferWaitScheduled, "v@:");
 		class_addMethod(gCommandBufferClass, sel_registerName("addCompletedHandler:"), (IMP)commandBufferAddHandler, "v@:@?");
 		class_addMethod(gCommandBufferClass, sel_registerName("addScheduledHandler:"), (IMP)commandBufferAddHandler, "v@:@?");
 		class_addMethod(gCommandBufferClass, sel_registerName("blitCommandEncoder"), (IMP)commandBufferBlitEncoder, "@@:");
@@ -5154,6 +6889,15 @@ registerOP2Metal(void)
 		class_addMethod(gCommandBufferClass, sel_registerName("presentDrawable:afterMinimumDuration:"), (IMP)commandBufferPresentDrawableAfterDuration, "v@:@d");
 		class_addMethod(gCommandBufferClass, sel_registerName("protectionOptions"), (IMP)objectProtectionOptions, "Q@:");
 		class_addMethod(gCommandBufferClass, sel_registerName("setProtectionOptions:"), (IMP)objectSetProtectionOptions, "v@:Q");
+		/* 2026-12-18: events, parallel passes, times (SystemCheck metal.event, metal.parallel, metal.status) */
+		class_addMethod(gCommandBufferClass, sel_registerName("encodeSignalEvent:value:"), (IMP)commandBufferSignalEvent, "v@:@Q");
+		class_addMethod(gCommandBufferClass, sel_registerName("encodeWaitForEvent:value:"), (IMP)commandBufferWaitEvent, "v@:@Q");
+		class_addMethod(gCommandBufferClass, sel_registerName("parallelRenderCommandEncoderWithDescriptor:"),
+		                (IMP)commandBufferParallelEncoder, "@@:@");
+		class_addMethod(gCommandBufferClass, sel_registerName("kernelStartTime"), (IMP)commandBufferKernelStart, "d@:");
+		class_addMethod(gCommandBufferClass, sel_registerName("kernelEndTime"), (IMP)commandBufferKernelEnd, "d@:");
+		class_addMethod(gCommandBufferClass, sel_registerName("GPUStartTime"), (IMP)commandBufferGPUStart, "d@:");
+		class_addMethod(gCommandBufferClass, sel_registerName("GPUEndTime"), (IMP)commandBufferGPUEnd, "d@:");
 		objc_registerClassPair(gCommandBufferClass);
 	}
 
@@ -5200,6 +6944,7 @@ registerOP2Metal(void)
 	if (gRenderEncoderClass) {
 		Class E = gRenderEncoderClass;
 		class_addMethod(E, sel_registerName("endEncoding"), (IMP)renderEndEncoding, "v@:");
+		class_addMethod(E, sel_registerName("setVisibilityResultMode:offset:"), (IMP)encSetVisibility, "v@:QQ");
 		class_addMethod(E, sel_registerName("setRenderPipelineState:"), (IMP)encSetPipeline, "v@:@");
 		class_addMethod(E, sel_registerName("setViewport:"), (IMP)encSetViewport, "v@:{?=dddddd}");
 		class_addMethod(E, sel_registerName("setScissorRect:"), (IMP)encSetScissor, "v@:{?=QQQQ}");
@@ -5229,6 +6974,7 @@ registerOP2Metal(void)
 		                (IMP)encDrawIndexed1, "v@:QQQ@Q");
 		class_addMethod(E, sel_registerName("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:"),
 		                (IMP)encDrawIndexed, "v@:QQQ@QQ");
+		addEncoderExtras(E);
 		objc_registerClassPair(gRenderEncoderClass);
 	}
 
@@ -5261,6 +7007,7 @@ registerOP2Metal(void)
 		class_addMethod(gTextureClass, sel_registerName("allocatedSize"), (IMP)textureAllocatedSize, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("gpuAddress"), (IMP)textureGPUAddress, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("swizzleKey"), (IMP)textureSwizzleKey, "I@:");
+		class_addMethod(gTextureClass, sel_registerName("swizzle"), (IMP)textureSwizzle, "{?=CCCC}@:");
 		class_addMethod(gTextureClass, sel_registerName("numFaces"), (IMP)textureNumFaces, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("rotation"), (IMP)textureRotation, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("storageMode"), (IMP)textureStorageMode, "Q@:");
@@ -5280,6 +7027,9 @@ registerOP2Metal(void)
 		class_addMethod(gTextureClass, sel_registerName("parentRelativeSlice"), (IMP)textureParentSlice, "Q@:");
 		class_addMethod(gTextureClass, sel_registerName("newTextureViewWithPixelFormat:textureType:levels:slices:"),
 		                (IMP)textureNewView, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}");
+		class_addMethod(gTextureClass,
+		                sel_registerName("newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:"),
+		                (IMP)textureNewViewSwizzle, "@@:QQ{_NSRange=QQ}{_NSRange=QQ}{?=CCCC}");
 		class_addMethod(gTextureClass, sel_registerName("protectionOptions"), (IMP)objectProtectionOptions, "Q@:");
 		objc_registerClassPair(gTextureClass);
 	}

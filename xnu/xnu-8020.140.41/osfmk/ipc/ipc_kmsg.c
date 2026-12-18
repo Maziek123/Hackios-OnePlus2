@@ -2201,6 +2201,146 @@ ipc_kmsg_send(
 			}
 		}
 	}
+	/*
+	 * OP2 diagnostic (2026-12-14), read only: Control Center and Notification Center never open. backboardd marks a
+	 * touch "system gestures possible" only while SpringBoard's system-gesture touch stream is in dispatch mode 1.
+	 * BackBoardServices registers that stream and sets its mode with MIG calls to com.apple.backboard.hid.services
+	 * (BKSTouchStream init: msgh_id 6000032). Log SpringBoard's messages with ids 6000000..6000099: id, size and the
+	 * first 48 bytes after the header, at most 12 per id and 100 in all, to see whether the stream is registered and
+	 * which modes are sent. Boot-arg op2sbtrace=0: off.
+	 */
+	{
+		static int op2_sbtrace_on = -1;
+		static int op2_sbtrace_total;
+		static uint8_t op2_sbtrace_per_id[100];
+		if (op2_sbtrace_on < 0) {
+			int v = 1;
+			PE_parse_boot_argn("op2sbtrace", &v, sizeof(v));
+			op2_sbtrace_on = v;
+		}
+		mach_msg_header_t *h = kmsg->ikm_header;
+		uint32_t id = (uint32_t)h->msgh_id;
+		if (op2_sbtrace_on && op2_sbtrace_total < 100 && id >= 6000000 && id < 6000100 &&
+		    op2_sbtrace_per_id[id - 6000000] < 12) {
+			extern void proc_selfname(char *buf, int size);
+			char nm[32] = {0};
+			proc_selfname(nm, sizeof(nm));
+			if (strcmp(nm, "SpringBoard") == 0) {
+				op2_sbtrace_per_id[id - 6000000]++;
+				op2_sbtrace_total++;
+				const uint8_t *b = (const uint8_t *)(h + 1);
+				uint32_t n = h->msgh_size > sizeof(*h) ? h->msgh_size - (uint32_t)sizeof(*h) : 0;
+				char hex[48 * 2 + 1];
+				uint32_t k = 0;
+				for (; k < 48 && k < n; k++) {
+					static const char d[] = "0123456789abcdef";
+					hex[2 * k] = d[b[k] >> 4];
+					hex[2 * k + 1] = d[b[k] & 15];
+				}
+				hex[2 * k] = 0;
+				printf("OP2 SBTRACE: SpringBoard MIG %u (+%u) size %u bits 0x%x: %s\n", id, id - 6000000,
+				    h->msgh_size, h->msgh_bits, hex);
+				if (id == 6000034 && n >= 20) {
+					/* setEventDispatchMode: NDR (8), stream reference, mode, ambiguity recommendation, timestamp.
+					 * The sender's user stack names the UIKit handler that chose the mode. */
+					extern void op2_psnap_ustack(const char *tag);
+					char tag[40];
+					snprintf(tag, sizeof(tag), "SB dispatch mode %u/%u", *(const uint32_t *)(b + 12),
+					    *(const uint32_t *)(b + 16));
+					op2_psnap_ustack(tag);
+				}
+			}
+		}
+		/*
+		 * While a finger that went down at an edge is on the glass: does the edge mark (0x800 in the finger's event
+		 * mask) survive backboardd? For backboardd's first 8 messages per edge touch: one line with id, size, bits and
+		 * descriptors, then any serialized digitizer records (size 0x40..0x100, type 0x0b) in the inline part (first
+		 * 4 KB) and in out-of-line data the kernel holds as a kernel buffer, with options, depth, transducer type,
+		 * event masks and position. At most 120 lines in all.
+		 */
+		extern volatile uint32_t op2_digi_edge_on, op2_digi_edge_seq;
+		static uint32_t op2_edgeprobe_seq, op2_edgeprobe_msgs, op2_edgeprobe_lines;
+		if (op2_sbtrace_on && op2_digi_edge_on && op2_edgeprobe_lines < 120) {
+			if (op2_edgeprobe_seq != op2_digi_edge_seq) {
+				op2_edgeprobe_seq = op2_digi_edge_seq;
+				op2_edgeprobe_msgs = 0;
+			}
+			extern void proc_selfname(char *buf, int size);
+			char nm[32] = {0};
+			if (op2_edgeprobe_msgs < 8) {
+				proc_selfname(nm, sizeof(nm));
+			}
+			if (strcmp(nm, "backboardd") == 0) {
+				op2_edgeprobe_msgs++;
+				uint32_t ndsc = 0;
+				char dl[96];
+				int dlen = 0;
+				dl[0] = 0;
+				const uint8_t *inl = (const uint8_t *)(h + 1);
+				const struct vm_map_copy *ool[4] = {NULL, NULL, NULL, NULL};
+				if (h->msgh_bits & MACH_MSGH_BITS_COMPLEX) {
+					mach_msg_body_t *body = (mach_msg_body_t *)(h + 1);
+					ndsc = body->msgh_descriptor_count;
+					mach_msg_descriptor_t *kd = (mach_msg_descriptor_t *)(body + 1);
+					for (uint32_t i = 0; i < ndsc && i < 8; i++) {
+						uint32_t t = kd[i].type.type;
+						if (t == MACH_MSG_OOL_DESCRIPTOR || t == MACH_MSG_OOL_VOLATILE_DESCRIPTOR) {
+							const mach_msg_ool_descriptor_t *od = (const mach_msg_ool_descriptor_t *)&kd[i];
+							const struct vm_map_copy *cp = (const struct vm_map_copy *)od->address;
+							dlen += snprintf(dl + dlen, sizeof(dl) - dlen, " ool%u:%u/%d", i, od->size,
+							    cp ? cp->type : -1);
+							if (cp && cp->type == VM_MAP_COPY_KERNEL_BUFFER && i < 4) {
+								ool[i] = cp;
+							}
+						} else {
+							dlen += snprintf(dl + dlen, sizeof(dl) - dlen, " d%u:t%u", i, t);
+						}
+						if (dlen >= (int)sizeof(dl) - 16) {
+							break;
+						}
+					}
+					inl = (const uint8_t *)&kd[ndsc];
+				}
+				op2_edgeprobe_lines++;
+				printf("OP2 EDGEPROBE: backboardd #%u MIG %d size %u bits 0x%x desc %u%s\n", op2_edgeprobe_msgs,
+				    h->msgh_id, h->msgh_size, h->msgh_bits, ndsc, dl);
+				for (int part = -1; part < 4; part++) {
+					const uint8_t *b;
+					uint32_t n;
+					if (part < 0) {
+						b = inl;
+						n = (uint32_t)(((const uint8_t *)h + h->msgh_size) - inl);
+						if ((const uint8_t *)h + h->msgh_size < inl) {
+							n = 0;
+						}
+					} else {
+						if (ool[part] == NULL) {
+							continue;
+						}
+						b = (const uint8_t *)ool[part]->cpy_kdata;
+						n = (uint32_t)ool[part]->size;
+					}
+					if (b == NULL) {
+						continue;
+					}
+					if (n > 4096) {
+						n = 4096;
+					}
+					for (uint32_t o = 0; o + 0x30 <= n && op2_edgeprobe_lines < 120; o += 4) {
+						const uint32_t *r = (const uint32_t *)(b + o);
+						if (r[1] != 0x0b || r[0] < 0x40 || r[0] > 0x100 || o + r[0] > n) {
+							continue;
+						}
+						op2_edgeprobe_lines++;
+						printf("OP2 EDGEPROBE:   %s%d @%u: rec 0x%x opt 0x%x depth %u tt %u id %u mask 0x%x "
+						    "childmask 0x%x xy %u,%u\n", part < 0 ? "inline" : "ool", part < 0 ? 0 : part, o,
+						    r[0], r[2], r[3], r[8], r[9], r[10], r[11], (r[4] * 1080u) >> 16, (r[5] * 1920u) >> 16);
+						o += r[0] - 4;
+					}
+				}
+			}
+		}
+	}
 #endif
 
 	/* don't allow the creation of a circular loop */

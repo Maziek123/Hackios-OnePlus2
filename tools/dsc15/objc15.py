@@ -72,7 +72,9 @@ def what(v):
                 return 'ivar +%d'%struct.unpack('<i',c.rd(v,4))[0]
             if 'const' in k and 'text' in k.lower(): return 'const f64 %g'%struct.unpack('<d',c.rd(v,8))
             return k
-    b=c.rd(v,8)
+    b=c.rd(v,48)               # selectors the cache builder uniqued: their strings are in another image
+    m=re.match(rb'[A-Za-z_.$][A-Za-z0-9_:.$]{2,47}',b or b'')
+    if m and (b[m.end():m.end()+1] in (b'\0',b'')): return 'sel '+cs(v)
     return ''
 what.S=c.sections(base)
 def dis(a,b):

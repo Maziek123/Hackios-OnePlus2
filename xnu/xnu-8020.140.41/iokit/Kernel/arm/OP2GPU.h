@@ -61,6 +61,7 @@
 #define A4XX_CP_ME_STATUS               0x4d1
 #define A4XX_CP_HW_FAULT                0x4d8
 #define A4XX_CP_PROTECT_STATUS          0x4da
+#define A4XX_RBBM_CLOCK_CTL             0x020   /* master switch of the GPU's own clock gating */
 #define A4XX_RBBM_SP_HYST_CNT           0x021
 #define A4XX_RBBM_AHB_CMD               0x025
 #define A4XX_RBBM_INTERFACE_HANG_INT_CTL 0x02f
@@ -339,6 +340,8 @@ private:
 	void        mapRange(uint64_t phys, uint64_t bytes);
 	void        unmapRange(uint64_t phys, uint64_t bytes);
 	void        mapDescriptor(IOMemoryDescriptor *md, uint64_t bytes, bool map);
+	uint64_t    mapWindow(IOMemoryDescriptor *md, uint64_t bytes);
+	void        unmapWindow(uint64_t iova, uint64_t bytes);
 	bool        isMapped(uint64_t phys);
 	uint32_t    pollSMMUFault(void);
 	uint32_t    checkSMMUFault(const char *where);
@@ -368,6 +371,7 @@ public:
 	bool waitForFence(uint32_t fence, uint32_t timeout_ms);
 	bool isFenceDone(uint32_t fence);
 	bool isHardwareReady(void) const { return fHardwareInitialized; }
+	bool windowReady(void) const { return fXlate; }
 
 	static OP2GPU *getInstance(void);
 };
@@ -383,6 +387,7 @@ struct op2_gpu_client_buffer {
 	bool                      owned;       /* allocated by gemNew (not an IOSurface's memory) */
 	uint64_t                  alloc_size;  /* size plus the guard band after it */
 	uint64_t                  pool_off, pool_len;   /* G5b: carved from the boot-time pool (pool_len 0: not) */
+	bool                      window;       /* scattered memory: phys_addr is an address in the GPU window (mapWindow) */
 	bool                      user_mapped;  /* G5c: mapped into the client (clientMemoryForType): may hold dirty lines */
 	bool                      wc;           /* allocated write-combined (gpu_wc): every mapping of it is, no dirty lines */
 };

@@ -1,8 +1,8 @@
-#ifndef LOADER_H
-#define LOADER_H
-
+#pragma once
 #include <stdint.h>
 
-const char *loader_boot(uintptr_t fdt_addr);
-
-#endif /* LOADER_H */
+/*
+ * Boot the XNU payload found in the ramdisk (from /chosen/linux,initrd-start) with the boot-args in line (up to 607
+ * characters; the kernel's buffer holds 608 bytes). Does not return on success; returns an error string on failure.
+ */
+const char *loader_boot(uintptr_t fdt_addr, const char *line);

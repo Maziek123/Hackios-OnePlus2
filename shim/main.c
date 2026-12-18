@@ -3,6 +3,8 @@
  */
 #include <stdint.h>
 #include "console.h"
+#include "menu.h"
+#include "menu_hw.h"
 #include "fdt.h"
 #include "loader.h"
 #include "sdhci.h"
@@ -195,7 +197,15 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 			sdhci_probe();
 
 			ramoops_puts("\n[SHIM] Initiating Darwin/XNU payload boot sequence...\n");
-			const char *err = loader_boot(fdt_addr);
+			/* The boot menu (menu.c): op2menu=N waits N seconds, op2menu=0 skips it; 10 when not given */
+			static char line[MENU_LINE];
+			const char *base = (const char *)(rd_start + 0x48);
+			if (menu_boot(base, line, is_qemu ? 0 : line_num(base, "op2menu", 10)) == MENU_RECOVERY)
+				reset_to_recovery();
+			/* never without the way out of a hang, whatever was chosen */
+			if (line_num(line, "op2_deadline", 0) < 30 && !is_qemu)
+				line_set(line, MENU_LINE, "op2_deadline", "480");
+			const char *err = loader_boot(fdt_addr, line);
 			ramoops_puts("\n[SHIM] loader_boot error: ");
 			ramoops_puts(err);
 			ramoops_puts("\n");
