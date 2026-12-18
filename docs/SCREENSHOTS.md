@@ -10,7 +10,7 @@ drew all of them. The clock always starts at 04:01 on Friday 13 November, becaus
 | Lock screen | Home screen | App Library |
 |:---:|:---:|:---:|
 | <img src="img-ios15-lock.jpg" width="240" alt="iOS 15 lock screen on the OnePlus 2"> | <img src="img-ios15-home.jpg" width="240" alt="iOS 15 home screen on the OnePlus 2, with two widgets"> | <img src="img-ios15-applibrary.jpg" width="240" alt="iOS 15 App Library on the OnePlus 2"> |
-| About 90 seconds after the start. The wallpaper is one of iOS 15's own. | The Calendar widget draws. The Maps widget shows only its background colour. "Searching": the mobile network does not work. | Sorted into groups by iOS. The black background and the reddish strip at the bottom are faults: a blurred wallpaper belongs there. |
+| About 90 seconds after the start. The wallpaper is one of iOS 15's own. | The Calendar widget draws. The Maps widget shows only its background colour. "Searching": the mobile network does not work. | Sorted into groups by iOS. Updated 17 December: the background is now the blurred wallpaper (it was black, with a reddish strip at the bottom). |
 
 | Settings | Choosing a wallpaper | Flappy Bird |
 |:---:|:---:|:---:|
