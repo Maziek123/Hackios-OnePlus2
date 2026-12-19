@@ -5038,6 +5038,8 @@ static struct {
 	unsigned (*kernel_static_threadgroup_bytes)(op2mtl_kernel *);
 	bool (*dispatch)(op2mtl_device *, op2mtl_kernel *, const uint32_t[3], const uint32_t[3]);
 	/* (optional: an older op2mtl.dylib has none, and its kernels then get no threadgroup lengths) */
+	bool (*dispatch_threads)(op2mtl_device *, op2mtl_kernel *, const uint32_t[3], const uint32_t[3], const uint32_t *,
+	                         unsigned);
 	bool (*dispatch_tg)(op2mtl_device *, op2mtl_kernel *, const uint32_t[3], const uint32_t[3], const uint32_t *,
 	                    unsigned);
 } K;
@@ -5058,6 +5060,7 @@ computeLookup(void)
 		K.kernel_static_threadgroup_bytes = dlsym(gMtlHandle, "op2mtl_kernel_static_threadgroup_bytes");
 		K.dispatch = dlsym(gMtlHandle, "op2mtl_dispatch");
 		K.dispatch_tg = dlsym(gMtlHandle, "op2mtl_dispatch_tg");
+		K.dispatch_threads = dlsym(gMtlHandle, "op2mtl_dispatch_threads");
 		gHaveCompute = K.kernel_new && K.kernel_free && K.kernel_max_threads && K.kernel_static_threadgroup_bytes &&
 		               K.dispatch;
 		if (!gHaveCompute)
@@ -5456,14 +5459,31 @@ cencDispatchGroups(id self, __unused SEL _cmd, MTLSize groups, MTLSize threads)
 	e->dispatches++;
 }
 
-/* dispatchThreads: a grid that is not a multiple of the group: the A4xx has no partial groups, so the grid is
- * rounded up to whole groups (said once a kernel; Metal kernels written for non-uniform groups do not check bounds) */
+/* dispatchThreads: a grid that is not a multiple of the group. 2026-12-19: op2mtl_dispatch_threads runs the edge
+ * groups smaller, as Metal's non-uniform threadgroups (SystemCheck metal.dispatch.nonuniform{,.grid}); an older op2mtl
+ * rounds the grid up to whole groups, as before (Metal kernels written for non-uniform groups do not check bounds) */
 static void
 cencDispatchThreads(id self, SEL _cmd, MTLSize grid, MTLSize threads)
 {
 	struct op2_cenc *e = cencOf(self);
 	if (!e || !threads.width || !threads.height || !threads.depth)
 		return;
+	struct op2_kernel *kk = kernelOf(e->pipeline);
+	if (K.dispatch_threads && kk && kk->gpu) {
+		if (!grid.width || !grid.height || !grid.depth)
+			return;
+		uint32_t g[3] = { (uint32_t)grid.width, (uint32_t)grid.height, (uint32_t)grid.depth };
+		uint32_t t[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
+		if (!K.dispatch_threads(gMtl, kk->gpu, g, t, e->tg_len, e->num_tg)) {
+			gStat.failed++;
+			static unsigned said;
+			if (said++ < 20)
+				op2_trace("K%u %s dispatch FAILED: %.90s", kk->serial, kk->name, M.last_error());
+			return;
+		}
+		e->dispatches++;
+		return;
+	}
 	MTLSize groups = MTLSizeMake((grid.width + threads.width - 1) / threads.width,
 	                             (grid.height + threads.height - 1) / threads.height,
 	                             (grid.depth + threads.depth - 1) / threads.depth);

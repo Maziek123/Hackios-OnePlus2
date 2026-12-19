@@ -289,6 +289,11 @@ OP2MTL_API bool op2mtl_dispatch(op2mtl_device *dev, op2mtl_kernel *k, const uint
 OP2MTL_API bool op2mtl_dispatch_tg(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3],
                                    const uint32_t threads[3], const uint32_t *tg_lengths, unsigned num_tg);
 
+/* dispatchThreads:threadsPerThreadgroup: (2026-12-19): `grid` threads in groups of `threads`, the edge groups smaller
+ * where the grid does not divide (as launches of whole and edge groups; the kernel sees the whole grid) */
+OP2MTL_API bool op2mtl_dispatch_threads(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t grid[3],
+                                        const uint32_t threads[3], const uint32_t *tg_lengths, unsigned num_tg);
+
 /* -- submission --------------------------------------------------------------------------------------- */
 /* everything encoded so far goes to the GPU; returns a fence (0 = nothing to wait for) */
 OP2MTL_API uint64_t op2mtl_commit(op2mtl_device *dev);

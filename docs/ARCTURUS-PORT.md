@@ -908,3 +908,19 @@ OP2Metal only (op2mtl unchanged, shader cache warm). Deploys out/deploy-20261218
   0 crashed, 5 skipped. metal.msaa and metal.msaa.memoryless pass (64 grey edge pixels), and the other nine MSAA tests
   now report grey edges too. No other change, no GPU fault beyond the boot self-test, peak 49 C.
 
+## Non-uniform threadgroups (19 December)
+
+- `dispatchThreads:` with a grid that does not divide into its groups was rounded up to whole groups: the extra
+  threads wrote past the app's buffers or over other threads' results, and kernels saw the rounded grid.
+- The A4xx has no partial groups, so `op2mtl_dispatch_threads` runs such a grid as up to 8 launches: the whole groups,
+  then the edge rows and columns in smaller groups. `lower_grid` (op2mtl.c, before finalize_for_gallium) makes each
+  launch read the whole grid from a hidden constant buffer (16 words: the launch's first group, the grid's groups, its
+  threads, the full group size): threadgroup_position_in_grid, thread_position_in_grid, threadgroups_per_grid and
+  threads_per_grid come out as Metal's, threads_per_threadgroup is the edge group's own size. No new registers.
+  `OP2MTL_NOGRID=1`: as before.
+- Phone 19 December 01:33 (OP2Metal 27ee1a90, op2mtl bd4aba3e, out/deploy-20261219-nonuniform): **85 pass, 8 fail**,
+  0 crashed, 5 skipped; both nonuniform tests pass, nothing else changed. SpringBoard runs no compute kernels.
+- Seen on the way, not from this change: the App Library's background is a light blur with the home screen's icons
+  readable through it (a heavy blur on 17 December 19:24). A folder's blur is the same as on 18 December 17:56.
+  Visual, left for after the Metal work.
+

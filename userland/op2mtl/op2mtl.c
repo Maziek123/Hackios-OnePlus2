@@ -4170,6 +4170,7 @@ struct op2mtl_kernel {
    unsigned tg_base;
    uint32_t tg_mask;
    unsigned tg_bases_ubo;
+   unsigned grid_ubo;        /* 1 + the constant buffer of the grid's shape (lower_grid); 0: the kernel reads none */
    unsigned max_shared;
 };
 
@@ -4278,6 +4279,94 @@ hanging_subgroup_op(nir_shader *s)
    return NULL;
 }
 
+/*
+ * Non-uniform threadgroups (2026-12-19, SystemCheck metal.dispatch.nonuniform{,.grid}). The A4xx has no partial groups,
+ * so a dispatchThreads: grid that does not divide into its groups runs as up to 8 launches (op2mtl_dispatch_threads):
+ * the whole groups, then the edge rows and columns with smaller groups. Each launch reads the WHOLE grid from a
+ * constant buffer of 16 words, `grid_ubo`: the launch's first group (0-2), the grid's groups (4-6), its threads
+ * (8-10) and the full group size (12-14). Here, before finalize_for_gallium, the kernel's
+ *   threadgroup_position_in_grid  workgroup_id            -> + first group
+ *   thread_position_in_grid       global_invocation_id    -> (workgroup_id + first group) * full size + local id
+ *   threadgroups_per_grid         num_workgroups          -> the grid's groups
+ *   threads_per_grid              num_workgroups * size   -> the grid's threads
+ * and threads_per_threadgroup stays the launch's group size, the edge groups' smaller one, as Metal's.
+ */
+static bool
+is_intr(nir_src *src, nir_intrinsic_op op)
+{
+   nir_instr *i = src->ssa->parent_instr;
+   return i->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(i)->intrinsic == op;
+}
+
+static nir_def *
+grid_word3(nir_builder *b, unsigned ubo, unsigned word)
+{
+   nir_def *c[3];
+   for (unsigned i = 0; i < 3; i++) {
+      unsigned off = 4 * (word + i);
+      c[i] = nir_load_ubo(b, 1, 32, nir_imm_int(b, (int)ubo), nir_imm_int(b, (int)off), .align_mul = 4,
+                          .align_offset = 0, .range_base = off, .range = 4);
+   }
+   return nir_vec(b, c, 3);
+}
+
+static unsigned
+lower_grid(nir_shader *s, unsigned ubo)
+{
+   unsigned n = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_create(impl);
+   /* threads_per_grid first: it is built from num_workgroups, which is rewritten below */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_imul || alu->def.bit_size != 32)
+            continue;
+         int w = is_intr(&alu->src[0].src, nir_intrinsic_load_num_workgroups) &&
+                 is_intr(&alu->src[1].src, nir_intrinsic_load_workgroup_size) ? 0 :
+                 is_intr(&alu->src[1].src, nir_intrinsic_load_num_workgroups) &&
+                 is_intr(&alu->src[0].src, nir_intrinsic_load_workgroup_size) ? 1 : -1;
+         if (w < 0)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def *g = grid_word3(&b, ubo, 8);
+         { unsigned sw[NIR_MAX_VEC_COMPONENTS]; for (unsigned c = 0; c < alu->def.num_components; c++) sw[c] = alu->src[w].swizzle[c]; nir_def_replace(&alu->def, nir_swizzle(&b, g, sw, alu->def.num_components)); }
+         n++;
+      }
+   }
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->def.bit_size != 32 || in->def.num_components != 3)
+            continue;
+         if (in->intrinsic == nir_intrinsic_load_workgroup_id) {
+            b.cursor = nir_after_instr(instr);
+            nir_def *v = nir_iadd(&b, &in->def, grid_word3(&b, ubo, 0));
+            nir_def_rewrite_uses_after(&in->def, v, v->parent_instr);
+            n++;
+         } else if (in->intrinsic == nir_intrinsic_load_global_invocation_id) {
+            b.cursor = nir_before_instr(instr);
+            nir_def *wg = nir_iadd(&b, nir_load_workgroup_id(&b), grid_word3(&b, ubo, 0));
+            nir_def *v = nir_iadd(&b, nir_imul(&b, wg, grid_word3(&b, ubo, 12)), nir_load_local_invocation_id(&b));
+            nir_def_replace(&in->def, v);
+            n++;
+         } else if (in->intrinsic == nir_intrinsic_load_num_workgroups) {
+            b.cursor = nir_before_instr(instr);
+            nir_def_replace(&in->def, grid_word3(&b, ubo, 4));
+            n++;
+         }
+      }
+   }
+   nir_metadata_preserve(impl, n ? nir_metadata_control_flow : nir_metadata_all);
+   if (n)
+      s->info.num_ubos = MAX2(s->info.num_ubos, ubo + 1);
+   return n;
+}
+
 OP2MTL_API op2mtl_kernel *
 op2mtl_kernel_new(op2mtl_device *dev, const struct op2mtl_function *fn)
 {
@@ -4302,6 +4391,18 @@ op2mtl_kernel_new(op2mtl_device *dev, const struct op2mtl_function *fn)
       say("kernel: %s reads cube textures 0x%x by face: as 2D arrays", k->name, k->cube_reads);
    cs->info.workgroup_size[0] = cs->info.workgroup_size[1] = cs->info.workgroup_size[2] = 0;
    cs->info.workgroup_size_variable = true;
+   {
+      /* the grid's shape (lower_grid): a constant buffer at an index none of the kernel's buffers has */
+      uint32_t used = info.threadgroup_bases_ubo ? 1u << (info.threadgroup_bases_ubo - 1) : 0;
+      for (unsigned i = 0; i < info.num_resources; i++) {
+         const struct air_resource *r = &info.resources[i];
+         if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) && r->index < 32)
+            used |= 1u << r->index;
+      }
+      unsigned ubo = (unsigned)ffs((int)~used) - 1;
+      if (ubo < 16 && !getenv("OP2MTL_NOGRID") && lower_grid(cs, ubo))
+         k->grid_ubo = ubo + 1;
+   }
    finalize_for_gallium(cs);
 
    for (unsigned i = 0; i < info.num_resources; i++) {
@@ -4435,9 +4536,20 @@ op2mtl_dispatch(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3], 
    return op2mtl_dispatch_tg(dev, k, groups, threads, NULL, 0);
 }
 
+static bool
+dispatch_common(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3], const uint32_t threads[3],
+                const uint32_t *tg_lengths, unsigned num_tg, const uint32_t *grid_threads);
+
 OP2MTL_API bool
 op2mtl_dispatch_tg(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3], const uint32_t threads[3],
                    const uint32_t *tg_lengths, unsigned num_tg)
+{
+   return dispatch_common(dev, k, groups, threads, tg_lengths, num_tg, NULL);
+}
+
+static bool
+dispatch_common(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3], const uint32_t threads[3],
+                const uint32_t *tg_lengths, unsigned num_tg, const uint32_t *grid_threads)
 {
    if (!k || !k->cso)
       return fail("dispatch: no kernel"), false;
@@ -4561,19 +4673,82 @@ op2mtl_dispatch_tg(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3
       pipe->bind_sampler_states(pipe, PIPE_SHADER_COMPUTE, 0, MIN2(nsmp, MAX_TEX), smp);
    }
 
-   struct pipe_grid_info grid = {
-      .work_dim = 3,
-      .block = { threads[0], threads[1], threads[2] },
-      .grid = { groups[0], groups[1], groups[2] },
-   };
-   pipe->launch_grid(pipe, &grid);
+   /* the launches (lower_grid): one, or with `grid_threads` set (dispatchThreads:) whole groups and smaller edge
+    * groups, each dimension cut into [0, whole) of full size and [whole, whole + 1) of the remainder */
+   uint32_t total[3], gt[3], start[2][3], count[2][3], size[2][3];
+   unsigned cuts[3];
+   for (unsigned d = 0; d < 3; d++) {
+      gt[d] = grid_threads ? grid_threads[d] : groups[d] * threads[d];
+      total[d] = groups[d];
+      uint32_t whole = gt[d] / threads[d], rem = gt[d] % threads[d];
+      cuts[d] = 0;
+      if (whole) {
+         start[cuts[d]][d] = 0, count[cuts[d]][d] = whole, size[cuts[d]][d] = threads[d];
+         cuts[d]++;
+      }
+      if (rem && k->grid_ubo) {
+         start[cuts[d]][d] = whole, count[cuts[d]][d] = 1, size[cuts[d]][d] = rem;
+         cuts[d]++;
+      } else if (rem) {   /* (a kernel that reads no grid position: the old rounding up) */
+         count[0][d] = whole + 1;
+         if (!whole)
+            start[0][d] = 0, size[0][d] = threads[d], cuts[d] = 1;
+      }
+   }
+   unsigned launches = 0;
+   for (unsigned cz = 0; cz < cuts[2]; cz++)
+      for (unsigned cy = 0; cy < cuts[1]; cy++)
+         for (unsigned cx = 0; cx < cuts[0]; cx++) {
+            const unsigned c[3] = { cx, cy, cz };
+            struct pipe_grid_info grid = { .work_dim = 3 };
+            uint32_t words[16] = { 0 };
+            for (unsigned d = 0; d < 3; d++) {
+               grid.block[d] = size[c[d]][d];
+               grid.grid[d] = count[c[d]][d];
+               words[d] = start[c[d]][d];
+               words[4 + d] = total[d];
+               words[8 + d] = gt[d];
+               words[12 + d] = threads[d];
+            }
+            if (k->grid_ubo) {
+               unsigned off = 0;
+               struct pipe_resource *res = NULL;
+               void *to = NULL;
+               u_upload_alloc(pipe->stream_uploader, 0, sizeof words, 64, &off, &res, &to);
+               if (!res || !to) {
+                  pipe_resource_reference(&res, NULL);
+                  pthread_mutex_unlock(&dev->lock);
+                  return fail("dispatch: %s: no upload space for the grid", k->name), false;
+               }
+               memcpy(to, words, sizeof words);
+               u_upload_unmap(pipe->stream_uploader);
+               pipe->set_constant_buffer(pipe, PIPE_SHADER_COMPUTE, k->grid_ubo - 1, false,
+                                         &(struct pipe_constant_buffer){ .buffer = res, .buffer_offset = off,
+                                                                         .buffer_size = sizeof words });
+               pipe_resource_reference(&res, NULL);
+            }
+            pipe->launch_grid(pipe, &grid);
+            launches++;
+         }
    pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
    static unsigned said_dispatch;
-   if (said_dispatch++ < 40)
-      say("dispatch: %s %ux%ux%u groups of %ux%ux%u", k->name, groups[0], groups[1], groups[2], threads[0],
-          threads[1], threads[2]);
+   if (said_dispatch++ < 40 || (launches > 1 && said_dispatch < 80))
+      say("dispatch: %s %ux%ux%u groups of %ux%ux%u, grid %ux%ux%u threads in %u launch(es)", k->name, groups[0],
+          groups[1], groups[2], threads[0], threads[1], threads[2], gt[0], gt[1], gt[2], launches);
    pthread_mutex_unlock(&dev->lock);
    return true;
+}
+
+/* dispatchThreads:threadsPerThreadgroup: -- a grid of threads that need not divide into the groups (lower_grid) */
+OP2MTL_API bool
+op2mtl_dispatch_threads(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t grid[3], const uint32_t threads[3],
+                        const uint32_t *tg_lengths, unsigned num_tg)
+{
+   if (!threads[0] || !threads[1] || !threads[2])
+      return true;
+   const uint32_t groups[3] = { DIV_ROUND_UP(grid[0], threads[0]), DIV_ROUND_UP(grid[1], threads[1]),
+                                DIV_ROUND_UP(grid[2], threads[2]) };
+   return dispatch_common(dev, k, groups, threads, tg_lengths, num_tg, grid);
 }
 
 /* -- submission --------------------------------------------------------------------------------------- */
