@@ -20,6 +20,7 @@
 #include <mach/mach_time.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <kern/thread.h>
 #include <stdarg.h>
 extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);   /* bsd/dev/op2_keeplog.c */
 
@@ -128,6 +129,8 @@ OP2GPU::getInstance(void)
 static uint64_t op2_gpu_ticks_to_us(uint64_t ticks);
 extern "C" volatile uint64_t op2_fb_scan_phys, op2_fb_scan_kick;   /* OP2Framebuffer.cpp: tearing diagnostic */
 extern "C" bool op2_fb_transfer(uint64_t *phys, uint64_t *start, uint64_t *end, bool *counted);
+extern "C" volatile void *op2_fa_thread;   /* OP2Framebuffer.cpp, FRAMES: the render thread */
+extern "C" volatile uint64_t op2_fa_hold, op2_fa_fence;   /* its time held and waiting for fences, mach ticks */
 /*
  * TEARPROOF (2026-12-17, log only): does the GPU draw into the page while the panel is being sent it? TEARDIAG below
  * counts submissions that NAME the page, at any time after its kick. Here: only jobs whose commands set it as colour
@@ -3126,7 +3129,11 @@ OP2GPUUserClient::gemCpuPrep(struct msm_gem_cpu_prep *req)
 
 	if (fence != 0 && fOwner) {
 		uint32_t timeout_ms = op2_gpu_deadline_ms(&req->timeout);
+		uint64_t faT0 = mach_absolute_time();
 		bool ok = fOwner->waitForFence(fence, timeout_ms);
+		if (op2_fa_thread == (void *)current_thread()) {
+			op2_fa_fence += mach_absolute_time() - faT0;   /* FRAMES */
+		}
 		describeFaults("cpu_prep");
 		if (!ok) {
 			return kIOReturnTimeout;
@@ -3558,6 +3565,9 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 					tp.counted = again.counted;
 				}
 				if (held) {
+					if (op2_fa_thread == (void *)current_thread()) {
+						op2_fa_hold += mach_absolute_time() - first;
+					}
 					uint32_t us = (uint32_t)op2_gpu_ticks_to_us(mach_absolute_time() - first);
 					gHoldN++;
 					gHoldAll++;
@@ -3645,7 +3655,11 @@ OP2GPUUserClient::waitFence(struct msm_wait_fence *req)
 	if (!fOwner) return kIOReturnNotReady;
 	uint32_t timeout_ms = op2_gpu_deadline_ms(&req->timeout);
 
+	uint64_t faT0 = mach_absolute_time();
 	bool ok = fOwner->waitForFence(req->fence, timeout_ms);
+	if (op2_fa_thread == (void *)current_thread()) {
+		op2_fa_fence += mach_absolute_time() - faT0;   /* FRAMES */
+	}
 	describeFaults("wait_fence");
 	return ok ? kIOReturnSuccess : kIOReturnTimeout;
 }

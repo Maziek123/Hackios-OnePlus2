@@ -161,12 +161,16 @@ def build(seed=None, qemu=False, nvram=False):
     # CPUs: cpu0 (boot) + cpu1 (SMP step 1). Extra cores are gated by the
     # `cpus=N` boot-arg (ml_parse_cpu_topology caps avail_cpus), so cpus=1
     # keeps single-core behavior with this ADT.
-    def _cpu_node(idx):
+    # 2026-12-19: the 4th node is the first A57 (big cluster, MPIDR 0x100), so cpus=4 is three A53s and one A57;
+    # OP2CPU.cpp powers the big cluster up for it. The 4th A53 (0x3) is no longer listed (MAX_CPUS 4).
+    def _cpu_node(idx, mpidr=None):
+        big = mpidr is not None and mpidr >= 0x100
+        mpidr = idx if mpidr is None else mpidr
         return node('cpu%d' % idx, [
             ph(),
             ('device_type', cstr('cpu')),
-            ('compatible', cstr('arm,cortex-a53') + cstr('ARM,v8')),
-            ('reg', u32(idx)),
+            ('compatible', (cstr('arm,cortex-a57') if big else b'') + cstr('arm,cortex-a53') + cstr('ARM,v8')),   # OP2CPU matches a53
+            ('reg', u32(mpidr)),
             ('cpu-id', u32(idx)),
             ('cluster-id', u32(0)),
             ('cluster-type', u32(0)),
@@ -182,7 +186,7 @@ def build(seed=None, qemu=False, nvram=False):
             ('peripheral-frequency', u32(timebase)),
             ('fixed-frequency', u32(timebase)),
         ])
-    cpu_nodes = [_cpu_node(0), _cpu_node(1), _cpu_node(2), _cpu_node(3)]
+    cpu_nodes = [_cpu_node(0), _cpu_node(1), _cpu_node(2), _cpu_node(3, 0x100)]
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
                          ('#size-cells', u32(0))], cpu_nodes)
 

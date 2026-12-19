@@ -143,7 +143,9 @@ LEXT(reset_vector)
 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
 	add		x19, x19, EXT(ResetHandlerData)@pageoff
 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
-#if HAS_CLUSTER
+#if HAS_CLUSTER || defined(ARM64_BOARD_CONFIG_MSM8994)
+	/* OP2 2026-12-19: the A57s are MPIDR 0x100-0x103: Affinity0 alone would match the A53 0x0-0x3 (ADT reg is the
+	 * whole MPIDR, OP2CPU's phys_id) */
 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
 #else
 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0

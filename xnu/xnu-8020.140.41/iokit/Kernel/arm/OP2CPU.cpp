@@ -39,6 +39,8 @@ static uint32_t op2_cpus_registered = 0;
 /* Per-core bring-up verdict, 1 = reached initCPU. Read by the probe
  * panic and the deadline dump (early-boot IOLogs scroll out of ramoops). */
 static uint32_t op2_ap_online[OP2_MAX_CPUS];
+/* the logical number of the first A57 that came online, -1: none (OP2Framebuffer.cpp pins the render thread to it) */
+extern "C" { volatile int op2_big_cpu = -1; }
 /* AP mailbox: written by the MMU-off scratch entry (start.s) via a
  * PC-relative store. Non-static: referenced from assembly. 64B aligned
  * so the AP's line never shares with anything else. */
@@ -171,9 +173,231 @@ static void udelay_kern(uint32_t us)
 	} while (now - start < ticks);
 }
 
-static int unclamp_secondary_cpu(uint32_t cpu)
+/*
+ * A57 (big) cluster power-up, 2026-12-19, with the user's OK for these register writes. After LK the cluster is off: its rail
+ * (VDD_APC1, PM8994 S9-S11) is off and its L2 collapsed. Values from the OnePlus 2 kernel (OnePlusOSS
+ * android_kernel_oneplus_msm8994, oneplus/6.0.1): clock-cpu-8994.c cpu_clock_8994_init_a57_v2 (A57 mux on GPLL0, 600 MHz),
+ * spm_devices.c msm_spm_turn_on_cpu_rail (cluster1_spm 0xf9013000, qcom,vctl-val 0xb8, about 920 mV), cpu_pwr_ctl.c
+ * power_on_l2_msm8994 (l2ccc_1 0xf900f000). Read first: an unconfigured power controller (SAW2_CFG 0) skips the big core, it
+ * Boot-arg op2big=0 (default since the 12:31 freeze): never; 1: read and log only, write nothing (dry run); 2: power up.
+ * Dry run (a57dry, 11:51): reads are safe; L2 off (L2_PWR_CTL 0x109506), SAW v3.0 (ver 0x30000000) with CFG 0: LK leaves it
+ * unconfigured, so CFG gets Linux's qcom,saw2-cfg 0x01 (the PMIC interface clock; with the user's OK) before the rail.
+ * The first try (a57two, 11:44) reset before any line: a CCI-400 read (dropped) or the panic on a failed processor_start
+ * (startAll no longer panics). Each step leaves a tag in ramoops ("A57: n").
+ */
+#define OP2_A57_GLB   0xf900f000UL   /* l2ccc_1: L2 power control; +0x54 the cluster's clock mux, +0x210 the SPM's Q2S */
+#define OP2_A57_SAW   0xf9013000UL   /* cluster1_spm (SAW2, "a57-l2") */
+extern "C" void op2_ramoops_ap_write(const char *s);   /* pe_serial.c: straight into the ring, survives a reset */
+static int
+op2_a57_cluster_on(void)
 {
-	if (cpu == 0 || cpu > 3) return -1;
+	static int state = 0;   /* 1 on, -1 failed */
+	if (state != 0) {
+		return state > 0 ? 0 : -1;
+	}
+	int mode = 0;   /* 2026-12-19, parked: off unless op2big=1 or 2 (see ARCTURUS-PORT.md, "The big cores") */
+	PE_parse_boot_argn("op2big", &mode, sizeof(mode));
+	if (mode == 0) {
+		IOLog("OP2CPU: A57 cluster: not powered (op2big=0)\n");
+		state = -1;
+		return -1;
+	}
+	op2_ramoops_ap_write("A57: 1 map\n");
+	volatile uint32_t *glb = (volatile uint32_t *)ml_io_map(OP2_A57_GLB, 0x1000);
+	volatile uint32_t *saw = (volatile uint32_t *)ml_io_map(OP2_A57_SAW, 0x1000);
+	if (glb == NULL || saw == NULL) {
+		IOLog("OP2CPU: A57 cluster: map failed\n");
+		state = -1;
+		return -1;
+	}
+	op2_ramoops_ap_write("A57: 2 read l2ccc\n");
+	uint32_t g14 = glb[0x14 / 4], g18 = glb[0x18 / 4], g54 = glb[0x54 / 4];
+	op2_ramoops_ap_write("A57: 3 read saw\n");
+	uint32_t s04 = saw[0x04 / 4], s08 = saw[0x08 / 4], s0c = saw[0x0c / 4], s14 = saw[0x14 / 4], s1c = saw[0x1c / 4];
+	uint32_t sfd0 = saw[0xfd0 / 4];
+	op2_ramoops_ap_write("A57: 4 reads done\n");
+	IOLog("OP2CPU: A57 cluster before: L2_PWR_CTL 0x%x STATUS 0x%x mux 0x%x; SAW id 0x%x cfg 0x%x spm_sts 0x%x pmic_sts 0x%x "
+	    "vctl 0x%x ver 0x%x\n", g14, g18, g54, s04, s08, s0c, s14, s1c, sfd0);
+	if (mode < 2) {
+		IOLog("OP2CPU: A57 cluster: dry run (op2big=1): nothing written, big core skipped\n");
+		state = -1;
+		return -1;
+	}
+	const uint32_t pon = (1U << 9) | (1U << 28);
+	if ((g14 & pon) == pon) {
+		IOLog("OP2CPU: A57 cluster: L2 already powered, no writes\n");
+		state = 1;
+		return 0;
+	}
+	if (s08 == 0) {
+		op2_ramoops_ap_write("A57: 4b saw cfg\n");
+		saw[0x08 / 4] = 0x01;   /* SAW2_CFG as msm_spm_drv_init leaves it (qcom,saw2-cfg) */
+		__asm__ volatile("dsb sy" ::: "memory");
+		udelay_kern(5);
+		IOLog("OP2CPU: A57 cluster: SAW2_CFG 0 -> 0x%x\n", saw[0x08 / 4]);
+	}
+	op2_ramoops_ap_write("A57: 5 mux\n");
+	/* clock: the cluster's mux on GPLL0 (600 MHz), as Linux does before the cluster is powered */
+	glb[0x54 / 4] = 0x6;
+	__asm__ volatile("dsb sy" ::: "memory");
+	udelay_kern(5);
+	op2_ramoops_ap_write("A57: 6 rail\n");
+	/* rail: Q2S (qchannel ignored, no legacy mode), voltage 0xb8, then enable */
+	glb[0x210 / 4] = 0x2;
+	__asm__ volatile("dsb sy" ::: "memory");
+	saw[0x1c / 4] = 0xb8;
+	__asm__ volatile("dsb sy" ::: "memory");
+	udelay_kern(2000);
+	saw[0x1c / 4] = 0x30080;
+	__asm__ volatile("dsb sy" ::: "memory");
+	udelay_kern(2000);
+	uint32_t pst = saw[0x14 / 4];
+	IOLog("OP2CPU: A57 cluster rail: pmic_sts 0x%x vctl 0x%x spm_sts 0x%x\n", pst, saw[0x1c / 4], saw[0x0c / 4]);
+	if (pst == 0) {
+		/* nothing went to the PMIC: the rail is not on, so no L2 or core steps on an unpowered cluster */
+		IOLog("OP2CPU: A57 cluster: the PMIC got nothing (pmic_sts 0): stopped before the L2, big core skipped\n");
+		op2_ramoops_ap_write("A57: 6b no pmic\n");
+		state = -1;
+		return -1;
+	}
+	op2_ramoops_ap_write("A57: 7 l2\n");
+	/* L2: power_on_l2_msm8994 */
+	static const struct {
+		uint16_t off;
+		uint32_t val;
+		uint16_t us;
+	} l2[] = {
+		{ 0x284, 0x00000000, 0 },   /* L1 invalidation by hardware */
+		{ 0x00c, 0x00400000, 0 },   /* assert PRESETDBGn */
+		{ 0x014, 0x00029716, 8 },   /* close L2/SCU logic GDHS, power up the cache */
+		{ 0x014, 0x00023716, 0 },   /* de-assert memory clamp */
+		{ 0x014, 0x0002371E, 8 },   /* wake the RAMs */
+		{ 0x014, 0x0002371C, 4 },   /* un-gate the clock */
+		{ 0x014, 0x0002361C, 2 },   /* de-assert logic clamp */
+		{ 0x014, 0x00022218, 4 },   /* de-assert logic reset */
+		{ 0x014, 0x10022218, 0 },   /* PMIC_APC on */
+		{ 0x00c, 0x00000000, 0 },   /* de-assert PRESETDBGn */
+	};
+	for (unsigned i = 0; i < sizeof(l2) / sizeof(l2[0]); i++) {
+		glb[l2[i].off / 4] = l2[i].val;
+		__asm__ volatile("dsb sy" ::: "memory");
+		if (l2[i].us) {
+			udelay_kern(l2[i].us);
+		}
+	}
+	/*
+	 * Wait for the L2 to finish powering up before any core is released. 11:57 (core started): STATUS 0x221600 right
+	 * after the sequence; 12:07 and 12:22 (core never started): 0x261a00 there, 0x221600 two seconds later: bit 18 is still
+	 * set while it comes up. 12:31: polling STATUS from 1 us after the last write hung this thread (no line after "7 l2"):
+	 * so no reads in that window. Wait 2 ms, read once; if still busy, 10 ms more and once more.
+	 */
+	uint64_t w0 = mach_absolute_time();
+	udelay_kern(2000);
+	uint32_t st = glb[0x18 / 4];
+	if ((st & (1U << 18)) != 0) {
+		udelay_kern(10000);
+		st = glb[0x18 / 4];
+	}
+	uint32_t wus = (uint32_t)((mach_absolute_time() - w0) * 10 / 192);
+	IOLog("OP2CPU: A57 cluster after: L2_PWR_CTL 0x%x STATUS 0x%x mux 0x%x; settled after %u us (%s)\n", glb[0x14 / 4], st,
+	    glb[0x54 / 4], wus, (st & (1U << 18)) == 0 ? "ok" : "STILL BUSY");
+	if ((st & (1U << 18)) != 0) {
+		op2_ramoops_ap_write("A57: 7b l2 busy\n");
+		state = -1;
+		return -1;   /* a core released now would never start (12:07, 12:22) */
+	}
+	state = 1;
+	return 0;
+}
+
+/* TZ-mediated register access (Linux scm_io_read/scm_io_write: SCM_SIP_FNID(SCM_SVC_IO 5, 1/2) with the atomic bit).
+ * read: true and *val on success. */
+static bool
+op2_scm_io_read(uint32_t addr, uint32_t *val)
+{
+	struct scm_desc_32 d;
+	bzero(&d, sizeof(d));
+	d.args[0] = addr;
+	d.arginfo = 1;
+	int32_t rc = op2_scm_call2_armv8_32(0x82000501, &d);
+	*val = d.ret[0];
+	return rc == 0;
+}
+static bool
+op2_scm_io_write(uint32_t addr, uint32_t val)
+{
+	struct scm_desc_32 d;
+	bzero(&d, sizeof(d));
+	d.args[0] = addr;
+	d.args[1] = val;
+	d.arginfo = 2;
+	return op2_scm_call2_armv8_32(0x82000502, &d) == 0;
+}
+#define OP2_L2_KICK 0xf911210c   /* l2ccc reg 1 (both clusters' nodes name it): bit 0 = the L2 SPM's soft wake kick */
+
+/* state of an A57 that did not check in (startAll), read only */
+static void
+op2_a57_dump(uint32_t core)
+{
+	volatile uint32_t *acc = (volatile uint32_t *)ml_io_map(0xf90cb000UL + (core & 3) * 0x10000UL, 0x1000);
+	volatile uint32_t *glb = (volatile uint32_t *)ml_io_map(OP2_A57_GLB, 0x1000);
+	volatile uint32_t *saw = (volatile uint32_t *)ml_io_map(OP2_A57_SAW, 0x1000);
+	uint32_t kick = 0;
+	bool ok = op2_scm_io_read(OP2_L2_KICK, &kick);
+	IOLog("OP2CPU: A57 core %u did not check in: ACC PWR_CTL 0x%x GATE 0x%x; L2_PWR_CTL 0x%x STATUS 0x%x mux 0x%x; "
+	    "SAW spm_sts 0x%x pmic_sts 0x%x; kick 0x%x (%s)\n", core, acc ? acc[0x04 / 4] : 0, acc ? acc[0x14 / 4] : 0,
+	    glb ? glb[0x14 / 4] : 0, glb ? glb[0x18 / 4] : 0, glb ? glb[0x54 / 4] : 0, saw ? saw[0x0c / 4] : 0,
+	    saw ? saw[0x14 / 4] : 0, kick, ok ? "read" : "read failed");
+}
+
+/* an A57 core: the cluster first, then the same ACC sequence as an A53 at the core's own ACC, then (as Linux
+ * msm8994_unclamp_secondary_arm_cpu) bit 0 of the L2 kick cleared through TZ (with the user's OK, 2026-12-19: the core
+ * started at 11:57 and not at 12:07 with the same steps). No LDO set-up: it is for retention, which our idle does not use. */
+static int
+unclamp_a57_cpu(uint32_t core)
+{
+	if (core > 3 || op2_a57_cluster_on() != 0) {
+		return -1;
+	}
+	volatile uint32_t *acc = (volatile uint32_t *)ml_io_map(0xf90cb000UL + core * 0x10000UL, 0x1000);
+	if (acc == NULL) {
+		return -1;
+	}
+	op2_ramoops_ap_write("A57: 8 acc\n");
+	static const uint32_t seq[][2] = {
+		{ 0x14, 0x01 }, { 0x14, 0x03 }, { 0x04, 0x79 }, { 0x04, 0x7D }, { 0x04, 0x3D }, { 0x04, 0x3C }, { 0x04, 0x0C },
+		{ 0x04, 0x8C },
+	};
+	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+		acc[seq[i][0] / 4] = seq[i][1];
+		__asm__ volatile("dmb sy" ::: "memory");
+		udelay_kern(2);
+	}
+	op2_ramoops_ap_write("A57: 9 released\n");
+	{
+		uint32_t kick = 0, after = 0;
+		bool rd = op2_scm_io_read(OP2_L2_KICK, &kick);
+		bool wr = false;
+		if (rd) {
+			op2_ramoops_ap_write("A57: 10 kick clear\n");
+			wr = op2_scm_io_write(OP2_L2_KICK, kick & ~1U);
+			op2_scm_io_read(OP2_L2_KICK, &after);
+		}
+		IOLog("OP2CPU: A57 L2 kick 0x%x: %s, %s, now 0x%x\n", kick, rd ? "read" : "read FAILED (nothing written)",
+		    !rd ? "-" : (wr ? "bit 0 cleared" : "write FAILED"), after);
+	}
+	IOLog("OP2CPU: A57 core %u unclamped - PWR_CTL: 0x%08x, GATE_CTL: 0x%08x\n", core, acc[0x04 / 4], acc[0x14 / 4]);
+	return 0;
+}
+
+/* phys: the core's MPIDR (ADT reg): 0x0-0x3 the A53s, 0x100-0x103 the A57s */
+static int unclamp_secondary_cpu(uint32_t phys)
+{
+	if ((phys & 0xff00) == 0x100) {
+		return unclamp_a57_cpu(phys & 0xff);
+	}
+	uint32_t cpu = phys & 0xff;
+	if (phys > 3 || cpu == 0) return -1;
 
 	vm_offset_t ldo_pa = 0xf9070000UL + cpu * 0x1000UL;
 	vm_offset_t acc_pa = 0xf908b000UL + cpu * 0x10000UL;
@@ -338,19 +562,29 @@ OP2CPU::startAll(void *arg __unused, wait_result_t result __unused)
 		IOLog("OP2CPU(%u): invoking processor_start\n", i);
 		kern_return_t kr = processor_start(cpu->machProcessor);
 		if (kr != KERN_SUCCESS) {
-			panic("OP2CPU(%u): processor_start failed: %d", i, kr);
+			/* 2026-12-19: was a panic; a core that cannot start (an A57 skipped by its checks) stays off */
+			IOLog("OP2CPU(%u): processor_start failed: %d: core left off\n", i, kr);
+			continue;
 		}
 
-		clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+		bool big = (cpu->phys_id & 0xff00) == 0x100;
+		uint32_t wait_ms = big ? 2000 : 500;   /* an A57 also gets TZ's cluster cold boot */
+		clock_interval_to_deadline(wait_ms, kMillisecondScale, &deadline);
 		while (__atomic_load_n(&cpu->cpu_initialized, __ATOMIC_ACQUIRE) == 0) {
 			if (mach_absolute_time() > deadline) {
-				IOLog("OP2CPU(%u): secondary core bring-up timed out after 500ms; skipping core and continuing\n", i);
+				IOLog("OP2CPU(%u): secondary core bring-up timed out after %u ms; skipping core and continuing\n", i, wait_ms);
+				if (big) {
+					op2_a57_dump(cpu->phys_id & 0xff);
+				}
 				break;
 			}
 			IOSleep(2);
 		}
 		if (__atomic_load_n(&cpu->cpu_initialized, __ATOMIC_ACQUIRE) != 0) {
 			IOLog("OP2CPU(%u): came online successfully!\n", i);
+			if ((cpu->phys_id & 0xff00) == 0x100 && op2_big_cpu < 0) {
+				op2_big_cpu = (int)i;
+			}
 			if (i < OP2_MAX_CPUS) {
 				__atomic_store_n(&op2_ap_online[i], 1, __ATOMIC_RELEASE);
 			}
@@ -567,8 +801,8 @@ OP2CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
 	struct scm_desc_32 desc;
 	bzero(&desc, sizeof(desc));
 	desc.args[0] = (uint32_t)boot_addr;
-	desc.args[1] = (1 << cpu_num); // aff0
-	desc.args[2] = (1 << 0);       // aff1: Cluster 0
+	desc.args[1] = (1 << (phys_id & 0xff));         // aff0: the core in its cluster
+	desc.args[2] = (1 << ((phys_id >> 8) & 0xff));  // aff1: cluster 0 (A53) or 1 (A57)
 	desc.args[3] = (1 << 0);       // aff2: 1
 	desc.args[4] = ~0U;            // reserved
 	desc.args[5] = 0x02 | 0x01;    // SCM_FLAG_COLDBOOT_MC | SCM_FLAG_HLOS
@@ -587,7 +821,7 @@ OP2CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
 	IOLog("OP2CPU(%u): SCM set-boot-addr ok\n", cpu_num);
 
 	// 4. Unclamp secondary CPU via ACC & LDO
-	if (unclamp_secondary_cpu(cpu_num) != 0) {
+	if (unclamp_secondary_cpu(phys_id) != 0) {
 		IOLog("OP2CPU(%u): ERROR unclamp failed!\n", cpu_num);
 		return KERN_FAILURE;
 	}
@@ -612,6 +846,11 @@ OP2CPU::signalCPU(IOCPU *target)
 {
 	if (target && op2_gic_dist_base != 0) {
 		uint32_t target_cpu = target->getCPUNumber();
+		OP2CPU *t = OSDynamicCast(OP2CPU, target);
+		if (t != NULL) {
+			/* the GIC's CPU interface: 0-3 the A53s, 4-7 the A57s (not the logical number: cpu 3 can be an A57) */
+			target_cpu = (t->phys_id & 0xff) + 4 * ((t->phys_id >> 8) & 0xff);
+		}
 		uint32_t sgir = ((1U << target_cpu) << 16) | 1U; // SGI 1
 		*(volatile uint32_t *)(op2_gic_dist_base + 0x0F00) = sgir;
 		__asm__ volatile("dmb sy" ::: "memory");

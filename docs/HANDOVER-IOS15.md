@@ -694,7 +694,7 @@ Not in git: `logs/`, `reference/` (the hakios checkout), `backup/`, Wi-Fi firmwa
 
 From the iOS 12 port, still valid here. The old handover itself: [HANDOVER_KNOWLEDGE_BASE.md](HANDOVER_KNOWLEDGE_BASE.md).
 
-* **Hardware**: MSM8994 v2.1, 4× A53 (MPIDR 0x0–0x3) and 4× A57 (0x100–0x103; never started),
+* **Hardware**: MSM8994 v2.1, 4× A53 (MPIDR 0x0–0x3) and 4× A57 (0x100–0x103; one started once on 19 December, unreliable, parked: ARCTURUS-PORT.md, "The big cores"),
   Adreno 430, 4 GB LPDDR4, GICv2 (distributor 0xf9000000, CPU interface 0xf9002000), generic timer at 19.2 MHz,
   touch on I2C bus 4 (0xf9927000, address 0x20).
 * **Memory map**: the reserved regions below 0x10200000 (TrustZone, modem, peripherals, QSEE) must never be

@@ -344,6 +344,136 @@ extern "C" bool op2_gpu_wait_surface(uint64_t phys, uint32_t timeout_ms);   /* O
 extern uint32_t op2_hk_level, op2_hk_changes;   /* OP2Buttons.cpp: the chin Home key */
 extern uint32_t op2_digi_posts, op2_digi_backboardd;   /* OP2Digitizer.cpp: touch events queued, backboardd connected */
 extern uint64_t op2_scaler_transforms, op2_scaler_fails;
+/*
+ * FRAMES (2026-12-19, log only; op2frames=0: off). Where the render thread (the thread that ends swaps: backboardd's)
+ * spends each frame: running on a CPU, held in gemSubmit for the page on the panel (OP2GPU.cpp, HOLD), waiting for GPU
+ * fences (cpu_prep, wait_fence), blocked in SwapWait, waiting for a free core, and asleep otherwise (the next tick,
+ * locks). A frame ends at SwapEnd; one 20 ms or more after the one before missed a refresh; 50 ms or more is an idle
+ * gap, not counted. One line every 120 counted frames. The parts can overlap a little (a wait also runs some code).
+ */
+extern "C" {
+volatile void *op2_fa_thread;                                    /* the render thread, once it ended a swap */
+volatile uint64_t op2_fa_hold, op2_fa_fence, op2_fa_swapwait;    /* mach ticks it spent in each, since boot */
+}
+extern "C" uint64_t thread_get_runtime_self(void);
+struct op2_fa_sum {
+	uint32_t n;
+	uint64_t len, cpu, hold, fence, sw, core, rest;   /* mach ticks */
+};
+static void
+op2_fa_add(struct op2_fa_sum *s, uint64_t len, uint64_t cpu, uint64_t hold, uint64_t fence, uint64_t sw, uint64_t core)
+{
+	core = core > cpu ? core - cpu : 0;   /* the runnable timer counts the running time too (frames1): the real wait for a core */
+	uint64_t used = cpu + hold + fence + sw + core;
+	s->n++;
+	s->len += len;
+	s->cpu += cpu;
+	s->hold += hold;
+	s->fence += fence;
+	s->sw += sw;
+	s->core += core;
+	s->rest += used < len ? len - used : 0;
+}
+/* an average of a sum in mach ticks, as "12.3" ms */
+static const char *
+op2_fa_ms(char *b, uint64_t sum, uint32_t n)
+{
+	uint64_t t = n ? sum / n / 1920 : 0;   /* 1920 ticks of 19.2 MHz = 0.1 ms */
+	snprintf(b, 12, "%llu.%llu", t / 10, t % 10);
+	return b;
+}
+static void
+op2_fa_log(const char *what, const struct op2_fa_sum *s)
+{
+	char a[12], c[12], h[12], f[12], w[12], k[12], r[12];
+	IOLog("OP2 FB FRAMES: %s %u: %s ms = cpu %s + held %s + gpu wait %s + swapwait %s + no core %s + asleep %s\n", what,
+	    s->n, op2_fa_ms(a, s->len, s->n), op2_fa_ms(c, s->cpu, s->n), op2_fa_ms(h, s->hold, s->n),
+	    op2_fa_ms(f, s->fence, s->n), op2_fa_ms(w, s->sw, s->n), op2_fa_ms(k, s->core, s->n), op2_fa_ms(r, s->rest, s->n));
+}
+/* the calling thread's time waiting for a core (runnable, not running), in mach ticks */
+static uint64_t
+op2_fa_runnable(void)
+{
+	time_value_t u, s, r;
+	thread_read_times(current_thread(), &u, &s, &r);
+	return ((uint64_t)r.seconds * 1000000ULL + (uint64_t)r.microseconds) * 192ULL / 10ULL;
+}
+/*
+ * PIN (2026-12-19; op2pin=0: off): the render thread (the one that ends swaps) runs on the A57 that OP2CPU.cpp brought up,
+ * once there is one. FRAMES (frames1, 10:47) showed its CPU work per frame decides the late frames; an A57 does more per
+ * clock than an A53. Bound once per thread, at its first SwapEnd; a restarted backboardd's new thread is bound again.
+ */
+extern "C" volatile int op2_big_cpu;   /* OP2CPU.cpp */
+extern "C" processor_t cpu_to_processor(int cpu);
+extern "C" processor_t thread_bind(processor_t processor);
+static void
+op2_pin_render(void)
+{
+	static int on = -1;
+	static void *pinned;
+	if (on < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2pin", &v, sizeof(v));
+		on = v != 0;
+	}
+	int big = op2_big_cpu;
+	void *self = (void *)current_thread();
+	if (!on || big < 0 || pinned == self) {
+		return;
+	}
+	processor_t p = cpu_to_processor(big);
+	if (p == PROCESSOR_NULL) {
+		return;
+	}
+	pinned = self;
+	thread_bind(p);
+	thread_block(THREAD_CONTINUE_NULL);   /* the binding takes effect at the next dispatch */
+	IOLog("OP2 FB: render thread (pid %d) pinned to cpu %d, an A57 (op2pin=0: off)\n", proc_selfpid(), big);
+}
+/* SwapEnd, in the caller's thread */
+static void
+op2_fa_frame(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2frames", &v, sizeof(v));
+		on = v != 0;
+	}
+	if (!on) {
+		return;
+	}
+	static uint64_t pT, pCpu, pHold, pFence, pSw, pCore;
+	static struct op2_fa_sum hit, miss;
+	static uint32_t gaps;
+	uint64_t now = mach_absolute_time(), cpu = thread_get_runtime_self(), core = op2_fa_runnable();
+	uint64_t hold = op2_fa_hold, fence = op2_fa_fence, sw = op2_fa_swapwait;
+	void *self = (void *)current_thread();
+	if (op2_fa_thread == self && pT != 0) {
+		uint64_t len = now - pT;
+		if (len >= 960000ULL) {   /* 50 ms */
+			gaps++;
+		} else {
+			op2_fa_add(len >= 384000ULL ? &miss : &hit, len, cpu - pCpu, hold - pHold, fence - pFence, sw - pSw,
+			    core - pCore);
+		}
+	}
+	op2_fa_thread = self;
+	pT = now;
+	pCpu = cpu;
+	pHold = hold;
+	pFence = fence;
+	pSw = sw;
+	pCore = core;
+	if (hit.n + miss.n >= 120) {
+		op2_fa_log("on time", &hit);
+		op2_fa_log("late", &miss);
+		IOLog("OP2 FB FRAMES: %u idle gaps of 50 ms or more\n", gaps);
+		bzero(&hit, sizeof(hit));
+		bzero(&miss, sizeof(miss));
+		gaps = 0;
+	}
+}
 static uint64_t op2_fb_begin_count;    /* SwapBegin calls (selector 4) */
 static uint64_t op2_fb_swapwait_busy;  /* SwapWait polls answered busy (page not released yet) */
 static uint64_t op2_fb_cancel_count;   /* SwapCancel calls (selector 52, iOS 15) */
@@ -4696,6 +4826,8 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 		if (op2_fb_swap_count < 3 || (op2_fb_swap_count % (op2_gpu_renders() ? 20 : 1500)) == 19) {
 			op2_psnap_ustack("SwapEnd");   /* D3: the path that does reach SwapEnd */
 		}
+		op2_pin_render();
+		op2_fa_frame();
 		fFB->swap(rec);
 		op2_screen_frame();
 		break;
@@ -4850,6 +4982,7 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 				uint64_t deadline = 0;
 				clock_interval_to_deadline(50, kMillisecondScale, &deadline);
 				op2_fb_swapwait_waits++;
+				uint64_t faT0 = mach_absolute_time();   /* FRAMES: the render thread's time here */
 				while ((int32_t)(w - fFB->fCompletedSwapID) > 0) {
 					/* a timed release (op2_fb_rel_at) is nobody's wakeup: sleep no longer than to it */
 					uint64_t dl = (op2_fb_rel_pending && op2_fb_rel_at < deadline) ? op2_fb_rel_at : deadline;
@@ -4863,6 +4996,9 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 							break;
 						}
 					}
+				}
+				if (op2_fa_thread == (void *)current_thread()) {
+					op2_fa_swapwait += mach_absolute_time() - faT0;
 				}
 			}
 		}

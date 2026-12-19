@@ -924,3 +924,60 @@ OP2Metal only (op2mtl unchanged, shader cache warm). Deploys out/deploy-20261218
   readable through it (a heavy blur on 17 December 19:24). A folder's blur is the same as on 18 December 17:56.
   Visual, left for after the Metal work.
 
+
+## Where a late frame loses its time (19 December, kernel `frames1`, log only)
+
+- **New line `OP2 FB FRAMES`** (`OP2Framebuffer.cpp`, `OP2GPU.cpp`; `op2frames=0`: off): every 120 frames of the render thread (the thread
+  that ends swaps), split into on-time frames and late ones (20 ms or more since the one before; 50 ms or more is an idle gap, not counted).
+  Parts: `cpu` (running), `held` (HOLD in gemSubmit), `gpu wait` (cpu_prep, wait_fence), `swapwait`, `no core`, `asleep`.
+  **`no core` includes the running time** (the thread's runnable timer counts both): the real wait for a core is `no core` minus `cpu`.
+  Fix that in the line when the kernel is next built for another reason.
+- **Result (10:47 boot, 390 MHz, peak 50 C, disk OK), the same scenes driven by remote:**
+
+  | Scene | Late frames | Late frame: cpu | held | gpu wait | Real wait for a core |
+  |---|---|---|---|---|---|
+  | Swiping between home pages | 23-43 % | 12-16 ms | 5-13 ms | 0.3-3 ms | about 1 ms |
+  | Scrolling the App Library | 56-92 % | 23-26 ms | 0-1 ms | 0.2 ms | under 1 ms |
+  | Flappy Bird title screen | 0-4 % | 4.4 ms | 9-15 ms | 1.3 ms | about 0.3 ms |
+
+  On-time frames: cpu 4-7 ms, held under 2 ms, gpu wait under 2 ms. SwapWait never blocks.
+- **So there are two different limits.** Home page swipes and the odd late frame in games lose their refresh to the hold: the CPU part alone
+  would fit. The App Library is limited by the render thread's own CPU work (25 ms a frame); the hold plays no part there.
+- **App Library profile (backboardd's user samples by library):** QuartzCore 35-54 %, op2mtl 11-21 %, malloc 10-12 %, OP2Metal 1-3 %.
+  About half of backboardd's samples are in the kernel; the top address is `ml_set_interrupts_enabled` (samples land where interrupts come
+  back on, so it hides the real place), then `gemSubmit+0x81c`.
+- **`op2hold=0` tried (11:04 boot, the same image and scenes, set in the saved boot settings):** swipes 11-22 % late (23-43 % with the hold),
+  App Library unchanged (56-82 %, cpu 24-27 ms), Flappy Bird 0 late. The late swipe frames still have 14-16 ms of cpu. TEARPROOF: 17-26 jobs a
+  window drew into the page during its transfer (0 with the hold). **The user: "nothing much changed and there is more tearing".** The hold stays on.
+- **Next:** less CPU per frame on the render thread: it decides both the swipes and the App Library. A third page would let the hold go without
+  tearing, but would win little while the CPU part is this close to 16.7 ms.
+
+## The big cores (19 December, afternoon; parked, `op2big` off by default)
+
+The user's idea: bring up the four Cortex-A57s one per boot (`op2_cpuboost` off). The render thread is one thread, so the gain is an
+A57's speed per clock, not more cores. Steps from the OnePlus 2 kernel (OnePlusOSS `android_kernel_oneplus_msm8994`, `oneplus/6.0.1`,
+downloaded to the session scratch only): `clock-cpu-8994.c`, `spm_devices.c`, `cpu_pwr_ctl.c`, `cpu_ops.c`, `msm8994*.dtsi`.
+
+**Code (in the tree, off):** `OP2CPU.cpp` (`op2_a57_cluster_on`, `unclamp_a57_cpu`, `op2_a57_dump`, `op2_scm_io_*`), `start.s`
+(MPIDR match with Aff1 on MSM8994), `tools/mkadt.py` (the 4th CPU node is the A57 0x100, compatible `arm,cortex-a57` + `arm,cortex-a53`,
+so `cpus=4` = three A53 + one A57), `OP2Framebuffer.cpp` (`op2_pin_render`: the render thread bound to the A57, `op2pin=0` off). Boot-arg
+`op2big`: 0 off (default), 1 read and log only, 2 power up. A core that does not start no longer panics `startAll`.
+
+**Power-up, with the user's OK for each register:** `SAW2_CFG` 0x01 (0xf9013008; LK leaves the A57 SAW, v3.0, unconfigured), A57 mux on
+GPLL0 600 MHz (0xf900f054 = 6), Q2S (0xf900f210 = 2), VCTL 0xb8 then 0x30080 (0xf901301c; the rail: S9-S11 read back on at b8), the
+L2 sequence at 0xf900f000 (+0x284, +0x0c, +0x14), the core's ACC (0xf90cb000 +0x14/+0x04), the TZ boot address with aff1 bit 1, and
+the L2 kick bit 0 cleared through TZ (0xf911210c; it was 0).
+
+| Boot | Image | Result |
+|---|---|---|
+| 11:29 | a57one | 3/4 registered: OP2CPU matched `arm,cortex-a53` only; A57 not touched |
+| 11:44 | a57two | reset within a minute: a CCI-400 read (0xf9100000) for the log, dropped since |
+| 11:49 | a57dry | reads only: L2 off (0x109506), SAW v3.0 CFG 0 |
+| 11:57 | a57pwr | **the A57 ran** as cpu 3 (MPIDR 0x100). Not pinned: App Library late 74 -> 50 %, swipes 28 -> 22 %; peak 64 C (warm start) |
+| 12:07 | a57pin | core never started (crumbs 0); L2 STATUS 0x261a00 at release |
+| 12:22 | a57kick | same; 0x261a00 at release, 0x221600 two seconds later: **released before the L2 was up** (11:57 had 0x221600 there) |
+| 12:31 | a57wait | polling L2 STATUS from 1 us after the sequence: the first start froze (no USB log, about 10 min), the image started again and hung its start thread at "A57: 7 l2" until the deadline |
+
+**Not tried:** `a57wait2` (out/snapshots/20261219-124640-a57wait2): 2 ms fixed wait, one STATUS read (+10 ms and one more if bit 18 is set),
+no release while busy. **Lessons:** no CCI-400 reads; no reads of 0xf900f018 right after the L2 sequence; a freeze in the core start is
+not caught by `op2_deadline`. The A57 rail stays on once up (no SPM power collapse), so expect more heat. Back on frames1 (12:55).
