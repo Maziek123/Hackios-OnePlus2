@@ -33,6 +33,9 @@
 #include "freedreno/freedreno_resource.h"  /* op2mtl_texture_from_iosurface_plane: the real row length */
 #include "freedreno/freedreno_context.h"   /* op2_fd_stat, op2_fd_barrier_draws (fd4-texture-barrier.patch) */
 #include "freedreno/freedreno_batch.h"     /* depth_sysmem_prep: the depth buffer's registers */
+#include "freedreno/freedreno_fence.h"     /* op2mtl_commit: the merged jobs go to the kernel (fd-submit-merge.patch) */
+extern int op2_fd_no_merge;
+extern unsigned op2_fd_merge_draws;
 #include "freedreno/freedreno_resource.h"
 #include "freedreno/a4xx/fd4_format.h"
 #include "freedreno/ir3/ir3_gallium.h"   /* ir3_get_shader: what ir3 made of a fragment function (fb_read) */
@@ -1049,6 +1052,13 @@ op2mtl_device_open(void)
    /* framebuffer fetch: below this many draws the job goes on after a cache flush, 0 ends it every time as before
     * (boot-arg op2barrier=N, OP2Metal.m). Not "never": a commit waits for the GPU, so the GPU should start early. */
    op2_fd_barrier_draws = getenv("OP2MTL_BARRIER") ? (unsigned)atoi(getenv("OP2MTL_BARRIER")) : 32;
+   op2_fd_no_merge = getenv("OP2MTL_NOMERGE") != NULL;
+   if (getenv("OP2MTL_MERGE_DRAWS"))
+      op2_fd_merge_draws = (unsigned)atoi(getenv("OP2MTL_MERGE_DRAWS"));
+   if (op2_fd_no_merge)
+      say("jobs: one kernel call each (OP2MTL_NOMERGE)");
+   else
+      say("jobs: small ones merged; a job of %u draws or more goes at once (0: never)", op2_fd_merge_draws);
    say("framebuffer fetch barrier: inside the job below %u draws", op2_fd_barrier_draws);
    dev->screen = fd_drm_screen_create_renderonly(fd, NULL, &config);
    if (!dev->screen)
@@ -4790,6 +4800,8 @@ op2mtl_commit(op2mtl_device *dev)
    pthread_mutex_lock(&dev->lock);
    struct pipe_fence_handle *f = NULL;
    dev->pipe->flush(dev->pipe, &f, 0);
+   if (f && f->fence)
+      fd_fence_flush(f->fence);   /* the commit's merged jobs: one kernel call, now */
    uint64_t id = 0;
    if (f) {
       id = ++dev->fence_seq;

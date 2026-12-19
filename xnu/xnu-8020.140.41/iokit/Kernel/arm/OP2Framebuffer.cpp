@@ -358,16 +358,18 @@ volatile uint64_t op2_fa_hold, op2_fa_fence, op2_fa_swapwait;    /* mach ticks i
 extern "C" uint64_t thread_get_runtime_self(void);
 struct op2_fa_sum {
 	uint32_t n;
-	uint64_t len, cpu, hold, fence, sw, core, rest;   /* mach ticks */
+	uint64_t len, cpu, sys, hold, fence, sw, core, rest;   /* mach ticks; sys: the kernel part of cpu */
 };
 static void
-op2_fa_add(struct op2_fa_sum *s, uint64_t len, uint64_t cpu, uint64_t hold, uint64_t fence, uint64_t sw, uint64_t core)
+op2_fa_add(struct op2_fa_sum *s, uint64_t len, uint64_t cpu, uint64_t sys, uint64_t hold, uint64_t fence, uint64_t sw,
+    uint64_t core)
 {
 	core = core > cpu ? core - cpu : 0;   /* the runnable timer counts the running time too (frames1): the real wait for a core */
 	uint64_t used = cpu + hold + fence + sw + core;
 	s->n++;
 	s->len += len;
 	s->cpu += cpu;
+	s->sys += sys;
 	s->hold += hold;
 	s->fence += fence;
 	s->sw += sw;
@@ -385,17 +387,18 @@ op2_fa_ms(char *b, uint64_t sum, uint32_t n)
 static void
 op2_fa_log(const char *what, const struct op2_fa_sum *s)
 {
-	char a[12], c[12], h[12], f[12], w[12], k[12], r[12];
-	IOLog("OP2 FB FRAMES: %s %u: %s ms = cpu %s + held %s + gpu wait %s + swapwait %s + no core %s + asleep %s\n", what,
-	    s->n, op2_fa_ms(a, s->len, s->n), op2_fa_ms(c, s->cpu, s->n), op2_fa_ms(h, s->hold, s->n),
+	char a[12], c[12], y[12], h[12], f[12], w[12], k[12], r[12];
+	IOLog("OP2 FB FRAMES: %s %u: %s ms = cpu %s (kernel %s) + held %s + gpu wait %s + swapwait %s + no core %s + asleep %s\n",
+	    what, s->n, op2_fa_ms(a, s->len, s->n), op2_fa_ms(c, s->cpu, s->n), op2_fa_ms(y, s->sys, s->n), op2_fa_ms(h, s->hold, s->n),
 	    op2_fa_ms(f, s->fence, s->n), op2_fa_ms(w, s->sw, s->n), op2_fa_ms(k, s->core, s->n), op2_fa_ms(r, s->rest, s->n));
 }
-/* the calling thread's time waiting for a core (runnable, not running), in mach ticks */
+/* the calling thread's runnable time (running or waiting for a core) and its kernel (system) time, in mach ticks */
 static uint64_t
-op2_fa_runnable(void)
+op2_fa_runnable(uint64_t *sys)
 {
 	time_value_t u, s, r;
 	thread_read_times(current_thread(), &u, &s, &r);
+	*sys = ((uint64_t)s.seconds * 1000000ULL + (uint64_t)s.microseconds) * 192ULL / 10ULL;
 	return ((uint64_t)r.seconds * 1000000ULL + (uint64_t)r.microseconds) * 192ULL / 10ULL;
 }
 /*
@@ -443,10 +446,11 @@ op2_fa_frame(void)
 	if (!on) {
 		return;
 	}
-	static uint64_t pT, pCpu, pHold, pFence, pSw, pCore;
+	static uint64_t pT, pCpu, pSys, pHold, pFence, pSw, pCore;
 	static struct op2_fa_sum hit, miss;
 	static uint32_t gaps;
-	uint64_t now = mach_absolute_time(), cpu = thread_get_runtime_self(), core = op2_fa_runnable();
+	uint64_t sys = 0;
+	uint64_t now = mach_absolute_time(), cpu = thread_get_runtime_self(), core = op2_fa_runnable(&sys);
 	uint64_t hold = op2_fa_hold, fence = op2_fa_fence, sw = op2_fa_swapwait;
 	void *self = (void *)current_thread();
 	if (op2_fa_thread == self && pT != 0) {
@@ -454,13 +458,14 @@ op2_fa_frame(void)
 		if (len >= 960000ULL) {   /* 50 ms */
 			gaps++;
 		} else {
-			op2_fa_add(len >= 384000ULL ? &miss : &hit, len, cpu - pCpu, hold - pHold, fence - pFence, sw - pSw,
-			    core - pCore);
+			op2_fa_add(len >= 384000ULL ? &miss : &hit, len, cpu - pCpu, sys >= pSys ? sys - pSys : 0, hold - pHold,
+			    fence - pFence, sw - pSw, core - pCore);
 		}
 	}
 	op2_fa_thread = self;
 	pT = now;
 	pCpu = cpu;
+	pSys = sys;
 	pHold = hold;
 	pFence = fence;
 	pSw = sw;

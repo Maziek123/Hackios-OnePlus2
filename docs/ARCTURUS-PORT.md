@@ -981,3 +981,59 @@ the L2 kick bit 0 cleared through TZ (0xf911210c; it was 0).
 **Not tried:** `a57wait2` (out/snapshots/20261219-124640-a57wait2): 2 ms fixed wait, one STATUS read (+10 ms and one more if bit 18 is set),
 no release while busy. **Lessons:** no CCI-400 reads; no reads of 0xf900f018 right after the L2 sequence; a freeze in the core start is
 not caught by `op2_deadline`. The A57 rail stays on once up (no SPM power collapse), so expect more heat. Back on frames1 (12:55).
+
+## Where the drawing thread's CPU goes (19 December, kernel `ktime`, log only)
+
+`ktime` adds to the profiler the kernel call chain of each backboardd kernel sample (`kchain`: lr and two frames up), and to FRAMES
+the kernel part of each frame's CPU time. Same scenes as `frames1`; this boot had the saved settings (390 MHz GPU, 60 Hz tick).
+
+| Scene | Late frames | Late frame: cpu | of it kernel |
+|---|---|---|---|
+| home-page swipes | 11 % | 9-13 ms | 2.5-3.5 ms |
+| App Library | 90 % | 24-26 ms | 4.7-5.1 ms |
+| Flappy Bird | 8 % (mostly held) | 4-6 ms | 1.4 ms |
+
+**The kernel is a fifth of it, not a half.** The 52 % of kernel samples on `ml_set_interrupts_enabled` are an artefact: they come
+from `delay_for_interval` (`assert_wait_deadline`, `thread_block_reason`, mostly from `OP2GPU::waitForFence`): a short sleep
+arms the timer with interrupts off, so the profiler's timer interrupt fires the moment they come back on. They count sleeps, not
+CPU. The real kernel time: Mach message work for our IOKit calls (`ipc_kmsg_send`, `ipc_kmsg_free`, `kfree`/`zfree`,
+`ikm_sign`; about a third), `gemSubmit`'s cache clean of the pool buffers (1.3 MB a job), `releaseBuffer` and the framebuffer's
+calls.
+
+**User time (App Library, about 20 ms a slow frame):** QuartzCore 35 %, op2mtl 22 %, libsystem_malloc 11 %, objc and memmove the
+rest. op2mtl's part is spread over the ordinary draw path (`fd4_emit_state`, `fd_bo_*` fence bookkeeping, `fd_set_*`, the sysmem
+pass setup, `bind_for_draw`); no shader is built in steady state (9 pipelines on entering the App Library, none after), and tiling is
+already off (`FD_MESA_DEBUG=sysmem`). No single fix: halving both our driver's and the kernel's part would still leave the App
+Library above 16.7 ms. The one big step seen so far is the A57 (74 -> 50 % late, unpinned; "The big cores").
+
+## GPU job merging (19 December, op2mtl `fd-submit-merge.patch`, kernel `ktime`)
+
+In the App Library a frame was about 10 GPU jobs and so 10 kernel calls (`jobs` lines: 1252 jobs for 116 commits in 5 s), each
+with a Mach message, a buffer list of 50-60 and 1.3 MB of pool buffers cleaned. Mesa merges jobs (`fd_submit_sp_flush`,
+`should_defer`) but only of up to 30 buffers and none with a shared buffer; OP2GPU has one ring in order and no implicit sync, so
+the patch defers jobs of up to 240 buffers, shared ones too, flushes the list before it passes 100 commands or 240 buffers (OP2GPU:
+128 and 256) and `op2mtl_commit` flushes it at each commit. `OP2MTL_NOMERGE=1`: as before. The shader cache id is kept
+(`cache-id-known.txt`: only the submit file differs). Same scenes as `ktime` without merging (13:19):
+
+| Scene | Late before | Late merged | Late frame cpu (kernel) | gpu wait in late frames |
+|---|---|---|---|---|
+| App Library | 90 % | **74 %** | 25.2 (4.7-5.1) -> 22.5 (3.5-4.4) ms | 0.1-0.3 -> 1.8-2.6 ms |
+| home-page swipes | 11 % | **32 %** | 11.2 -> 13.6 ms | 0.1-0.5 -> 3.3-6.2 ms |
+| Flappy Bird | 8 % | 5 % | (one job a frame: nothing to merge) | |
+
+Kernel calls in the App Library went down 3x. But the GPU now gets a frame only once it is fully built, so the next frame waits for
+it longer: the swipes lost more than the App Library gained. Next: merge only small jobs and send a job with many draws (the barrier
+patch's 32) at once, with the list before it, so the GPU starts on big work early.
+
+**Second version (16:03, `deploy-20261219-merge2`):** small jobs merge; a job of 16 draws or more goes to the kernel at once,
+with the small ones before it (`OP2MTL_MERGE_DRAWS`, `flush_ring` in `freedreno_gmem.c`). Same kernel, scenes and settings:
+
+| Scene | No merging (13:19) | Merge all (15:36) | Small only (16:03) |
+|---|---|---|---|
+| App Library late | 90 % | 74 % | **54 %** |
+| swipes late | 11 % | 32 % | 31 % |
+| Flappy Bird late | 8 % | 5 % | 8 % |
+
+The GPU wait in the late swipe frames is back to 0.6-0.7 ms, but they now lose 6-14 ms to the hold. Kernel calls in the App
+Library stay 3x fewer. Boots vary a lot: without merging the swipes were 28 % late in `frames1` (10:47) and 11 % at 13:19,
+and the App Library 74 % and 90 %. The App Library gain is beyond that spread; the swipe loss may not be.

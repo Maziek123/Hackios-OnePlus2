@@ -72,6 +72,50 @@ static volatile uint32_t op2_prof_b_user, op2_prof_b_kernel, op2_prof_b_lost;
 static volatile uint64_t op2_prof_bp_key[OP2_PROF_BP];   /* backboardd user (pc, lr) pairs: key = hash, then pc, lr */
 static volatile uint64_t op2_prof_bp_pc[OP2_PROF_BP], op2_prof_bp_lr[OP2_PROF_BP];
 static volatile uint32_t op2_prof_bp_cnt[OP2_PROF_BP];
+/*
+ * 2026-12-19: kernel call chains of backboardd's kernel samples. Half of them landed on ml_set_interrupts_enabled (the timer
+ * cannot fire while interrupts are off, so the sample lands where they come back on: the place hides who turned them off).
+ * Each kernel sample's lr and two return addresses up the frame chain (only within the thread's own kernel stack), unslid.
+ * Reported as "kchain pc lr r1 r2" (the pc of the first sample with that chain).
+ */
+#define OP2_PROF_KC 4096
+static volatile uint64_t op2_prof_kc_key[OP2_PROF_KC];
+static volatile uint64_t op2_prof_kc_pc[OP2_PROF_KC], op2_prof_kc_r0[OP2_PROF_KC], op2_prof_kc_r1[OP2_PROF_KC], op2_prof_kc_r2[OP2_PROF_KC];
+static volatile uint32_t op2_prof_kc_cnt[OP2_PROF_KC];
+static void
+op2_prof_kc_add(uint64_t pc, uint64_t lr, uint64_t fp)
+{
+	thread_t self = current_thread();
+	vm_offset_t lo = self->kernel_stack, hi = lo + kernel_stack_size;
+	uint64_t r1 = 0, r2 = 0;
+	if (lo != 0 && fp >= lo && fp + 16 <= hi && (fp & 7) == 0) {
+		uint64_t fp1 = ((const uint64_t *)fp)[0];
+		r1 = ((const uint64_t *)fp)[1];
+		if (fp1 >= lo && fp1 + 16 <= hi && (fp1 & 7) == 0 && fp1 > fp) {
+			r2 = ((const uint64_t *)fp1)[1];
+		}
+	}
+	uint64_t r0 = VM_KERNEL_UNSLIDE(lr);
+	r1 = r1 ? VM_KERNEL_UNSLIDE(r1) : 0;
+	r2 = r2 ? VM_KERNEL_UNSLIDE(r2) : 0;
+	uint64_t key = (r0 ^ (r1 * 0x9e3779b97f4a7c15ULL) ^ (r2 * 0xc2b2ae3d27d4eb4fULL)) | 1;
+	uint32_t h = (uint32_t)((key >> 3) % OP2_PROF_KC);
+	for (int i = 0; i < 8; i++, h = (h + 1) % OP2_PROF_KC) {
+		uint64_t cur = op2_prof_kc_key[h];
+		if (cur == key) {
+			OSIncrementAtomic((volatile SInt32 *)&op2_prof_kc_cnt[h]);
+			return;
+		}
+		if (cur == 0 && OSCompareAndSwap64(0, key, (volatile UInt64 *)&op2_prof_kc_key[h])) {
+			op2_prof_kc_pc[h] = VM_KERNEL_UNSLIDE(pc);
+			op2_prof_kc_r0[h] = r0;
+			op2_prof_kc_r1[h] = r1;
+			op2_prof_kc_r2[h] = r2;
+			OSIncrementAtomic((volatile SInt32 *)&op2_prof_kc_cnt[h]);
+			return;
+		}
+	}
+}
 static volatile uintptr_t op2_prof_b_task, op2_prof_other_task;
 static int op2_prof_bb_on;
 
@@ -139,10 +183,11 @@ op2_prof_bp_add(uint64_t pc, uint64_t lr)
 }
 
 static void
-op2_prof_bb_sample(uint64_t pc, uint64_t lr, int kernel)
+op2_prof_bb_sample(uint64_t pc, uint64_t lr, int kernel, uint64_t fp)
 {
 	if (kernel) {
 		OSIncrementAtomic((volatile SInt32 *)&op2_prof_b_kernel);
+		op2_prof_kc_add(pc, lr, fp);
 		if (!op2_prof_tab_add(op2_prof_bk_pc, op2_prof_bk_cnt, OP2_PROF_BK, VM_KERNEL_UNSLIDE(pc))) {
 			OSIncrementAtomic((volatile SInt32 *)&op2_prof_b_lost);
 		}
@@ -203,18 +248,18 @@ op2_prof_tab_top(const char *what, volatile uint64_t *keys, volatile uint32_t *c
 	}
 }
 
-void op2_prof_sample(uint64_t pc, uint64_t lr, int kernel);
+void op2_prof_sample(uint64_t pc, uint64_t lr, int kernel, uint64_t fp);
 void op2_prof_start(void);
 
 void
-op2_prof_sample(uint64_t pc, uint64_t lr, int kernel)
+op2_prof_sample(uint64_t pc, uint64_t lr, int kernel, uint64_t fp)
 {
 	if (op2_prof_on <= 0) {
 		return;
 	}
 	task_t t = current_task();
 	if (op2_prof_bb_on && op2_prof_is_bb(t)) {
-		op2_prof_bb_sample(pc, lr, kernel);
+		op2_prof_bb_sample(pc, lr, kernel, fp);
 	}
 	if (!kernel) {
 		OSIncrementAtomic((volatile SInt32 *)&op2_prof_user);
@@ -399,6 +444,22 @@ op2_prof_report(void)
 		op2_prof_tab_top("user", op2_prof_bu_pc, op2_prof_bu_cnt, OP2_PROF_BN, 24, bt);
 		op2_prof_tab_top("kern", op2_prof_bk_pc, op2_prof_bk_cnt, OP2_PROF_BK, 40, bt);
 		op2_prof_tab_top("sysc", op2_prof_bs_key, op2_prof_bs_cnt, OP2_PROF_BS, 20, bt);
+		for (int n = 0; n < 40; n++) {
+			int best = -1;
+			for (int i = 0; i < OP2_PROF_KC; i++) {
+				if (op2_prof_kc_cnt[i] != 0 && (best < 0 || op2_prof_kc_cnt[i] > op2_prof_kc_cnt[best])) {
+					best = i;
+				}
+			}
+			if (best < 0) {
+				break;
+			}
+			printf("OP2 PROF BB: kchain %2d. pc 0x%llx lr 0x%llx r1 0x%llx r2 0x%llx %u (%u%%)\n", n + 1,
+			    (unsigned long long)op2_prof_kc_pc[best], (unsigned long long)op2_prof_kc_r0[best],
+			    (unsigned long long)op2_prof_kc_r1[best], (unsigned long long)op2_prof_kc_r2[best],
+			    op2_prof_kc_cnt[best], op2_prof_kc_cnt[best] * 100 / bt);
+			op2_prof_kc_cnt[best] = 0;
+		}
 		for (int n = 0; n < 30; n++) {
 			int best = -1;
 			for (int i = 0; i < OP2_PROF_BP; i++) {
@@ -440,6 +501,10 @@ op2_prof_report(void)
 	for (int i = 0; i < OP2_PROF_BP; i++) {
 		op2_prof_bp_cnt[i] = 0;
 		op2_prof_bp_key[i] = 0;
+	}
+	for (int i = 0; i < OP2_PROF_KC; i++) {
+		op2_prof_kc_cnt[i] = 0;
+		op2_prof_kc_key[i] = 0;
 	}
 	op2_prof_b_user = op2_prof_b_kernel = op2_prof_b_lost = 0;
 }

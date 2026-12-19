@@ -255,10 +255,10 @@ extern unsigned int gFastIPI;
 #if defined(ARM64_BOARD_CONFIG_MSM8994)
 /* OnePlus 2: kernel profiler hook; the real one is in osfmk/arm64/op2_snapshot.c
  * (not ported to this kernel yet). A normal definition replaces this at link time. */
-void op2_prof_sample(uint64_t pc, uint64_t lr, int kernel);
+void op2_prof_sample(uint64_t pc, uint64_t lr, int kernel, uint64_t fp);
 void cpu_signal_handler(void);   /* GIC SGIs (declared above only with HAS_IPI) */
 __attribute__((weak)) void
-op2_prof_sample(__unused uint64_t pc, __unused uint64_t lr, __unused int kernel)
+op2_prof_sample(__unused uint64_t pc, __unused uint64_t lr, __unused int kernel, __unused uint64_t fp)
 {
 }
 #endif /* ARM64_BOARD_CONFIG_MSM8994 */
@@ -1874,7 +1874,8 @@ sleh_irq(arm_saved_state_t *state)
 			cdp->cpu_decrementer = -1; // Large
 			/* kernel profiler (op2_snapshot.c op2_prof_sample): where the CPU was when the timer fired */
 			op2_prof_sample(get_saved_state_pc(state), get_saved_state_lr(state),
-			    PSR64_IS_KERNEL(get_saved_state_cpsr(state)) ? 1 : 0);   /* lr: the caller of a leaf (op2_prof.c BB pairs) */
+			    PSR64_IS_KERNEL(get_saved_state_cpsr(state)) ? 1 : 0,
+			    get_saved_state_fp(state));   /* lr: the caller of a leaf (BB pairs); fp: kernel call chains (BB kchain) */
 
 			static uint64_t op2_timer_ticks = 0;
 			op2_timer_ticks++;
