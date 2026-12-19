@@ -1,6 +1,7 @@
 # Handover: iOS 15 on the OnePlus 2
 
-State of 14 December 2026, branch `ios15`. For a person or an agent who picks this up.
+State of 19 December 2026 (section 1 and the next steps; older sections keep their dates), branch `ios15`. For a person or an
+agent who picks this up.
 
 | Read | For |
 |---|---|
@@ -19,10 +20,11 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
 
 | Area | State |
 |---|---|
-| Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps |
+| Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps. SystemCheck's Metal tab: 85 pass, 8 fail (19 December) |
+| Speed | Each frame's GPU jobs go to the kernel merged (driver `merge2`); a job that must wait for the panel waits on the GPU (`op2hold=2`). Home-page swipes 15-25 % late frames, App Library 48-61 % (CPU-bound): ARCTURUS-PORT.md, 19 December sections |
 | Games | Flappy Bird at 47 to 58 fps. Played for several minutes on 14 December without a freeze in the log |
-| Input | Touch, Power and Volume buttons, Home strip at the bottom centre, and remote control over USB |
-| CPU | 3 of the 4 small cores at 768 MHz. Peaks of 50 to 60 °C |
+| Input | Touch, Power and Volume buttons, Home strip at the bottom centre, edge swipes (Control Center, Notification Center, back swipe; since 17 December), and remote control over USB |
+| CPU | 3 of the 4 small cores at 768 MHz, 0.9 V (`op2apc=900`). Peaks of 50 to 60 °C. One big core (A57) ran once on 19 December; parked, off by default (ARCTURUS-PORT.md, "The big cores") |
 | Wallpapers | HEIC wallpapers open and can be set |
 | Widgets | The Calendar widget draws since the 19:46 boot. Maps shows only its background |
 | Wi-Fi | Works since 15 December, 20:55 boot (`wifi=12`): joins by itself about 3 minutes after the start, internet in apps |
@@ -63,10 +65,14 @@ The phone is in TWRP. Boot settings are chosen with `setup.sh`:
 
 ```bash
 ./setup.sh --full-build --no-boot --yes --cpus 3 --deadline 480 --no-xfer --metal 3 --no-startup-debug \
-  --psnap default --psnap1 default --extra "gpu_wc=6 op2remote=1 op2caport=1"
+  --psnap default --psnap1 default --extra "gpu_wc=6 op2remote=1 op2caport=1 wifi=12"
 ```
 
-That is the setup in use on 14 December. Leave out `--full-build` when the kernel source did not change. Then:
+That is the setup in use on 19 December (244 bytes of command line: there is room for about 6 more). The phone's saved boot
+settings (`tools/op2menu.py <serial> show`) add `op2adsp=0 gpu_khz=390000 op2tick60=1 op2apc=900 op2ssh=1 op2light=0`.
+**Last images (19 December):** kernel `out/snapshots/20261219-173618-waits` (as `gpuhold`, plus a log of the render thread's
+GPU waits), driver on the phone `out/deploy-20261219-merge2` (op2mtl `b0941a9c`; the one before merging:
+`out/deploy-20261219-nonuniform`). Leave out `--full-build` when the kernel source did not change. Then:
 
 ```bash
 bash tools/snapshot.sh <label> "what changed"
@@ -632,38 +638,30 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
 1. **Maps widget.** Empty, with only its background colour. Find out if it only misses a network and a location.
 2. **Flappy Bird.** The flash and fade are fixed. In one start the bird rose less and fell slower than usual, cause unknown:
    see ARCTURUS-PORT.md. The silver medal (it was a red X) has not been seen by a player yet.
-3. **App Library.** The black background is fixed since 17 December (row alignment, see ARCTURUS-PORT.md).
-   - **Control Center and Notification Center do not open** (user, and swipes from y=2 and y=1918 over USB). Since 14
-     December, 21:20 boot, touches that start at an edge carry FromEdgeTip (0x800): UIKit's
-     `_UIEventHIDTouchEdgeTypeForHIDEvent` (0x1827fa9f0) reads the finger event's mask (0x800 = edge type 1, 0x1000 = 2,
-     0x2000 = 3, bit 18 = 4) for `-[UITouch _setEdgeType:]`. The mark arrives (log `touch from the top edge`), but neither
-     panel opens, by hand or over USB. Next lead: backboardd's `setSystemGesturesPossible:` (0x100076f5c) comes from a byte
-     filled by 0x10007abdc from its own objects (byte 11 == 1 of the first active one), and once from a time check at
-     0x10003ddec, not from the event. Also, x 330..750 at y >= 1885 is our Home strip, so swipe up beside it.
-     15 December (diagnostic boots, `op2sbtrace` in `ipc_kmsg.c`, not committed): UIKit in SpringBoard gives up in
-     `-[__UISystemGestureManager _handleTooMuchMovementWithLastTouchTimestamp:]` ("hysteresis reached with no gestures
-     still recognizing"): none of SpringBoard's system gestures has begun by then. The same failure hits apps: the
-     back swipe from the left edge in Settings does not work either, so it is UIKit's screen-edge pan in general.
-     On a home-button iPhone, SpringBoard registers Control Center with recognition event 1 (iPad: 3, which also
-     enables UIKit's pending-swipe recogniser), so the edge pan's own features decide: per edge type, type 1 uses
-     `_UISEBackProjectEdgesFailGestureFeature`, type 4 `_UISEFirmwareEdgesFailGestureFeature`; type 1 or 4 should then
-     recognise at the first move. Tried without effect: the mark on the parent collection too (backboardd rebuilds
-     the parent's mask), and type 4 (bit 18) with the aim bit. backboardd keeps the finger's mask (it even adds
-     0x823 when it hands a touch to a new client). It delivers events through shared memory, not messages, so the
-     kernel cannot see what SpringBoard gets. Next: find which feature fails (velocity, idle timer, teleport, or no
-     edge type at all).
+3. **App Library.** The black background is fixed since 17 December (row alignment, see ARCTURUS-PORT.md). Its blur is
+   lighter than on an iPhone (parked: Metal before visuals).
+   - **Control Center and Notification Center open since 17 December** (17:30 boot, snapshot `edge1`): the touch driver
+     sent eventMask 7 on every move, so a swipe never got a length (section "Findings of 17 December"). The longer search
+     before that fix is in git history (this file before 19 December).
    - The Maps widget turned solid yellow in the 20:47 boot (was dark). Cause unknown.
    - Wish (user): a Power command in `op2remote`, to end a boot early with iOS's power-off slider. The kernel reads no
      Power key today. Check first that a shutdown lands in TWRP.
 4. **Wallpaper colours.** iOS computes magenta from its saved copy of the wallpaper. `tools/colorboxes.py` is a way round for
    one wallpaper only. The two previews in Settings are grey, which is a separate problem.
 5. **`assetsd` crashes at start**: it is refused access to the photos.
-6. **Steady 60 fps.** One backboardd thread limits it. See "The 57 fps ceiling".
+6. **Steady 60 fps.** backboardd's render thread limits it (ARCTURUS-PORT.md, the 19 December sections):
+   - Home-page swipes: the late frames' own work fits (12-14 ms), but backboardd's commits always wait for the GPU
+     (OP2Metal, comment RUNNING AHEAD), and the GPU holds a job until the panel has the page. Two ways out: let backboardd's
+     commit return before the GPU is done (the kernel already holds the scan-out for a page's fence), or a third page.
+   - App Library: about 25 ms of CPU a frame (QuartzCore 35 %, our driver 22 %, the kernel a fifth). No single cost left
+     to cut; the big core (A57) would help most, but starting it froze the phone once (parked, `a57wait2` untried).
 7. **`VTMTSComputeFunction`** keeps the shader compiler busy for over 24 s. Switched off through a preference for now.
 8. **Storage writes** go one block at a time. Multi-block writes would save kernel time.
 9. **From `main`:** the clock chip, Bluetooth. [IOS15-DRIVERS.md](IOS15-DRIVERS.md) lists what each needs. Wi-Fi's kernel
    part is ported and steps 1-4 pass (15 December, `wifi=7`); next op2netd on the phone ([IOS15-WIFI.md](IOS15-WIFI.md)).
 10. **The phone's Home key.** Its line stays latched; only TrustZone can clear it.
+11. **Metal.** SystemCheck's Metal tab: 8 failures left (19 December): shader lane operations, SceneKit, PVRTC textures
+    and others; see ARCTURUS-PORT.md.
 
 ---
 
