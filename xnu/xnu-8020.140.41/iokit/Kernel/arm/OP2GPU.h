@@ -364,7 +364,8 @@ public:
 	virtual IOReturn newUserClient(task_t owningTask, void *securityID,
 	    UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 
-	bool submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence, bool client = false);
+	bool submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence, bool client = false,
+	    uint32_t wait_aon = 0);
 	bool recover(const char *why);
 	void loadCollect(void);
 	void loadReport(void);

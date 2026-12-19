@@ -239,6 +239,54 @@ op2_gpu_tp_eval(uint32_t fence, uint32_t st, uint32_t en, bool valid)
 #define OP2_GPU_HOLD_MARGIN 5760ULL      /* 0.3 ms after the last row, in ticks of 19.2 MHz */
 #define OP2_GPU_HOLD_MAX    614400ULL    /* 32 ms */
 static uint32_t gHoldN, gHoldUs, gHoldMaxUs, gHoldAll, gHoldCut;   /* since the last line; gHoldAll: since boot */
+/*
+ * op2hold=2 (default since 19 December, image gpuhold): the same wait, done by the GPU. Held on the CPU, the job's thread (backboardd's
+ * render thread) sat in gemSubmit up to 29 ms and built no next frame meanwhile: 6-14 ms of each late swipe frame (FRAMES "held").
+ * Now gemSubmit puts a CP_WAIT_REG_MEM on the always-on counter (19.2 MHz, as mach_absolute_time) in the ring before the job and
+ * returns. Not re-checked whether the page was kicked again meanwhile (the CPU hold looked twice). Near the counter's wrap
+ * (every 223 s) the CPU hold is used. op2hold=1: on the CPU as before; 0: off.
+ */
+static uint32_t gHoldGpuN, gHoldGpuUs, gHoldGpuMaxUs, gHoldGpuWrap;
+/*
+ * WAITS (2026-12-19, log only; op2waits=0: off). With the hold on the GPU the late swipe frames' "held" went to 0 but their
+ * "gpu wait" (FRAMES) rose to 4.5-6 ms. The render thread's waits for the GPU, by kind: cpu_prep on a pool buffer, on another
+ * buffer of its own, on a surface (imported), and wait_fence. "behind": the fence waited for is the last job held on the GPU,
+ * or one queued after it, while that hold still ran. Logged every 512 submissions with the HOLD lines.
+ */
+enum { OP2_W_POOL, OP2_W_OWN, OP2_W_SURF, OP2_W_FENCE, OP2_W_KINDS };
+static struct {
+	uint32_t n, behind, max_us, max_kb;
+	uint64_t us, behind_us, kb;
+} gWait[OP2_W_KINDS];
+static volatile uint32_t gHeldFence;
+static volatile uint64_t gHeldUntil;
+static int gWaitsOn = -1;
+static void
+op2_gpu_wait_note(int kind, uint32_t fence, uint64_t t0, uint64_t size)
+{
+	if (gWaitsOn < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2waits", &v, sizeof(v));
+		gWaitsOn = v != 0;
+	}
+	if (!gWaitsOn) {
+		return;
+	}
+	uint32_t us = (uint32_t)op2_gpu_ticks_to_us(mach_absolute_time() - t0);
+	uint32_t hf = gHeldFence;
+	bool behind = hf != 0 && (int32_t)(fence - hf) >= 0 && t0 < gHeldUntil;
+	gWait[kind].n++;
+	gWait[kind].us += us;
+	gWait[kind].kb += size >> 10;
+	if (behind) {
+		gWait[kind].behind++;
+		gWait[kind].behind_us += us;
+	}
+	if (us > gWait[kind].max_us) {
+		gWait[kind].max_us = us;
+		gWait[kind].max_kb = (uint32_t)(size >> 10);
+	}
+}
 /* until when a job that comes at `now` for the page of a transfer ending at `end` is held; 0: not at all. first: when its wait began */
 static uint64_t
 op2_gpu_hold_until(uint64_t now, uint64_t end, uint64_t first)
@@ -1690,7 +1738,7 @@ OP2GPU::probeFences(void)
 static uint32_t op2_gpu_wc_alloc(void);
 
 bool
-OP2GPU::submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence, bool client)
+OP2GPU::submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_fence, bool client, uint32_t wait_aon)
 {
 	if (!fRingBufferVirt || !fHardwareInitialized) return false;
 
@@ -1724,8 +1772,19 @@ OP2GPU::submitIndirectBuffer(uint64_t phys_addr, uint32_t words, uint32_t *out_f
 	bool ts = load_on && fStatusPagePhys != 0 && fFenceMode != kOP2FenceRptr;
 	uint32_t slot = (uint32_t)fStatusPagePhys + 2048 + (fence & 255) * 8;
 
-	uint32_t cmds[24];
+	uint32_t cmds[30];
 	uint32_t n = 0;
+	if (wait_aon) {
+		/* the HOLD on the GPU (gemSubmit, op2hold=2): the CP waits until the always-on counter reaches wait_aon, the page's
+		 * rows being out by then. Same packet as the boot hang test, polling a register (POLL_REGISTER, WRITE_GE). Before
+		 * the start stamp, so the job's GPU time and TEARPROOF count from when it really begins. */
+		cmds[n++] = cp_type3_packet(CP_WAIT_REG_MEM, 5);
+		cmds[n++] = 5;                          /* function: >=, register */
+		cmds[n++] = A4XX_RBBM_ALWAYSON_COUNTER_LO;
+		cmds[n++] = wait_aon;
+		cmds[n++] = 0xffffffff;
+		cmds[n++] = 16;                         /* poll interval */
+	}
 	if (ts) {
 		cmds[n++] = cp_type3_packet(CP_REG_TO_MEM, 2);   /* start: always-on counter -> slot */
 		cmds[n++] = A4XX_RBBM_ALWAYSON_COUNTER_LO;
@@ -3133,6 +3192,7 @@ OP2GPUUserClient::gemCpuPrep(struct msm_gem_cpu_prep *req)
 		bool ok = fOwner->waitForFence(fence, timeout_ms);
 		if (op2_fa_thread == (void *)current_thread()) {
 			op2_fa_fence += mach_absolute_time() - faT0;   /* FRAMES */
+			op2_gpu_wait_note(!b->owned ? OP2_W_SURF : b->pool_len ? OP2_W_POOL : OP2_W_OWN, fence, faT0, b->size);
 		}
 		describeFaults("cpu_prep");
 		if (!ok) {
@@ -3501,7 +3561,19 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		bzero(&gTp, sizeof(gTp));
 		op2_gpu_log("OP2 GPU HOLD: %u jobs waited for the page on the panel (%u since boot), avg %u us max %u us, %u went on too early\n",
 		    gHoldN, gHoldAll, gHoldN ? gHoldUs / gHoldN : 0, gHoldMaxUs, gHoldCut);
+		op2_gpu_log("OP2 GPU HOLD: on the GPU: %u jobs, avg %u us max %u us; %u on the CPU near the counter's wrap\n",
+		    gHoldGpuN, gHoldGpuN ? gHoldGpuUs / gHoldGpuN : 0, gHoldGpuMaxUs, gHoldGpuWrap);
 		gHoldN = gHoldUs = gHoldMaxUs = gHoldCut = 0;
+		gHoldGpuN = gHoldGpuUs = gHoldGpuMaxUs = gHoldGpuWrap = 0;
+		if (gWaitsOn > 0) {
+			static const char *const kName[OP2_W_KINDS] = { "prep pool", "prep own", "prep surface", "wait_fence" };
+			for (int k = 0; k < OP2_W_KINDS; k++) {
+				op2_gpu_log("OP2 GPU WAITS: render thread, %s: %u waits, %llu ms (%u behind a GPU hold, %llu ms), max %u us "
+				    "(%u KB), %llu KB avg\n", kName[k], gWait[k].n, gWait[k].us / 1000, gWait[k].behind,
+				    gWait[k].behind_us / 1000, gWait[k].max_us, gWait[k].max_kb, gWait[k].n ? gWait[k].kb / gWait[k].n : 0);
+			}
+			bzero(gWait, sizeof(gWait));
+		}
 	}
 	if ((++sSubmits & 511) == 0) {
 		op2_gpu_log("OP2 GPU: 512 submissions: cache cleaned over %llu KB (%llu KB of it pool buffers), skipped %llu KB "
@@ -3536,18 +3608,43 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 		uint64_t ib_phys = b->phys_addr + cmds[i].submit_offset;
 		uint32_t ib_words = cmds[i].size / 4;
 		uint32_t fence = 0;
+		uint32_t wait_aon = 0;
 		int tpDraws = 0;
 		if (tp.page != 0 && b->kernel_addr) {
 			tpDraws = op2_gpu_ib_target((const volatile uint32_t *)((uintptr_t)b->kernel_addr + cmds[i].submit_offset),
 			    ib_words, tp.page, tpHi);
-			static int hold_on = -1;
-			if (hold_on < 0) {
-				int v = 1;
+			static int hold_mode = -1;
+			if (hold_mode < 0) {
+				int v = 2;
 				PE_parse_boot_argn("op2hold", &v, sizeof(v));
-				hold_on = v != 0;
-				op2_gpu_log("OP2 GPU HOLD: jobs wait for the page on the panel: %s\n", hold_on ? "on" : "off (op2hold=0)");
+				hold_mode = v == 0 ? 0 : v == 1 ? 1 : 2;
+				op2_gpu_log("OP2 GPU HOLD: jobs wait for the page on the panel: %s\n", hold_mode == 2 ? "on, by the GPU" :
+				    hold_mode == 1 ? "on, in gemSubmit (op2hold=1)" : "off (op2hold=0)");
 			}
-			if (tpDraws == 1 && hold_on) {
+			bool cpu_hold = hold_mode == 1;
+			if (tpDraws == 1 && hold_mode == 2) {
+				uint64_t now = mach_absolute_time();
+				uint64_t until = op2_gpu_hold_until(now, tp.end, now);
+				if (until != 0) {
+					uint32_t aon = fOwner->readGPU(A4XX_RBBM_ALWAYSON_COUNTER_LO);
+					uint64_t now2 = mach_absolute_time();
+					uint64_t d = until > now2 ? until - now2 : 0;
+					if (d == 0) {
+						/* passed meanwhile: no wait */
+					} else if ((uint64_t)aon + d + 19200ULL < 0x100000000ULL && aon > 19200U) {
+						wait_aon = aon + (uint32_t)d;
+						gHeldUntil = until;
+						uint32_t us = (uint32_t)op2_gpu_ticks_to_us(d);
+						gHoldGpuN++;
+						gHoldGpuUs += us;
+						gHoldGpuMaxUs = us > gHoldGpuMaxUs ? us : gHoldGpuMaxUs;
+					} else {
+						gHoldGpuWrap++;
+						cpu_hold = true;
+					}
+				}
+			}
+			if (tpDraws == 1 && cpu_hold) {
 				/* only this client's lock is held: the display's own threads go on. Twice at most: the same page may have
 				 * been kicked again meanwhile. */
 				uint64_t first = mach_absolute_time(), until = 0, phys = 0;
@@ -3588,9 +3685,12 @@ OP2GPUUserClient::gemSubmit(struct msm_gem_submit *req)
 			}
 		}
 
-		if (!fOwner->submitIndirectBuffer(ib_phys, ib_words, &fence, true)) {
+		if (!fOwner->submitIndirectBuffer(ib_phys, ib_words, &fence, true, wait_aon)) {
 			ret = kIOReturnTimeout;
 			break;
+		}
+		if (wait_aon) {
+			gHeldFence = fence;   /* WAITS */
 		}
 		if (tpDraws == 1) {
 			struct op2_gpu_tp_job *j = &gTpJob[fence & 255];
@@ -3659,6 +3759,7 @@ OP2GPUUserClient::waitFence(struct msm_wait_fence *req)
 	bool ok = fOwner->waitForFence(req->fence, timeout_ms);
 	if (op2_fa_thread == (void *)current_thread()) {
 		op2_fa_fence += mach_absolute_time() - faT0;   /* FRAMES */
+		op2_gpu_wait_note(OP2_W_FENCE, req->fence, faT0, 0);
 	}
 	describeFaults("wait_fence");
 	return ok ? kIOReturnSuccess : kIOReturnTimeout;

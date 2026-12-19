@@ -1037,3 +1037,31 @@ with the small ones before it (`OP2MTL_MERGE_DRAWS`, `flush_ring` in `freedreno_
 The GPU wait in the late swipe frames is back to 0.6-0.7 ms, but they now lose 6-14 ms to the hold. Kernel calls in the App
 Library stay 3x fewer. Boots vary a lot: without merging the swipes were 28 % late in `frames1` (10:47) and 11 % at 13:19,
 and the App Library 74 % and 90 %. The App Library gain is beyond that spread; the swipe loss may not be.
+
+## The hold on the GPU (19 December, kernel `gpuhold`, driver `merge2`)
+
+Held in `gemSubmit`, a job that draws into the page on the panel kept its thread, backboardd's render thread, waiting up to 29 ms
+(FRAMES `held`: 6-14 ms of each late swipe frame). `op2hold=2`, now the default: `gemSubmit` puts a `CP_WAIT_REG_MEM` on the
+always-on counter (`POLL_REGISTER`, `>=`, the same packet as the boot hang test) in the ring before the job and returns; the CP
+waits until the page's rows are out. Near the counter's wrap (every 223 s) the CPU hold is used. `op2hold=1`: on the CPU as before.
+
+**Result (17:23 boot, same scenes and settings):** no GPU recovery apart from the boot self-tests; TEARPROOF 0 jobs during a
+transfer (of 747); waits on the GPU 11.7-14.6 ms on average, 21 ms at most.
+
+| Late frames | merge2, CPU hold (16:03) | GPU hold (17:23) |
+|---|---|---|
+| home-page swipes | 31 % | **25 %** |
+| App Library | 54 % | 61 % (no hold there: boot-to-boot spread) |
+| Flappy Bird | 8 % | 4 % |
+
+`held` is 0 now, but the late swipe frames wait for the GPU instead: `gpu wait` 4.5-6 ms (19.7 ms in the first group), cpu still
+12-14 ms. So the render thread runs into the held job later (a fence wait or a buffer the job uses). Next: which wait that is.
+
+**What the render thread waits for (17:38 boot, kernel `waits`, log only):** all its waits for the GPU are `wait_fence`, none
+`cpu_prep` (only 40 surface preps, none longer than 5 us). In the swipes 299 of 378 ms of them were behind a GPU-held job, in the
+App Library 206 of 236 ms. The cause is in OP2Metal: backboardd's commits always wait for the GPU (`gpuCommit(wait)`; running
+ahead is never on in backboardd and SpringBoard, comment RUNNING AHEAD). So a hold on the GPU only moves backboardd's wait from
+`gemSubmit` to the end of its commit. It still helped the swipes somewhat: the jobs before the held one run meanwhile and the
+commit's own GPU time overlaps the hold. Late frames this boot: swipes 15 %, App Library 48 %, Flappy Bird 8 %.
+The two real ways out: let backboardd's commit return before the GPU is done (the kernel already holds the scan-out until a page's
+fence has passed), or a third page, so that the page drawn into is never the one being sent.
