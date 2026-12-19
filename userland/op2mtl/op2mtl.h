@@ -168,6 +168,8 @@ OP2MTL_API op2mtl_texture *op2mtl_texture_view_layers(op2mtl_texture *tex, uint3
 OP2MTL_API op2mtl_texture *op2mtl_texture_view_swizzle(op2mtl_texture *tex, uint32_t mtl_format, uint32_t base,
                                                        uint32_t count, uint32_t layer, uint32_t nlayers,
                                                        uint32_t kind, const uint8_t swz[4]);
+/* a supersampled texture (2x1 / 2x2 dst's size: OP2Metal's 2x / 4x multisampling) averaged into dst's level and slice */
+OP2MTL_API bool op2mtl_texture_resolve(op2mtl_texture *src, op2mtl_texture *dst, uint32_t dst_level, uint32_t dst_slice);
 OP2MTL_API void op2mtl_texture_free(op2mtl_texture *tex);
 
 struct op2mtl_sampler_desc {      /* MTLSamplerDescriptor */

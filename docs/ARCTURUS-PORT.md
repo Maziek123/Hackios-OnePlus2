@@ -892,3 +892,19 @@ OP2Metal only (op2mtl unchanged, shader cache warm). Deploys out/deploy-20261218
   5 skipped; occlusion passes (4096 counted, 0 hidden, Boolean 1, the unused offset left alone). No hang, no SMMU fault,
   only SystemCheck used queries; peak 54 C.
 
+## Multisampling as supersampling (19 December)
+
+- The A4xx multisamples only in its tile memory (GMEM, OCMEM on this SoC, which the kernel never sets up), and Mesa's
+  fd4 has no MSAA ("TODO add MSAA"). So no new registers: a 2x / 4x texture is stored at 2x1 / 2x2 its size
+  (op2_texture.ssx/ssy), the pass draws into that, and the resolve is a linear 2:1 blit (`op2mtl_texture_resolve`,
+  u_blitter), whose sample point falls between each 2x2 block and averages it.
+- A pipeline with `rasterSampleCount` 2 or 4: `[[position]]` is mapped back to the pixel's centre, `[[sample_id]]` is the
+  sample's place in the pixel, point sizes are doubled. Viewports and scissors are scaled in such a pass; the
+  resolve-only shortcut (drawing straight into the resolve texture) is off for it. `supportsTextureSampleCount:` says
+  YES for 1, 2, 4. `OP2METAL_NOSSAA=1`: one sample, as before.
+- Cost: 4x the pixels and memory in a multisampled pass. Not done: lines stay one big-target pixel wide (half a pixel
+  after the resolve); `texture2d_ms` reads in shaders.
+- Phone 19 December 01:02 (OP2Metal 297b2054, op2mtl 7165e303, out/deploy-20261219-ssaa): **83 pass, 10 fail**,
+  0 crashed, 5 skipped. metal.msaa and metal.msaa.memoryless pass (64 grey edge pixels), and the other nine MSAA tests
+  now report grey edges too. No other change, no GPU fault beyond the boot self-test, peak 49 C.
+

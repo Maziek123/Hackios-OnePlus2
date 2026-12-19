@@ -267,6 +267,22 @@ mtlOpen(void)
 }
 
 /* the GPU device, opened on first use; NULL when this process renders with the CPU stubs */
+/* op2mtl_texture_resolve (2026-12-19, supersampled multisampling): NULL where this op2mtl has none, and then
+ * multisample textures keep one sample */
+static bool (*gResolve)(op2mtl_texture *, op2mtl_texture *, uint32_t, uint32_t);
+
+static BOOL
+resolveLookup(void)
+{
+	static volatile BOOL looked;   /* (looked up once op2mtl is open: asked before, the answer is NO) */
+	if (!looked && gMtlHandle) {
+		if (!getenv("OP2METAL_NOSSAA"))
+			gResolve = dlsym(gMtlHandle, "op2mtl_texture_resolve");
+		looked = YES;
+	}
+	return gResolve != NULL;
+}
+
 static op2mtl_device *
 mtl(void)
 {
@@ -274,6 +290,15 @@ mtl(void)
 	dispatch_once(&once, ^{ mtlOpen(); });
 	return gMtl;
 }
+
+/* 1, 2 and 4 samples (2026-12-19: 2 and 4 supersampled, see deviceNewTexture); 8 is NO, as on an A8 */
+static BOOL
+deviceSupportsSampleCount(__unused id self, __unused SEL _cmd, NSUInteger n)
+{
+	(void)mtl();
+	return n == 1 || ((n == 2 || n == 4) && resolveLookup());
+}
+
 
 static double
 msSince(uint64_t t0)
@@ -1546,6 +1571,7 @@ struct op2_texture {
 	id parent;
 	NSUInteger parentLevel, parentSlice;
 	BOOL fbOnly;             /* the descriptor's framebufferOnly, see textureIsFramebufferOnly */
+	uint8_t ssx, ssy;        /* 2026-12-19: a 2x / 4x multisample texture stored at 2x1 / 2x2 its size (0: not) */
 };
 static volatile uint64_t gFrameGen = 1;   /* bumped by every GPU commit */
 
@@ -2415,9 +2441,29 @@ deviceNewTexture(id self, __unused SEL _cmd, id descriptor)
 	/* G5b: 2D textures on the GPU; 2026-12-09 also 2D arrays (3) and cubes (5); anything else keeps the CPU copy */
 	op2mtl_device *dev = mtl();
 	blitLookup();
-	if (dev && (t->textureType == 2 /* MTLTextureType2D */ || t->textureType == 4 /* 2DMultisample: one sample */)) {
-		t->gpu = M.texture_new(dev, (uint32_t)t->pixelFormat, (uint32_t)t->width, (uint32_t)t->height,
+	if (dev && (t->textureType == 2 /* MTLTextureType2D */ || t->textureType == 4 /* 2DMultisample */)) {
+		/* 2026-12-19: multisampling as supersampling (op2mtl's ssaa_scale): the samples are pixels of a texture 2x1 / 2x2
+		 * the size, averaged at the resolve (before, one sample: edges stayed jagged; SystemCheck metal.msaa) */
+		NSUInteger n = t->textureType == 4 && [descriptor respondsToSelector:@selector(sampleCount)] ? [(MTLTextureDescriptor *)descriptor sampleCount] : 1;
+		if ((n == 2 || n == 4) && resolveLookup()) {
+			t->ssx = 2;
+			t->ssy = n == 4 ? 2 : 1;
+		}
+		NSUInteger gw = t->width * MAX(t->ssx, 1), gh = t->height * MAX(t->ssy, 1);
+		t->gpu = M.texture_new(dev, (uint32_t)t->pixelFormat, (uint32_t)gw, (uint32_t)gh,
 		                       (uint32_t)t->levels, (uint32_t)t->usage);
+		if (t->ssx) {
+			static unsigned said;
+			if (said++ < 6 || !t->gpu)
+				op2_log(@"G texture %lux multisample %lux%lu fmt %lu sm %lu: stored at %lux%lu%s", (unsigned long)n,
+				        (unsigned long)t->width, (unsigned long)t->height, (unsigned long)t->pixelFormat,
+				        (unsigned long)t->storageMode, (unsigned long)gw, (unsigned long)gh, t->gpu ? "" : " -- failed");
+			if (!t->gpu) {   /* too big: one sample, as before */
+				t->ssx = t->ssy = 0;
+				t->gpu = M.texture_new(dev, (uint32_t)t->pixelFormat, (uint32_t)t->width, (uint32_t)t->height,
+				                       (uint32_t)t->levels, (uint32_t)t->usage);
+			}
+		}
 		if (!t->gpu)
 			op2_log(@"G texture not on the GPU: %s", M.last_error());
 	} else if (dev && (t->textureType == 3 || t->textureType == 5) && BL.texture_new_layers) {
@@ -3493,6 +3539,7 @@ struct op2_encoder {
 	struct op2mtl_raster raster;   /* culling, winding, clip mode, bias as last set */
 	id resolveFrom[OP2MTL_MAX_COLOR], resolveTo[OP2MTL_MAX_COLOR];   /* copied when the pass ends */
 	NSUInteger resolveLevel[OP2MTL_MAX_COLOR], resolveSlice[OP2MTL_MAX_COLOR];
+	uint8_t ssx, ssy;        /* a supersampled pass (op2_texture.ssx): viewports and scissors scaled; 0: not */
 	/* visibility results (2026-12-18): the pass's buffer, the query open now, and the ended ones, written at the end */
 	id visBuf;
 	void *visQ;
@@ -3680,6 +3727,11 @@ passDepth(struct op2_encoder *e, MTLRenderPassDescriptor *rpd, struct op2mtl_pas
 	}
 	op2mtl_texture *dg = d ? d->gpu : NULL, *sg = s ? s->gpu : NULL;
 	NSUInteger lv = d ? da.level : sa.level, sl = d ? da.slice : sa.slice;
+	struct op2_texture *zt = d ? d : s;
+	if (zt->ssx && !e->ssx) {   /* (a depth-only pass of a multisample depth texture) */
+		e->ssx = zt->ssx;
+		e->ssy = zt->ssy;
+	}
 	BOOL one = !d || !s || (dt == st && sa.level == lv && sa.slice == sl);
 	if (lv || sl) {   /* a one-level, one-layer view, as for colour */
 		blitLookup();
@@ -3738,9 +3790,13 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
 		/* 2026-12-17: multisampling is drawn with one sample (edges stay jagged; before, such a pass drew nothing).
 		 * A resolve-only pass draws straight into the resolve texture, the others copy into it at the end. */
 		struct op2_texture *rs = a.resolveTexture ? textureOf(a.resolveTexture) : NULL;
+		if (t->ssx) {
+			e->ssx = t->ssx;
+			e->ssy = t->ssy;
+		}
 		if (rs && rs->gpu && (a.storeAction == MTLStoreActionMultisampleResolve ||
 		                      a.storeAction == MTLStoreActionStoreAndMultisampleResolve)) {
-			if (a.storeAction == MTLStoreActionMultisampleResolve && a.loadAction != MTLLoadActionLoad) {
+			if (a.storeAction == MTLStoreActionMultisampleResolve && a.loadAction != MTLLoadActionLoad && !t->ssx) {
 				tex = a.resolveTexture;
 				t = rs;
 				lv = a.resolveLevel;
@@ -3860,7 +3916,10 @@ renderEndEncoding(id self, SEL _cmd)
 	encoderClose(ee);
 	for (unsigned i = 0; ee && i < OP2MTL_MAX_COLOR; i++) {
 		struct op2_texture *f = ee->resolveFrom[i] ? textureOf(ee->resolveFrom[i]) : NULL;
-		if (drew && f)
+		struct op2_texture *rt = f && f->ssx ? textureOf(ee->resolveTo[i]) : NULL;
+		if (drew && f && f->ssx && rt && rt->gpu)
+			gResolve(f->gpu, rt->gpu, (uint32_t)ee->resolveLevel[i], (uint32_t)ee->resolveSlice[i]);
+		else if (drew && f && !f->ssx)
 			blitCopyTexture(nil, NULL, ee->resolveFrom[i], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(f->width, f->height, 1),
 			                ee->resolveTo[i], ee->resolveSlice[i], ee->resolveLevel[i], MTLOriginMake(0, 0, 0));
 		ee->resolveFrom[i] = ee->resolveTo[i] = nil;
@@ -3895,15 +3954,21 @@ encSetPipeline(id self, __unused SEL _cmd, id pipeline)
 static void
 encSetViewport(id self, __unused SEL _cmd, MTLViewport v)
 {
-	if (encOf(self))
-		M.set_viewport(gMtl, v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
+	struct op2_encoder *e = encOf(self);
+	if (!e)
+		return;
+	double sx = e->ssx ? e->ssx : 1, sy = e->ssy ? e->ssy : 1;   /* (a supersampled pass: the target is bigger) */
+	M.set_viewport(gMtl, v.originX * sx, v.originY * sy, v.width * sx, v.height * sy, v.znear, v.zfar);
 }
 
 static void
 encSetScissor(id self, __unused SEL _cmd, MTLScissorRect r)
 {
-	if (encOf(self))
-		M.set_scissor(gMtl, (uint32_t)r.x, (uint32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
+	struct op2_encoder *e = encOf(self);
+	if (!e)
+		return;
+	NSUInteger sx = e->ssx ? e->ssx : 1, sy = e->ssy ? e->ssy : 1;
+	M.set_scissor(gMtl, (uint32_t)(r.x * sx), (uint32_t)(r.y * sy), (uint32_t)(r.width * sx), (uint32_t)(r.height * sy));
 }
 
 /* depth, stencil and rasterizer state (2026-12-14; were unimplemented). op2mtl forgets all of it at the next pass. */
@@ -6786,6 +6851,7 @@ registerOP2Metal(void)
 	 * GPUs of that class read as nearest and ours filters, so every blur tap was blurred again (mps.blur, 2026-12-18). */
 	class_addMethod(device, sel_registerName("supports32BitFloatFiltering"), (IMP)deviceYes, "B@:");
 	/* 2026-12-18: shared events and heaps (SystemCheck metal.event, metal.heap); -newEvent is a shared event too */
+	class_addMethod(device, sel_registerName("supportsTextureSampleCount:"), (IMP)deviceSupportsSampleCount, "B@:Q");
 	class_addMethod(device, sel_registerName("newSharedEvent"), (IMP)deviceNewSharedEvent, "@@:");
 	class_addMethod(device, sel_registerName("newEvent"), (IMP)deviceNewSharedEvent, "@@:");
 	class_addMethod(device, sel_registerName("newSharedEventWithHandle:"), (IMP)deviceNewSharedEventWithHandle, "@@:@");

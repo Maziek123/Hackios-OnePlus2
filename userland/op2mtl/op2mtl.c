@@ -2203,13 +2203,86 @@ no_fragment(op2mtl_device *dev, struct air_shader_info *info)
    return b.shader;
 }
 
+/*
+ * Multisampling as supersampling (2026-12-19). The A4xx multisamples only in its tile memory (GMEM, OCMEM on this SoC,
+ * which the kernel does not set up; Mesa's fd4 has no MSAA either): OP2Metal stores a 2x / 4x texture at 2x1 / 2x2 its
+ * size and resolves by averaging (op2mtl_texture_resolve). A pipeline made for such a pass draws into the big target,
+ * so its fragment shader's [[position]] is the pixel's again (each sample sees its pixel's centre, as Metal's without
+ * sample-rate shading), [[sample_id]] is the sample's place in the pixel, and a point's size is scaled up.
+ */
+static void
+ssaa_scale(unsigned samples, unsigned *sx, unsigned *sy)
+{
+   *sx = samples == 2 || samples == 4 ? 2 : 1;
+   *sy = samples == 4 ? 2 : 1;
+}
+
+static bool
+ssaa_fragment(nir_shader *s, unsigned sx, unsigned sy)
+{
+   bool progress = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic == nir_intrinsic_load_frag_coord) {
+            b.cursor = nir_after_instr(instr);
+            nir_def *p = &in->def;
+            nir_def *x = nir_fadd_imm(&b, nir_ffloor(&b, nir_fmul_imm(&b, nir_channel(&b, p, 0), 1.0 / sx)), 0.5);
+            nir_def *y = nir_fadd_imm(&b, nir_ffloor(&b, nir_fmul_imm(&b, nir_channel(&b, p, 1), 1.0 / sy)), 0.5);
+            nir_def *n = nir_vec4(&b, x, y, nir_channel(&b, p, 2), nir_channel(&b, p, 3));
+            nir_def_rewrite_uses_after(p, n, n->parent_instr);
+            progress = true;
+         } else if (in->intrinsic == nir_intrinsic_load_sample_id) {
+            b.cursor = nir_before_instr(instr);
+            nir_def *xy = nir_f2u32(&b, nir_trim_vector(&b, nir_load_frag_coord(&b), 2));
+            nir_def *id = nir_iadd(&b, nir_iand_imm(&b, nir_channel(&b, xy, 0), sx - 1),
+                                   nir_imul_imm(&b, nir_iand_imm(&b, nir_channel(&b, xy, 1), sy - 1), sx));
+            nir_def_replace(&in->def, id);
+            progress = true;
+         }
+      }
+   }
+   nir_metadata_preserve(impl, progress ? nir_metadata_control_flow : nir_metadata_all);
+   return progress;
+}
+
+static bool
+ssaa_point_size(nir_shader *s, float scale)
+{
+   bool progress = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_store_output ||
+             nir_intrinsic_io_semantics(in).location != VARYING_SLOT_PSIZ || in->src[0].ssa->bit_size != 32)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_src_rewrite(&in->src[0], nir_fmul_imm(&b, in->src[0].ssa, scale));
+         progress = true;
+      }
+   }
+   nir_metadata_preserve(impl, progress ? nir_metadata_control_flow : nir_metadata_all);
+   return progress;
+}
+
 OP2MTL_API op2mtl_pipeline *
 op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
 {
+   unsigned ssx, ssy;
+   ssaa_scale(d->sample_count, &ssx, &ssy);
    if (d->sample_count > 1) {
       static unsigned said;
       if (said++ < 3)
-         say("pipeline: %u samples: drawn with one (no antialiasing)", d->sample_count);
+         say("pipeline: %u samples: %s", d->sample_count,
+             ssx > 1 ? "supersampled (the target is drawn at 2x and averaged)" : "drawn with one (no antialiasing)");
    }
    op2mtl_pipeline *p = CALLOC_STRUCT(op2mtl_pipeline);
    p->dev = dev;
@@ -2243,7 +2316,11 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    if (lower_point_coord(fs))
       say("pipeline: %s reads [[point_coord]]: a PNTC input", d->fragment.name);
    finalize_for_gallium(vs);
+   if (ssx > 1)
+      ssaa_point_size(vs, (float)MAX2(ssx, ssy));
    finalize_for_gallium(fs);
+   if (ssx > 1)
+      ssaa_fragment(fs, ssx, ssy);   /* before lower_fb_fetch: its frag_coord reads the big target itself */
    /* the fetch's slots: after every texture and image the function uses (what ir3 itself would have picked). The
     * info is gathered again first: with the scratch gone CA's config folds, and most of fixed_frag's 14 texture reads
     * are dead code that the translation-time info still counted (the A4xx has 16 slots for them and the fetches) */
@@ -2823,6 +2900,44 @@ op2mtl_texture_copy(op2mtl_texture *src, uint32_t src_level, uint32_t src_x, uin
    dev->pipe->resource_copy_region(dev->pipe, dst->res, dst_level + dst->base, dst_x, dst_y, dst->layer, src->res,
                                    src_level + src->base, &box);
    pthread_mutex_unlock(&dev->lock);
+   return true;
+}
+
+/* the resolve of a supersampled texture (see ssaa_scale): src, at 2x1 / 2x2 dst's size, averaged into dst's level and
+ * layer by Gallium's blit (u_blitter: one draw with linear filtering, whose sample point falls between each 2x2 block,
+ * as the mipmaps' 2:1 does); depth and stencil take one sample (nearest), as Metal's default depth resolve */
+OP2MTL_API bool
+op2mtl_texture_resolve(op2mtl_texture *src, op2mtl_texture *dst, uint32_t dst_level, uint32_t dst_slice)
+{
+   if (!src || !dst)
+      return fail("resolve: missing texture"), false;
+   op2mtl_device *dev = src->dev;
+   unsigned dl = dst_level + dst->base;
+   const struct util_format_description *fd = util_format_description(dst->res->format);
+   bool zs = util_format_has_depth(fd) || util_format_has_stencil(fd);
+   struct pipe_blit_info bi;
+   memset(&bi, 0, sizeof bi);
+   bi.src.resource = src->res;
+   bi.src.level = src->base;
+   bi.src.format = src->res->format;
+   bi.src.box = (struct pipe_box){ .x = 0, .y = 0, .z = (int)src->layer,
+                                   .width = (int)u_minify(src->res->width0, src->base),
+                                   .height = (int)u_minify(src->res->height0, src->base), .depth = 1 };
+   bi.dst.resource = dst->res;
+   bi.dst.level = dl;
+   bi.dst.format = dst->res->format;
+   bi.dst.box = (struct pipe_box){ .x = 0, .y = 0, .z = (int)(dst->layer + dst_slice),
+                                   .width = (int)u_minify(dst->res->width0, dl),
+                                   .height = (int)u_minify(dst->res->height0, dl), .depth = 1 };
+   bi.mask = util_format_get_mask(dst->res->format);
+   bi.filter = zs ? PIPE_TEX_FILTER_NEAREST : PIPE_TEX_FILTER_LINEAR;
+   pthread_mutex_lock(&dev->lock);
+   dev->pipe->blit(dev->pipe, &bi);
+   pthread_mutex_unlock(&dev->lock);
+   static unsigned said;
+   if (said++ < 4)
+      say("resolve: %ux%u -> %ux%u %s (%s)", bi.src.box.width, bi.src.box.height, bi.dst.box.width, bi.dst.box.height,
+          util_format_name(dst->res->format), zs ? "one sample" : "averaged");
    return true;
 }
 
