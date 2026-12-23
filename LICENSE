@@ -1,0 +1,72 @@
+Tested IPA bundle — sources, licenses, and Apple ToS notes
+==========================================================
+
+Contents
+--------
+1. SystemCheck.ipa
+   - Upstream: https://github.com/xiongnemo/ios-system-check (commit a12ce46)
+   - Built locally on 2026-12-08 with iPhoneOS 15.5 SDK; two iOS 16 camera calls
+     made via KVC to compile against iOS 15; ad-hoc codesigned.
+   - License: MIT (see SystemCheck-LICENSE.txt). Binary also embeds the private
+     entitlement com.apple.private.hid.client.event-monitor (for HID touch tests).
+
+2. FlappyBird.ipa
+   - Upstream: https://github.com/brandonplank/flappybird
+     (commit d61de35af584366a55d8a1e6ded6858216e0d6c1, version 4.5)
+   - Built locally with minimal build fixes (out/flappybird/adapt.py); links system
+     SpriteKit/GameplayKit/UIKit; ad-hoc codesigned, no private entitlements.
+   - License: "MIT License - Edited" (see FlappyBird-LICENSE.txt), which states that
+     most sprite/game assets were extracted from the original Flappy Bird and are
+     copyrighted by Dong Nguyen / .GEARS (not covered by the MIT grant).
+
+3. TrollStore.ipa
+   - Upstream: https://github.com/opa334/TrollStore (version 2.1.1)
+   - Packaged here as Payload/TrollStore.app from the official TrollStore.tar
+     release archive (TrollStore upstream distributes TrollStore.tar rather than
+     an .ipa because TrollStore installs itself into /Applications and needs its
+     PersistenceHelper and root helpers). No code changes.
+   - License: MIT for TrollStore itself and BSD-4-Clause for RootHelper/uicache.m
+     (see TrollStore-LICENSE.txt, verbatim upstream LICENSE). Corresponding source:
+     https://github.com/opa334/TrollStore/tree/2.1.1
+
+Apple ToS / redistribution assessment (facts, not legal advice)
+---------------------------------------------------------------
+- Licenses & redistribution:
+  - SystemCheck: MIT -> redistribution with license text is fine.
+  - TrollStore: MIT + BSD-4-Clause -> redistribution with license texts and source
+    pointers is fine. Permissive license != Apple Terms of Service permission for
+    what the app does.
+  - FlappyBird: code is MIT-style, but sprites/audio are third-party game assets
+    whose copyright belongs to .GEARS / Dong Nguyen. Redistribution of the IPA
+    with original assets carries copyright risk (not an Apple ToS issue, a
+    copyright-owner issue).
+
+- Apple Terms of Service / license restrictions:
+  - SystemCheck: standard test app. It requests one Apple-private entitlement
+    (com.apple.private.hid.client.event-monitor), which Apple does not grant to
+    App Store / normal Developer Program apps. Running a self-built ad-hoc test
+    binary on our own OnePlus 2 XNU port is not an Apple-hardware iOS EULA issue;
+    it simply would not pass App Store review or run with that entitlement on
+    stock non-jailbroken iOS.
+  - FlappyBird: no private entitlements, ad-hoc signature, only public system
+    frameworks. No Apple ToS circumvention.
+  - TrollStore: CANNOT be certified as "does not break Apple ToS" in general.
+    Its entire purpose is bypassing Apple's CoreTrust code-signing validation to
+    install permanently signed apps, and it uses Apple-private entitlements
+    (no-sandbox, MobileContainerManager, MobileInstallation, CommCenter, etc.)
+    and claims the com.apple.Magnifier / apple-magnifier URL scheme. On Apple
+    hardware running Apple's iOS, Apple's iOS software license restricts
+    circumventing security/signature mechanisms (and App Store rules forbid
+    private entitlements). On this OnePlus 2 port, iOS frameworks run on non-Apple
+    hardware, which is already outside Apple's standard macOS/iOS hardware-tied
+    license terms; TrollStore here was used locally for app testing, not
+    redistributed as part of Apple's software.
+
+All three IPAs are ad-hoc signed (TeamIdentifier not set), contain no Apple
+proprietary binaries bundled inside the IPAs, and are intended for testing on
+our own OnePlus 2 iOS 15 port rather than App Store distribution.
+
+Third-party code inside binaries
+--------------------------------
+trollstorehelper statically links OpenSSL crypto code (OpenSSL 3.x, Apache-2.0;
+source https://www.openssl.org/ and https://github.com/openssl/openssl).

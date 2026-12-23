@@ -2792,6 +2792,7 @@ static uint64_t op2_fb_perf_n, op2_fb_perf_sum_us, op2_fb_perf_max_us;
 static uint64_t op2_fb_civac_us_sum;
 uint64_t op2_perf_gw_ticks, op2_perf_kick_ticks;   /* the cache clean of the source surface, summed like op2_fb_perf_sum_us */
 uint64_t op2_perf_head_ticks, op2_perf_mid_ticks;
+uint64_t op2_perf_copy_ticks, op2_perf_direct_n;
 static uint64_t op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_timeouts, op2_fb_swapwait_waits;
 static bool op2_fb_hwscale_active = false;  /* VIG scaler currently programmed (must be cleared for copy path) */
 static uint64_t op2_fb_hwscale_count = 0;
@@ -2925,13 +2926,13 @@ AppleCLCD::presentPending(void)
 		absolutetime_to_nanoseconds(nowp - sWinStart, &ns);
 		uint64_t fps10 = (sWinN > 1 && ns > 0) ? (uint64_t)(sWinN - 1) * 10000000000ULL / ns : 0;
 		IOLog("OP2 FB PERF: presents=%llu avg=%lluus (clean %lluus) max=%lluus fps=%llu.%llu (%u frames in %llu ms of drawing) "
-		    "deferred=%llu early=%llu swapwait waits=%llu timeouts=%llu dbl=%d gw=%lluus kick=%lluus head=%lluus mid=%lluus\n",
+		    "deferred=%llu early=%llu swapwait waits=%llu timeouts=%llu dbl=%d gw=%lluus kick=%lluus head=%lluus mid=%lluus dn=%llu copy=%lluus\n",
 		    op2_fb_perf_n, op2_fb_perf_sum_us / 120, op2_fb_civac_us_sum / 120, op2_fb_perf_max_us, fps10 / 10, fps10 % 10,
 		    sWinN, ns / 1000000ULL,
 		    		    op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_waits, op2_fb_swapwait_timeouts,
 		    (int)fDoubleBuffer, op2_perf_gw_ticks * 10 / 192 / 120, op2_perf_kick_ticks * 10 / 192 / 120,
-		    op2_perf_head_ticks * 10 / 192 / 120, op2_perf_mid_ticks * 10 / 192 / 120);
-		op2_perf_gw_ticks = op2_perf_kick_ticks = op2_perf_head_ticks = op2_perf_mid_ticks = 0;
+		    op2_perf_head_ticks * 10 / 192 / 120, op2_perf_mid_ticks * 10 / 192 / 120, (unsigned long long)op2_perf_direct_n, op2_perf_copy_ticks * 10 / 192 / 120);
+		op2_perf_gw_ticks = op2_perf_kick_ticks = op2_perf_head_ticks = op2_perf_mid_ticks = op2_perf_copy_ticks = op2_perf_direct_n = 0;
 		if (op2_fb_damage_on() && op2_fb_dmg_frames != 0) {
 			/* software path: how much of each frame was really written (segments of 1/4 row) */
 			IOLog("OP2 FB DMG: %llu frames: wrote %llu of %llu segments (%llu%%), %llu frames unchanged, %llu whole, "
@@ -4361,6 +4362,7 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 	}
 
+	uint64_t cpT0 = mach_absolute_time();
 	if (directOK) {
 		/*
 		 * Phase 8 ZERO-COPY HARDWARE DIRECT SCANOUT:
@@ -4370,6 +4372,7 @@ AppleCLCD::present(const uint8_t *rec)
 		 * op2fb_gpuwait=0 off): without the CPU copy the panel read half-drawn frames, a black band moving down.
 		 */
 		uint64_t gwT0 = mach_absolute_time();
+		{ extern uint64_t op2_perf_direct_n; op2_perf_direct_n++; }
 		{ extern uint64_t op2_perf_head_ticks; op2_perf_head_ticks += gwT0 - pEntryT; }
 		op2_gpu_wait_surface(direct_phys + s->offset, 40);
 		{ extern uint64_t op2_perf_gw_ticks; op2_perf_gw_ticks += mach_absolute_time() - gwT0; }
@@ -4420,6 +4423,7 @@ AppleCLCD::present(const uint8_t *rec)
 		/* VIG0 scales the surface straight to the panel: no CPU copy,
 		 * no back-buffer flip. Shared tail below releases, barriers, kicks. */
 	} else {
+		if (!fEarlyCopy) { static uint32_t sNdLog = 0; if (++sNdLog <= 12 || (sNdLog % 120) == 0) IOLog("OP2 FB NODIRECT: surf %u %ux%u bpr %u off %llu phys 0x%llx segLen %llu need %llu (carve 0x%llx..0x%llx)\n", s->id, s->width, s->height, s->bytesPerRow, (unsigned long long)s->offset, (unsigned long long)direct_phys, (unsigned long long)segLen, (unsigned long long)((uint64_t)s->bytesPerRow * s->height), (unsigned long long)OP2_CARVEOUT_BASE, (unsigned long long)(OP2_CARVEOUT_BASE + OP2_CARVEOUT_SIZE)); }
 		/*
 		 * Copy / downsample path. Full-screen frames go to the back
 		 * buffer (the one the panel is not reading) and are flipped in
@@ -4562,7 +4566,7 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 	}
 
-	{ extern uint64_t op2_perf_mid_ticks; op2_perf_mid_ticks += mach_absolute_time() - pEntryT; }
+	{ extern uint64_t op2_perf_mid_ticks; op2_perf_mid_ticks += mach_absolute_time() - pEntryT; if (!directOK) { extern uint64_t op2_perf_copy_ticks; op2_perf_copy_ticks += mach_absolute_time() - cpT0; } }
 	if ((pc % 240) == 0)
 		op2_fb_thumb(s, pc);
 
