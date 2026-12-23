@@ -1,13 +1,13 @@
 diff --git a/effects.m b/effects.m
-index f9ceb36..1871fa6 100644
+index 63b6aef..47d6786 100644
 --- a/effects.m
 +++ b/effects.m
-@@ -226,14 +226,14 @@ camera_probe(void)
+@@ -254,14 +254,14 @@ camera_probe(void)
  		effects_log([NSString stringWithFormat:@"camera probe: session takes the input %@, the photo output %@; the "
  		    "device's active format now %@ (%lu formats)", in ? @"yes" : @"NO", out ? @"yes" : @"NO",
  		    device.activeFormat ? @"set" : @"NIL", (unsigned long)device.formats.count]);
 -		NSArray<NSValue *> *sizes = device.activeFormat.supportedMaxPhotoDimensions;
-+		NSArray<NSValue *> *sizes = [device.activeFormat valueForKey:@"supportedMaxPhotoDimensions"];   /* iOS 16 API, by KVC for the iOS 15.5 SDK (op2) */
++		NSArray<NSValue *> *sizes = [device.activeFormat valueForKey:@"supportedMaxPhotoDimensions"];
  		CMVideoDimensions want = { 0, 0 };
  
  		if (sizes.count > 0) {
@@ -20,10 +20,10 @@ index f9ceb36..1871fa6 100644
  			    want.height]);
  		} @catch (NSException *e) {
 diff --git a/metal.m b/metal.m
-index 0640908..953d812 100644
+index b7615ba..589ae57 100644
 --- a/metal.m
 +++ b/metal.m
-@@ -7383,7 +7383,7 @@ test_metal_api(MetalTest *t)
+@@ -7900,7 +7900,7 @@ test_metal_api(MetalTest *t)
  			{ MTLGPUFamilyApple4, "Apple4" }, { MTLGPUFamilyApple5, "Apple5" }, { MTLGPUFamilyApple6, "Apple6" },
  			{ MTLGPUFamilyApple7, "Apple7" }, { MTLGPUFamilyApple8, "Apple8" }, { MTLGPUFamilyCommon1, "Common1" },
  			{ MTLGPUFamilyCommon2, "Common2" }, { MTLGPUFamilyCommon3, "Common3" }, { MTLGPUFamilyMac2, "Mac2" },

@@ -4,9 +4,11 @@ Tested IPA bundle — sources, licenses, and Apple ToS notes
 Contents
 --------
 1. SystemCheck.ipa
-   - Upstream: https://github.com/xiongnemo/ios-system-check (commit a12ce46)
-   - Built locally on 2026-12-08 with iPhoneOS 15.5 SDK; two iOS 16 camera calls
-     made via KVC to compile against iOS 15; ad-hoc codesigned.
+   - Upstream: https://github.com/xiongnemo/ios-system-check (commit c71696e,
+     version 1.8 build 58)
+   - Built locally on 2026-12-23 with iPhoneOS 15.5 SDK (minos 15.0); two iOS 16
+     camera calls made via KVC and MTLGPUFamilyMetal3 via its enum value to
+     compile against iOS 15; ad-hoc codesigned.
    - License: MIT (see SystemCheck-LICENSE.txt). Binary also embeds the private
      entitlement com.apple.private.hid.client.event-monitor (for HID touch tests).
 
