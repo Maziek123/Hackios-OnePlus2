@@ -1065,3 +1065,12 @@ ahead is never on in backboardd and SpringBoard, comment RUNNING AHEAD). So a ho
 commit's own GPU time overlaps the hold. Late frames this boot: swipes 15 %, App Library 48 %, Flappy Bird 8 %.
 The two real ways out: let backboardd's commit return before the GPU is done (the kernel already holds the scan-out until a page's
 fence has passed), or a third page, so that the page drawn into is never the one being sent.
+
+## Display pacing, Metal breadth, OpenGL ES bridge, and SystemCheck 1.8 (23 December)
+
+- **GPU hold margin (`OP2GPU.cpp`, commit `41f1504`):** added boot-arg `op2holdmargin` (microseconds after transfer end, default `2700` = 2.7 ms, just past scan end at 14.69 ms; 0.3 ms glitched at the bottom).
+- **TE-locked vsync and thermal curve (`OP2Framebuffer.cpp`, commit `41f1504`):** added TE-derived vsync timestamps/period (`op2tevsync`), present stage timers (`gw`/`kick`/`head`/`mid`), and a CPU thermal curve (55–70 °C mux duty at TURBO V).
+- **Direct/copy split logging (`OP2Framebuffer.cpp`, commit `8914ebc`):** `FB PERF` now counts direct scanouts and CPU copy time, and logs why `directOK` fails.
+- **Metal breadth (`userland/op2mtl/op2mtl.c`, `userland/OP2Metal/OP2Metal.m`, commit `41f1504`):** added subgroup NIR intrinsics, PVRTC formats, buffer offsets, and an `initWithAcceleratorPort` stub.
+- **OpenGL ES bridge prototype (`userland/op2gles/`, commit `41f1504`):** added the EAGL bridge prototype (`op2gles.c`, `eagl_bridge.m`, `slots.c`, `eagl_slots_ios15.txt`, `build-ios15.sh`).
+- **SystemCheck 1.8 (`out/systemcheck/`, `ipa/SystemCheck.ipa`, commit `060d682`):** updated from 1.4 (`a12ce46`) to upstream **1.8 (build 58, `c71696e`)**, compiled with Xcode 13.4.1's iPhoneOS 15.5 SDK (`minos 15.0`), with `effects.m` camera calls via KVC and `MTLGPUFamilyMetal3` written as `(MTLGPUFamily)5001` (`out/systemcheck/op2-ios15sdk.patch`). Also packaged `ipa/` (`SystemCheck.ipa`, `FlappyBird.ipa`, `TrollStore.ipa`) with licenses in `ipa/licenses/` and source/ToS notes in root `LICENSE` (commit `8914ebc`).

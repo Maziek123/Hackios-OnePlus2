@@ -9,5 +9,6 @@
 | [FFmpeg](https://ffmpeg.org) 6.1.2 | LGPL | The H.264 and HEVC decoders in `userland/op2video` |
 | [Veerhooda/xnu](https://github.com/Veerhooda/xnu) | APSL 2.0 | The iOS 12 port this work began with |
 | Linux kernel for the OnePlus 2 (Qualcomm, OnePlus) | GPL 2.0 | Read for register values, clocks and pins. The code here is our own |
+| Tested IPAs (`ipa/`) | MIT / MIT-Edited / MIT + BSD-4-Clause | SystemCheck 1.8 (build 58, `c71696e`), FlappyBird 4.5, TrollStore 2.1.1 (`trollstorehelper` statically links OpenSSL 3.x, Apache-2.0). Full terms and Apple ToS notes in [`../LICENSE`](../LICENSE) |
 
 Apple's IPSW files, frameworks and device trees are not part of this repository. You need your own copy.

@@ -1,6 +1,6 @@
 # Handover: iOS 15 on the OnePlus 2
 
-State of 19 December 2026 (section 1 and the next steps; older sections keep their dates), branch `ios15`. For a person or an
+State of 23 December 2026 (section 1 and the next steps; older sections keep their dates), branch `ios15`. For a person or an
 agent who picks this up.
 
 | Read | For |
@@ -20,11 +20,11 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
 
 | Area | State |
 |---|---|
-| Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps. SystemCheck's Metal tab: 85 pass, 8 fail (19 December) |
-| Speed | Each frame's GPU jobs go to the kernel merged (driver `merge2`); a job that must wait for the panel waits on the GPU (`op2hold=2`). Home-page swipes 15-25 % late frames, App Library 48-61 % (CPU-bound): ARCTURUS-PORT.md, 19 December sections |
+| Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps. SystemCheck's Metal tab: 85 pass, 8 fail (19 December). On 23 December: TE-locked vsync (`op2tevsync`), `op2holdmargin` (2.7 ms default), FB PERF direct/copy split logging, Metal subgroup NIR intrinsics / PVRTC / buffer offsets / `initWithAcceleratorPort` stub, `op2gles` EAGL bridge prototype, and SystemCheck updated to 1.8 (build 58, `c71696e`) |
+| Speed | Each frame's GPU jobs go to the kernel merged (driver `merge2`); a job that must wait for the panel waits on the GPU (`op2hold=2`, `op2holdmargin` 2700 µs default). Home-page swipes 15-25 % late frames, App Library 48-61 % (CPU-bound): ARCTURUS-PORT.md, 19 and 23 December sections |
 | Games | Flappy Bird at 47 to 58 fps. Played for several minutes on 14 December without a freeze in the log |
 | Input | Touch, Power and Volume buttons, Home strip at the bottom centre, edge swipes (Control Center, Notification Center, back swipe; since 17 December), and remote control over USB |
-| CPU | 3 of the 4 small cores at 768 MHz, 0.9 V (`op2apc=900`). Peaks of 50 to 60 °C. One big core (A57) ran once on 19 December; parked, off by default (ARCTURUS-PORT.md, "The big cores") |
+| CPU | 3 of the 4 small cores at 768 MHz, 0.9 V (`op2apc=900`). Peaks of 50 to 60 °C; thermal curve 55–70 °C mux duty at TURBO V (23 December). One big core (A57) ran once on 19 December; parked, off by default (ARCTURUS-PORT.md, "The big cores") |
 | Wallpapers | HEIC wallpapers open and can be set |
 | Widgets | The Calendar widget draws since the 19:46 boot. Maps shows only its background |
 | Wi-Fi | Works since 15 December, 20:55 boot (`wifi=12`): joins by itself about 3 minutes after the start, internet in apps |
@@ -150,7 +150,8 @@ python3 tools/op2hfsw.py --adb <serial> write /usr/local/lib/op2mtl.dylib 0 <fil
 | `tools/op2cap-pull.sh` | Fetches captured GPU frames |
 | `tools/scaler-test.sh` | Tests the picture scaler on the Mac |
 | `tools/op2applist.py`, `tools/op2hfsgrow.py` | Lists installed apps; makes the iOS volume larger (12.9 to 59.0 GB). Run on the phone 15 December 19:36 (`op2hfsw.py replay` first), `fsck_hfs` clean, booted since. To make it bigger again it needs changes: it refuses a volume whose bitmap does not end exactly with the volume |
-| `tools/op2addapp.py` | Puts an app folder into `/Applications`, then run `op2applist.py`. First use 15 December: TrollStore 2.1.1 (official release, kept in git-ignored `out/trollstore`); it opens, installing an IPA is untested |
+| `tools/op2addapp.py` | Puts an app folder into `/Applications`, then run `op2applist.py`. First use 15 December: TrollStore 2.1.1 (official release, kept in git-ignored `out/trollstore` and packaged in `ipa/TrollStore.ipa`); it opens, installing an IPA is untested |
+| `ipa/`, `LICENSE`, `out/systemcheck/` | Tested IPA bundle (`SystemCheck.ipa` 1.8 build 58 / `c71696e`, `FlappyBird.ipa` 4.5, `TrollStore.ipa` 2.1.1), per-app license texts in `ipa/licenses/`, Apple ToS notes in root `LICENSE`, and the iOS 15 SystemCheck build setup in `out/systemcheck/` |
 | `tools/op2fsck.sh` | Checks the phone's iOS volume from TWRP on a copy (writes nothing to the phone). Reads the block ranges from the volume itself: a fixed list missed the catalog's new piece on 16 December and reported damage that was not there |
 | `tools/op2netprefs.py` | Adds the missing Wi-Fi network service to iOS's `preferences.plist` |
 | `tools/dsc15/` | Reads iOS 15's shared library cache ([README](../tools/dsc15/README.md)) |
@@ -661,7 +662,9 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
    part is ported and steps 1-4 pass (15 December, `wifi=7`); next op2netd on the phone ([IOS15-WIFI.md](IOS15-WIFI.md)).
 10. **The phone's Home key.** Its line stays latched; only TrustZone can clear it.
 11. **Metal.** SystemCheck's Metal tab: 8 failures left (19 December): shader lane operations, SceneKit, PVRTC textures
-    and others; see ARCTURUS-PORT.md.
+    and others; see ARCTURUS-PORT.md. On 23 December: subgroup NIR intrinsics, PVRTC formats, buffer offsets, and
+    `initWithAcceleratorPort` stub were committed alongside the `op2gles` EAGL bridge prototype; SystemCheck was
+    updated to **1.8 (build 58, `c71696e`)** and installed for re-testing.
 
 ---
 

@@ -5,7 +5,7 @@ Snapdragon 810 / MSM8994) on a port of Apple's open-source kernel, **xnu-8020.14
 small shim, the shim starts XNU, and XNU runs launchd, backboardd and SpringBoard from the phone's storage.
 
 It boots to the lock screen in about 90 seconds. The home screen, Settings and a SpriteKit game run, drawn by the phone's Adreno
-430 GPU. There is no network, sound or clock yet.
+430 GPU, with Wi-Fi and speaker sound. There is no clock chip yet.
 
 ## [See the screenshots](docs/SCREENSHOTS.md)
 
@@ -19,26 +19,27 @@ Lock screen, home screen, App Library, Settings, wallpapers, Flappy Bird and the
 | `oldios15` | `ios15` as it was before the clean-up of 14 December 2026, with the old plans and iOS 12 documents |
 | `main` | The earlier iOS 12.5.7 port (xnu-4903), with Wi-Fi |
 
-## What works (14 December 2026)
+## What works (23 December 2026)
 
 | Area | State |
 |---|---|
 | **Boot** | Lock screen after about 90 s |
-| **Screen** | 1080x1920, timed to the panel's refresh signal, no CPU copy of the picture |
-| **GPU** | Adreno 430 through our own Metal driver on Mesa. Best average in the Effects test: 52 fps. Flappy Bird: 47 to 58 fps |
-| **Touch, Home** | Touch works. A strip at the bottom centre is the Home button |
-| **CPU** | 3 or 4 of the small cores at 768 MHz. Peaks of 50 to 60 °C |
-| **Storage** | iOS runs from the phone's own storage and keeps its changes |
+| **Screen** | 1080x1920, timed to the panel's refresh signal (`op2tevsync`), GPU hold margin (`op2holdmargin`, default 2.7 ms), no CPU copy of the picture |
+| **GPU** | Adreno 430 through our own Metal driver on Mesa (merged GPU jobs, GPU-side hold). Best average in the Effects test: 52 fps. Flappy Bird: 47 to 58 fps. SystemCheck Metal tab: 85 pass / 8 fail (19 Dec; SystemCheck 1.8 build 58 packaged 23 Dec) |
+| **Touch, Home** | Touch works. Power and Volume buttons work. A strip at the bottom centre is the Home button. Edge swipes (Control Center, Notification Center, back swipe) work |
+| **CPU** | 3 of the 4 small cores at 768 MHz, 0.9 V (`op2apc=900`). Peaks of 50 to 60 °C; thermal curve 55–70 °C mux duty at TURBO V |
+| **Storage** | iOS runs from the phone's own storage (59.0 GB) and keeps its changes |
 | **Wallpapers** | HEIC wallpapers open and can be set |
 | **Widgets** | The Calendar widget draws. The Maps widget stays empty |
 | **Wi-Fi** | Joins from Settings or by itself, about 3 minutes after the start, with internet in apps (boot setting `wifi=12`) |
+| **Sound** | Ringtones and key clicks go through our driver to the speaker amplifier (quiet, volume buttons work; not yet confirmed by ear). No headphones, earpiece or microphones |
 | **USB** | Live kernel log. Taps, swipes and screenshots from the Mac |
 
 **Not working yet**
 
-- The App Library has a black background instead of a blurred one.
+- The App Library blur is lighter than on an iPhone (its black background was fixed on 17 December).
 - The two previews in Settings > Wallpaper are grey.
-- No Bluetooth, mobile network, sound, camera or clock chip. iOS starts with a fixed date until the internet sets it.
+- No Bluetooth, mobile network, headphones/earpiece/microphones, camera or clock chip. iOS starts with a fixed date until the internet sets it.
 - The phone's own Home key does not respond.
 
 Details and the next steps: [docs/HANDOVER-IOS15.md](docs/HANDOVER-IOS15.md).
@@ -87,7 +88,9 @@ The phone is hard to recover when these are ignored.
 | [`xnu/xnu-8020.140.41/`](xnu/xnu-8020.140.41/) | The kernel. Our drivers are `iokit/Kernel/arm/OP2*.cpp` and `bsd/dev/op2_*.c` |
 | [`shim/`](shim/) | The small program between Qualcomm's bootloader and XNU |
 | [`userland/OP2Metal/`](userland/OP2Metal/), [`userland/op2mtl/`](userland/op2mtl/) | The Metal driver for iOS, and its half on top of Mesa |
+| [`userland/op2gles/`](userland/op2gles/) | OpenGL ES EAGL bridge prototype |
 | [`userland/op2video/`](userland/op2video/) | Video and HEIC decoding |
+| [`ipa/`](ipa/), [`LICENSE`](LICENSE) | Tested IPAs (`SystemCheck.ipa` 1.8 build 58, `FlappyBird.ipa` 4.5, `TrollStore.ipa` 2.1.1), per-app licenses, and Apple ToS notes |
 | [`tools/`](tools/) | Build, boot, log and file tools. The important ones are listed in the [handover](docs/HANDOVER-IOS15.md#4-tools) |
 | [`docs/`](docs/) | [Index of the documents](docs/README.md) |
 | `kernel-backup/` | Copies of source files from before a change |
