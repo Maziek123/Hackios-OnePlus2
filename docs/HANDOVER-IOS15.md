@@ -9,7 +9,7 @@ agent who picks this up.
 | [CHECKLIST.md](CHECKLIST.md) | Works / to do at a glance (20 December 2026), with links to the details |
 | [ARCTURUS-PORT.md](ARCTURUS-PORT.md) | Speed, graphics problems and their fixes, the boot settings, the driver builds |
 | [SETUP.md](SETUP.md) | Building and installing from nothing |
-| [SOUND-PLAN.md](SOUND-PLAN.md) | Sound: the phone's parts, the plan, the risks. Works through the speaker (quiet) but needs fixing: crashes the GPU after 3 minutes (see [CHECKLIST.md](CHECKLIST.md)) |
+| [SOUND-PLAN.md](SOUND-PLAN.md) | Sound: the phone's parts, the plan, the risks. Works through the speaker (quiet); ADSP start leaves a VDD_CX vote at corner 6 never lowered after `votes-done`, and one panel froze at ~3.5 min with sound and light on (cause unproven; see [CHECKLIST.md](CHECKLIST.md)) |
 
 The branch `oldios15` holds this branch as it was before the clean-up of 14 December 2026.
 

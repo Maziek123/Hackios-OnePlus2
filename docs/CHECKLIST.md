@@ -34,9 +34,11 @@ covers it. Items still open are in the same order as the original to-do list (mo
 - [x] **Faster start (boot menu → kernel → userspace → lock screen)** — 61 s (71 s including the 10 s boot-menu
   countdown) as of this checklist; the boot-menu delay is `op2menu=N` in `shim/menu.c`
   ([HANDOVER, Start time](HANDOVER-IOS15.md#start-time-15-december)).
-- [x] **Sound** — works, but it crashes the GPU after 3 minutes because it uses too much voltage; needs fixing.
+- [x] **Sound** — works through the speaker (quiet; amplifier voltage booster off). The ADSP start leaves a shared
+  VDD_CX vote at corner 6 that is never lowered after `votes-done` (costs heat). One panel froze at ~3.5 min with sound
+  and notification light on (iOS and GPU kept running at 54 fps); cause unproven, sound and light not tested apart.
   The audio path (ADSP + TFA9890 amplifier, `OP2NullAudio` / `VirtualAudio`) is described in
-  [SOUND-PLAN.md](SOUND-PLAN.md); the heat investigation is in
+  [SOUND-PLAN.md](SOUND-PLAN.md) (speaker-protection risk there); the heat investigation is in
   [HANDOVER §7](HANDOVER-IOS15.md#7-what-was-learned-do-not-repeat).
 - [x] **Edge swipes: Control Center, Notification Center, back swipe** — FromEdgeTip in `OP2Digitizer.cpp`
   (`op2edge=<px>`); see [HANDOVER, Findings of 17 December](HANDOVER-IOS15.md#findings-of-17-december-tried-on-the-phone-only-where-it-says-so).
