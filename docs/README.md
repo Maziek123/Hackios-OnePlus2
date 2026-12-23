@@ -5,6 +5,7 @@
 | Read | Why |
 |---|---|
 | [HANDOVER-IOS15.md](HANDOVER-IOS15.md) | The current state, the rules, every tool, and what is next |
+| [CHECKLIST.md](CHECKLIST.md) | Works / to do at a glance (20 December 2026), with links to the details |
 | [SCREENSHOTS.md](SCREENSHOTS.md) | What it looks like, with a description of each picture |
 | [SETUP.md](SETUP.md) | Build and boot it yourself |
 | [ARCTURUS-PORT.md](ARCTURUS-PORT.md) | The speed work, the graphics problems and their fixes, and the settings to turn each one off |

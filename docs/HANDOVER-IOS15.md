@@ -6,9 +6,10 @@ agent who picks this up.
 | Read | For |
 |---|---|
 | This file | State, rules, test rounds, tools, results of every boot, lessons, next steps |
+| [CHECKLIST.md](CHECKLIST.md) | Works / to do at a glance (20 December 2026), with links to the details |
 | [ARCTURUS-PORT.md](ARCTURUS-PORT.md) | Speed, graphics problems and their fixes, the boot settings, the driver builds |
 | [SETUP.md](SETUP.md) | Building and installing from nothing |
-| [SOUND-PLAN.md](SOUND-PLAN.md) | Sound: the phone's parts, the plan, the risks (a test tone ran in TWRP; our kernel starts the sound processor, no sound yet) |
+| [SOUND-PLAN.md](SOUND-PLAN.md) | Sound: the phone's parts, the plan, the risks. Works through the speaker (quiet) but needs fixing: crashes the GPU after 3 minutes (see [CHECKLIST.md](CHECKLIST.md)) |
 
 The branch `oldios15` holds this branch as it was before the clean-up of 14 December 2026.
 

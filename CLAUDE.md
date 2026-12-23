@@ -2,7 +2,8 @@
 
 Branch `ios15`. iOS 15.6 (19G71) on xnu-8020.140.41, OnePlus 2 (MSM8994, Adreno 430).
 
-- **Read first:** `docs/HANDOVER-IOS15.md` (state, test round, tools, lessons, next steps).
+- **Read first:** `docs/HANDOVER-IOS15.md` (state, test round, tools, lessons, next steps), and `docs/CHECKLIST.md`
+  (works / to do at a glance, linked to the details).
 - **Speed and graphics:** `docs/ARCTURUS-PORT.md`.
 - `oldios15` = this branch before the clean-up of 2026-12-14. `main` = the iOS 12 port: leave it alone from here.
 

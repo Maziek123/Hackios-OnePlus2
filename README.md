@@ -44,7 +44,8 @@ Lock screen, home screen, App Library, Settings, wallpapers, Flappy Bird and the
 - No Bluetooth, mobile network, headphones/earpiece/microphones or camera.
 - The phone's own Home key does not respond.
 
-Details and the next steps: [docs/HANDOVER-IOS15.md](docs/HANDOVER-IOS15.md).
+Details and the next steps: [docs/HANDOVER-IOS15.md](docs/HANDOVER-IOS15.md). Works / to do at a glance:
+[docs/CHECKLIST.md](docs/CHECKLIST.md).
 
 ## Try it
 
