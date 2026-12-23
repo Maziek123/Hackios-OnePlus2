@@ -5,7 +5,8 @@ Snapdragon 810 / MSM8994) on a port of Apple's open-source kernel, **xnu-8020.14
 small shim, the shim starts XNU, and XNU runs launchd, backboardd and SpringBoard from the phone's storage.
 
 It boots to the lock screen in about 90 seconds. The home screen, Settings and a SpriteKit game run, drawn by the phone's Adreno
-430 GPU, with Wi-Fi and speaker sound. There is no clock chip yet.
+430 GPU, with Wi-Fi and speaker sound. The clock starts at 13 November 2026 until Wi-Fi sets it, then keeps real time across
+reboots.
 
 ## [See the screenshots](docs/SCREENSHOTS.md)
 
@@ -32,6 +33,7 @@ Lock screen, home screen, App Library, Settings, wallpapers, Flappy Bird and the
 | **Wallpapers** | HEIC wallpapers open and can be set |
 | **Widgets** | The Calendar widget draws. The Maps widget stays empty |
 | **Wi-Fi** | Joins from Settings or by itself, about 3 minutes after the start, with internet in apps (boot setting `wifi=12`) |
+| **Clock** | Starts at 04:01 on Friday 13 November 2026 until the internet sets it. After that it keeps real time across reboots: the PM8994 RTC counter runs while the phone is off and the saved offset (`/private/var/db/op2clock`) is restored on boot by `bsd/dev/op2_clock.c` |
 | **Sound** | Ringtones and key clicks go through our driver to the speaker amplifier (quiet, volume buttons work; not yet confirmed by ear). No headphones, earpiece or microphones |
 | **USB** | Live kernel log. Taps, swipes and screenshots from the Mac |
 
@@ -39,7 +41,7 @@ Lock screen, home screen, App Library, Settings, wallpapers, Flappy Bird and the
 
 - The App Library blur is lighter than on an iPhone (its black background was fixed on 17 December).
 - The two previews in Settings > Wallpaper are grey.
-- No Bluetooth, mobile network, headphones/earpiece/microphones, camera or clock chip. iOS starts with a fixed date until the internet sets it.
+- No Bluetooth, mobile network, headphones/earpiece/microphones or camera.
 - The phone's own Home key does not respond.
 
 Details and the next steps: [docs/HANDOVER-IOS15.md](docs/HANDOVER-IOS15.md).

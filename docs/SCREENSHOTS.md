@@ -5,7 +5,8 @@ iOS 15.6 on the OnePlus 2. Back to the [README](../README.md).
 ## 14 December 2026
 
 Taken by the kernel and sent to the Mac over USB (`tools/op2remote.py`, command `shot`), at half the screen's size. The GPU
-drew all of them. The clock always starts at 04:01 on Friday 13 November, because iOS cannot read the phone's clock chip yet.
+drew all of them. At the time the clock started at 04:01 on Friday 13 November, because the kernel did not yet read the phone's
+clock chip (since 17 December 2026, `bsd/dev/op2_clock.c` keeps the time across reboots once it has been set).
 
 | Lock screen | Home screen | App Library |
 |:---:|:---:|:---:|

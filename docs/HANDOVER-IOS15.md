@@ -29,7 +29,8 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
 | Widgets | The Calendar widget draws since the 19:46 boot. Maps shows only its background |
 | Wi-Fi | Works since 15 December, 20:55 boot (`wifi=12`): joins by itself about 3 minutes after the start, internet in apps |
 | Sound | Since 16 December, 19:50 boot (image `sound2`): ringtones and key clicks go through our driver to the speaker amplifier, quiet, volume buttons work. Not yet confirmed by ear. No headphones, earpiece or microphones. `docs/SOUND-PLAN.md` |
-| Missing | Bluetooth, mobile network, camera, clock chip. iOS starts at 13 November 2026 until the internet sets the clock |
+| Clock | Starts at 04:01 on Friday 13 November 2026 until the internet sets it. After that it keeps real time across reboots: the PM8994 RTC counter runs while the phone is off and the saved offset (`/private/var/db/op2clock`) is restored on boot by `bsd/dev/op2_clock.c`. Works without syncing again |
+| Missing | Bluetooth, mobile network, camera. The RTC chip itself is read only (`qcom,qpnp-rtc-write = <0>`); if its counter resets (battery out), the clock starts at the last saved time |
 
 ---
 
@@ -197,7 +198,7 @@ Never run `rootfs-journal.sh` from there on this phone: it overwrites iOS 15.
 | Input | `OP2I2C.cpp`, `OP2Digitizer.cpp`, `OP2Buttons.cpp` | touch works; Home service (published from 150 s; earlier presses held); virtual Home strip; touches that start within 48 px of an edge carry FromEdgeTip (0x800, `op2edge=<px>`, 0 = off); chin key polled but its line stays latched |
 | Boot menu | `shim/menu.c` (drawing, choices, boot-args), `shim/menu_hw.c` (panel, keys), `shim/menu_font.h` (made by `tools/mkmenufont.m`), `shim/menu_test.c` (the same menu on the Mac) | **Works on the phone (16 December, 17:38 boot: 79 presses, none misread).** Start, original settings, 6 options, recovery; Volume moves, Power chooses; starts by itself after 10 s (`op2menu=N`, 0 = no menu; 5 s was too short to reach the keys), 60 s after a key, 300 s at most. Choices are saved and used at the next start (`shim/menu_save.c`, `tools/op2menu.py`; 17:50 and 18:00 boots) |
 | Boot logo | `OP2Framebuffer.cpp`, `apple_logo.h`, `tools/mklogo.py`, `tools/logo/` | Both boot stages show the hackios logo (14 December), green and grey on black. With the progress bar the kernel draws it (RGB in `apple_logo.h`, centred on the screen at y=960, bar at y=1145); without the bar iOS draws it from ProgressUI.framework/apple-logo@3x~iphone.png, which is replaced on the phone. iOS centres that picture at y=905, so the PNG has 110 clear rows on top and the logo lands at y=960 as well (measured: 959). No jump between the stages. `python3 tools/mklogo.py [SVG]` makes both from one SVG, plus a preview, in `out/logo/` |
-| Battery and clock chip | `OP2Battery.cpp` (from `main`, 14 December) | PMI8994 fuel gauge and charger as an `IOPMPowerSource`: the status bar shows level and charging. Charger checked every 2 s (a plug or unplug shows within 2 s), full reading every 30 s. Voltage and battery temperature from the fuel gauge's memory read only sometimes; otherwise voltage is estimated from the level and the temperature is the CPU's. The PM8994 RTC is read and counts 1 s/s, not used for the date yet (`op2rtc=0` off) |
+| Battery and clock chip | `OP2Battery.cpp` (from `main`, 14 December), `bsd/dev/op2_clock.c` (17 December) | PMI8994 fuel gauge and charger as an `IOPMPowerSource`: the status bar shows level and charging. Charger checked every 2 s (a plug or unplug shows within 2 s), full reading every 30 s. Voltage and battery temperature from the fuel gauge's memory read only sometimes; otherwise voltage is estimated from the level and the temperature is the CPU's. The PM8994 RTC is read-only and counts 1 s/s; `op2_clock.c` saves the offset to `/private/var/db/op2clock` whenever the time is set (Wi-Fi sync), restores it before launchd on the next boot, and the counter keeps running while off, so it shows the right advancing time without a new sync (`op2clock=0` off; if the counter resets, the last saved time is used) |
 | CPU | `OP2Framebuffer.cpp` (thermal, boost, governor), `bsd/dev/op2_rpm.c`, `osfmk/arm64/start.s`, `osfmk/arm/arm_init.c`, `pexpert/arm/pe_identify_machine.c`, `OP2CPU.cpp` | Up to 4 cores (`cpus=`), 768 MHz; the 1536 MHz step is off by default; thermal cap 70 °C, cutoff 90 °C |
 | Storage | `bsd/dev/op2_emmc.c`, `bsd/op2_hfs/` | journaled HFS+, Apple owners kept; writes are single-block PIO (a profiler hot spot) |
 | iOS compatibility | `bsd/kern/op2_amfi.c` (sandbox call 4), `osfmk/kern/work_interval.c`, `osfmk/ipc/ipc_kmsg.c` | widget containers, CA_CLIENT work interval soft-fail, mediaserverd 'aiav' rewrite |
@@ -658,8 +659,10 @@ The speed and graphics items are explained in [ARCTURUS-PORT.md](ARCTURUS-PORT.m
      to cut; the big core (A57) would help most, but starting it froze the phone once (parked, `a57wait2` untried).
 7. **`VTMTSComputeFunction`** keeps the shader compiler busy for over 24 s. Switched off through a preference for now.
 8. **Storage writes** go one block at a time. Multi-block writes would save kernel time.
-9. **From `main`:** the clock chip, Bluetooth. [IOS15-DRIVERS.md](IOS15-DRIVERS.md) lists what each needs. Wi-Fi's kernel
+9. **From `main`:** Bluetooth. [IOS15-DRIVERS.md](IOS15-DRIVERS.md) lists what each needs. Wi-Fi's kernel
    part is ported and steps 1-4 pass (15 December, `wifi=7`); next op2netd on the phone ([IOS15-WIFI.md](IOS15-WIFI.md)).
+   The clock is kept across reboots since 17 December (`bsd/dev/op2_clock.c`: RTC counter + saved offset; fixed at 04:01 on
+   13 November 2026 until the internet first sets it).
 10. **The phone's Home key.** Its line stays latched; only TrustZone can clear it.
 11. **Metal.** SystemCheck's Metal tab: 8 failures left (19 December): shader lane operations, SceneKit, PVRTC textures
     and others; see ARCTURUS-PORT.md. On 23 December: subgroup NIR intrinsics, PVRTC formats, buffer offsets, and
