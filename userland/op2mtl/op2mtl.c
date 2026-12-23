@@ -156,6 +156,11 @@ pixel_format(uint32_t f)
    case 30:  return PIPE_FORMAT_R8G8_UNORM;
    case 55:  return PIPE_FORMAT_R32_FLOAT;
    case 65:  return PIPE_FORMAT_R16G16_FLOAT;
+   /* PVRTC (PowerVR block formats; the A430 decodes ASTC and ETC2 only): sampled as RGBA8, decoded on the CPU */
+   case 160: case 164: return PIPE_FORMAT_R8G8B8A8_UNORM;   /* PVRTC_RGB_2BPP, PVRTC_RGBA_2BPP */
+   case 161: case 165: return PIPE_FORMAT_R8G8B8A8_SRGB;    /* _sRGB */
+   case 162: case 166: return PIPE_FORMAT_R8G8B8A8_UNORM;   /* PVRTC_RGB_4BPP, PVRTC_RGBA_4BPP */
+   case 163: case 167: return PIPE_FORMAT_R8G8B8A8_SRGB;    /* _sRGB */
    case 70:  return PIPE_FORMAT_R8G8B8A8_UNORM;
    case 71:  return PIPE_FORMAT_R8G8B8A8_SRGB;
    case 80:  return PIPE_FORMAT_B8G8R8A8_UNORM;
@@ -358,6 +363,7 @@ struct op2mtl_texture {
    uint32_t base;                     /* a view's first level of res (op2mtl_texture_view); 0 for a texture */
    uint32_t layer, layers;            /* first layer of res (cube face / array slice) and how many it shows */
    bool zs_layout;                    /* Stencil8, Depth32Float_Stencil8: its bytes are not laid out as Metal's */
+   uint32_t pvrtc_bpp;                /* 2 or 4 for PVRTC formats: decoded on the CPU into res's RGBA8 on upload */
    struct pipe_sampler_view *array_view; /* a cube's six faces as a 2D array, for a kernel's read() (made at need) */
 };
 
@@ -398,7 +404,8 @@ struct op2mtl_pipeline {
 };
 
 struct binding {
-   op2mtl_buffer *buf;
+   struct pipe_resource *res;          /* a bound buffer's resource, held for the binding's lifetime */
+   size_t res_size;
    size_t offset;
    struct pipe_resource *bytes;       /* set_bytes' own copy */
    size_t bytes_len;
@@ -2213,6 +2220,25 @@ no_fragment(op2mtl_device *dev, struct air_shader_info *info)
    return b.shader;
 }
 
+/* nil vertexFunction (Metal's default full-screen triangle, SystemCheck metal.triangle): (-1,-1), (1,-1), (-1,1)
+ * for vertex_id 0, 1, 2, no vertex attributes; the fragment function supplies every colour. */
+static nir_shader *
+default_vertex(op2mtl_device *dev, struct air_shader_info *info)
+{
+   memset(info, 0, sizeof *info);
+   info->stage = MESA_SHADER_VERTEX;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, dev->nir_opts[0], "default vertex function");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos_out");
+   out->data.location = VARYING_SLOT_POS;
+   out->data.driver_location = 0;
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, vid, 1), nir_imm_float(&b, 1.0f), nir_imm_float(&b, -1.0f));
+   nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, vid, 2), nir_imm_float(&b, 1.0f), nir_imm_float(&b, -1.0f));
+   nir_store_var(&b, out, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   b.shader->num_outputs = 1;
+   return b.shader;
+}
+
 /*
  * Multisampling as supersampling (2026-12-19). The A4xx multisamples only in its tile memory (GMEM, OCMEM on this SoC,
  * which the kernel does not set up; Mesa's fd4 has no MSAA either): OP2Metal stores a 2x / 4x texture at 2x1 / 2x2 its
@@ -2303,7 +2329,8 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
    pthread_mutex_lock(&dev->lock);
    struct air_shader_info vinfo, finfo;
    double t_tr = now_ms();
-   nir_shader *vs = translate(dev, p->mem, &d->vertex, MESA_SHADER_VERTEX, &vinfo);
+   nir_shader *vs = !d->vertex.library && d->vertex.name ? default_vertex(dev, &vinfo) :
+                    translate(dev, p->mem, &d->vertex, MESA_SHADER_VERTEX, &vinfo);
    nir_shader *fs = !vs ? NULL : !d->fragment.library && d->fragment.name ? no_fragment(dev, &finfo) :
                     translate(dev, p->mem, &d->fragment, MESA_SHADER_FRAGMENT, &finfo);
    if (!vs || !fs)
@@ -2583,10 +2610,8 @@ op2mtl_buffer_free(op2mtl_buffer *b)
    if (!b)
       return;
    pthread_mutex_lock(&b->dev->lock);
-   for (unsigned s = 0; s < STAGES; s++)
-      for (unsigned i = 0; i < OP2MTL_MAX_BUFFERS; i++)
-         if (b->dev->bind[s][i].buf == b)
-            b->dev->bind[s][i].buf = NULL;
+   /* Bound slots hold their own pipe_resource reference: releasing this buffer wrapper must not unbind a draw's
+    * source (SceneKit's transient uniform buffers were released before the draw and unbound vertex slots 0-2). */
    if (b->xfer)
       b->dev->pipe->buffer_unmap(b->dev->pipe, b->xfer);
    pipe_resource_reference(&b->res, NULL);
@@ -2787,6 +2812,8 @@ op2mtl_texture_new_layers(op2mtl_device *dev, uint32_t mtl_format, uint32_t w, u
    op2mtl_texture *t = res ? texture_wrap(dev, res, w, h) : NULL;
    if (t && zs)
       t->zs_layout = mtl_format == 253 || mtl_format == 260;
+   if (t && mtl_format >= 160 && mtl_format <= 167)
+      t->pvrtc_bpp = (mtl_format == 160 || mtl_format == 161 || mtl_format == 164 || mtl_format == 165) ? 2 : 4;
    if (t && mtl_format == 253) {   /* read as a texture it is the stencil, not the depth beside it */
       struct pipe_sampler_view vt;
       u_sampler_view_default_template(&vt, res, PIPE_FORMAT_X24S8_UINT);
@@ -2858,12 +2885,268 @@ zs_refuse(const op2mtl_texture *t, const char *what)
    return t->zs_layout && (fail("%s: not done for %s", what, util_format_short_name(t->res->format)), true);
 }
 
+/* PVRTC decompression on the processor (Imagination's reference algorithm, ported to C): the A430 samples ASTC and
+ * ETC2 itself but has no PVRTC hardware block, so PVRTC textures are stored uncompressed and decoded at upload. */
+struct pvrtc_px { uint8_t red, green, blue, alpha; };
+struct pvrtc_px128 { int32_t red, green, blue, alpha; };
+struct pvrtc_word { uint32_t mod, color; };
+struct pvrtc_indices { int P[2], Q[2], R[2], S[2]; };
+
+static struct pvrtc_px
+pvrtc_color_a(uint32_t c)
+{
+   struct pvrtc_px col;
+   if (c & 0x8000) {
+      col.red = (c & 0x7c00) >> 10;
+      col.green = (c & 0x3e0) >> 5;
+      col.blue = (c & 0x1e) | ((c & 0x1e) >> 4);
+      col.alpha = 0xf;
+   } else {
+      col.red = ((c & 0xf00) >> 7) | ((c & 0xf00) >> 11);
+      col.green = ((c & 0xf0) >> 3) | ((c & 0xf0) >> 7);
+      col.blue = ((c & 0xe) << 1) | ((c & 0xe) >> 2);
+      col.alpha = (c & 0x7000) >> 11;
+   }
+   return col;
+}
+
+static struct pvrtc_px
+pvrtc_color_b(uint32_t c)
+{
+   struct pvrtc_px col;
+   if (c & 0x80000000u) {
+      col.red = (c & 0x7c000000) >> 26;
+      col.green = (c & 0x3e00000) >> 21;
+      col.blue = (c & 0x1f0000) >> 16;
+      col.alpha = 0xf;
+   } else {
+      col.red = ((c & 0xf000000) >> 23) | ((c & 0xf000000) >> 27);
+      col.green = ((c & 0xf00000) >> 19) | ((c & 0xf00000) >> 23);
+      col.blue = ((c & 0xf0000) >> 15) | ((c & 0xf0000) >> 19);
+      col.alpha = (c & 0x70000000) >> 27;
+   }
+   return col;
+}
+
+static void
+pvrtc_interp(struct pvrtc_px P, struct pvrtc_px Q, struct pvrtc_px R, struct pvrtc_px S,
+             struct pvrtc_px128 *out, uint8_t bpp)
+{
+   uint32_t ww = bpp == 2 ? 8 : 4;
+   struct pvrtc_px128 hP = { P.red, P.green, P.blue, P.alpha };
+   struct pvrtc_px128 hQ = { Q.red, Q.green, Q.blue, Q.alpha };
+   struct pvrtc_px128 hR = { R.red, R.green, R.blue, R.alpha };
+   struct pvrtc_px128 hS = { S.red, S.green, S.blue, S.alpha };
+   struct pvrtc_px128 qmp = { hQ.red - hP.red, hQ.green - hP.green, hQ.blue - hP.blue, hQ.alpha - hP.alpha };
+   struct pvrtc_px128 smr = { hS.red - hR.red, hS.green - hR.green, hS.blue - hR.blue, hS.alpha - hR.alpha };
+   hP.red *= ww; hP.green *= ww; hP.blue *= ww; hP.alpha *= ww;
+   hR.red *= ww; hR.green *= ww; hR.blue *= ww; hR.alpha *= ww;
+   if (bpp == 2) {
+      for (uint32_t x = 0; x < ww; x++) {
+         struct pvrtc_px128 res = { 4 * hP.red, 4 * hP.green, 4 * hP.blue, 4 * hP.alpha };
+         struct pvrtc_px128 dy = { hR.red - hP.red, hR.green - hP.green, hR.blue - hP.blue, hR.alpha - hP.alpha };
+         for (uint32_t y = 0; y < 4; y++) {
+            struct pvrtc_px128 *p = &out[y * ww + x];
+            p->red = (res.red >> 7) + (res.red >> 2);
+            p->green = (res.green >> 7) + (res.green >> 2);
+            p->blue = (res.blue >> 7) + (res.blue >> 2);
+            p->alpha = (res.alpha >> 5) + (res.alpha >> 1);
+            res.red += dy.red; res.green += dy.green; res.blue += dy.blue; res.alpha += dy.alpha;
+         }
+         hP.red += qmp.red; hP.green += qmp.green; hP.blue += qmp.blue; hP.alpha += qmp.alpha;
+         hR.red += smr.red; hR.green += smr.green; hR.blue += smr.blue; hR.alpha += smr.alpha;
+      }
+   } else {
+      for (uint32_t y = 0; y < 4; y++) {
+         struct pvrtc_px128 res = { 4 * hP.red, 4 * hP.green, 4 * hP.blue, 4 * hP.alpha };
+         struct pvrtc_px128 dy = { hR.red - hP.red, hR.green - hP.green, hR.blue - hP.blue, hR.alpha - hP.alpha };
+         for (uint32_t x = 0; x < ww; x++) {
+            struct pvrtc_px128 *p = &out[y * ww + x];
+            p->red = (res.red >> 6) + (res.red >> 1);
+            p->green = (res.green >> 6) + (res.green >> 1);
+            p->blue = (res.blue >> 6) + (res.blue >> 1);
+            p->alpha = (res.alpha >> 4) + res.alpha;
+            res.red += dy.red; res.green += dy.green; res.blue += dy.blue; res.alpha += dy.alpha;
+         }
+         hP.red += qmp.red; hP.green += qmp.green; hP.blue += qmp.blue; hP.alpha += qmp.alpha;
+         hR.red += smr.red; hR.green += smr.green; hR.blue += smr.blue; hR.alpha += smr.alpha;
+      }
+   }
+}
+
+static void
+pvrtc_unpack_mod(struct pvrtc_word word, int ox, int oy, int32_t mv[16][8], int32_t mm[16][8], uint8_t bpp)
+{
+   uint32_t mode = word.color & 1, bits = word.mod;
+   if (bpp == 2) {
+      if (mode) {
+         if (bits & 1) {
+            mode = (bits & (1u << 20)) ? 3 : 2;
+            if (bits & (1u << 21))
+               bits |= (1u << 20);
+            else
+               bits &= ~(1u << 20);
+         }
+         if (bits & 2) bits |= 1; else bits &= ~1u;
+         for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 8; x++) {
+               mm[x + ox][y + oy] = mode;
+               if (((x ^ y) & 1) == 0) {
+                  mv[x + ox][y + oy] = bits & 3;
+                  bits >>= 2;
+               }
+            }
+      } else {
+         for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 8; x++) {
+               mm[x + ox][y + oy] = mode;
+               mv[x + ox][y + oy] = (bits & 1) ? 3 : 0;
+               bits >>= 1;
+            }
+      }
+   } else {
+      if (mode) {
+         for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++) {
+               uint32_t v = bits & 3;
+               mv[y + oy][x + ox] = v == 1 ? 4 : v == 2 ? 14 : v == 3 ? 8 : 0;
+               bits >>= 2;
+            }
+      } else {
+         for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 4; x++) {
+               int32_t v = (int32_t)(bits & 3) * 3;
+               mv[y + oy][x + ox] = v > 3 ? v - 1 : v;
+               bits >>= 2;
+            }
+      }
+   }
+}
+
+static int32_t
+pvrtc_mod_value(int32_t mv[16][8], int32_t mm[16][8], int xp, int yp, uint8_t bpp)
+{
+   static const int rep[4] = { 0, 3, 5, 8 };
+   if (bpp == 2) {
+      if (mm[xp][yp] == 0 || ((xp ^ yp) & 1) == 0)
+         return rep[mv[xp][yp]];
+      if (mm[xp][yp] == 1)
+         return (rep[mv[xp][yp - 1]] + rep[mv[xp][yp + 1]] + rep[mv[xp - 1][yp]] + rep[mv[xp + 1][yp]] + 2) / 4;
+      if (mm[xp][yp] == 2)
+         return (rep[mv[xp - 1][yp]] + rep[mv[xp + 1][yp]] + 1) / 2;
+      return (rep[mv[xp][yp - 1]] + rep[mv[xp][yp + 1]] + 1) / 2;
+   }
+   return mv[xp][yp];
+}
+
+static void
+pvrtc_word_pixels(struct pvrtc_word P, struct pvrtc_word Q, struct pvrtc_word R, struct pvrtc_word S,
+                  struct pvrtc_px *out, uint8_t bpp)
+{
+   int32_t mv[16][8] = { { 0 } }, mm[16][8] = { { 0 } };
+   struct pvrtc_px128 upA[32], upB[32];
+   uint32_t ww = bpp == 2 ? 8 : 4, wh = 4;
+   pvrtc_unpack_mod(P, 0, 0, mv, mm, bpp);
+   pvrtc_unpack_mod(Q, ww, 0, mv, mm, bpp);
+   pvrtc_unpack_mod(R, 0, wh, mv, mm, bpp);
+   pvrtc_unpack_mod(S, ww, wh, mv, mm, bpp);
+   pvrtc_interp(pvrtc_color_a(P.color), pvrtc_color_a(Q.color), pvrtc_color_a(R.color), pvrtc_color_a(S.color), upA, bpp);
+   pvrtc_interp(pvrtc_color_b(P.color), pvrtc_color_b(Q.color), pvrtc_color_b(R.color), pvrtc_color_b(S.color), upB, bpp);
+   for (uint32_t y = 0; y < wh; y++) {
+      for (uint32_t x = 0; x < ww; x++) {
+         int32_t mod = pvrtc_mod_value(mv, mm, x + ww / 2, y + wh / 2, bpp);
+         bool punch = mod > 10;
+         if (punch) mod -= 10;
+         struct pvrtc_px128 a = upA[y * ww + x], b = upB[y * ww + x];
+         struct pvrtc_px c;
+         c.red = (a.red * (8 - mod) + b.red * mod) / 8;
+         c.green = (a.green * (8 - mod) + b.green * mod) / 8;
+         c.blue = (a.blue * (8 - mod) + b.blue * mod) / 8;
+         c.alpha = punch ? 0 : (a.alpha * (8 - mod) + b.alpha * mod) / 8;
+         if (bpp == 2) out[y * ww + x] = c; else out[y + x * wh] = c;
+      }
+   }
+}
+
+static uint32_t
+pvrtc_twiddle(uint32_t xs, uint32_t ys, uint32_t xp, uint32_t yp)
+{
+   uint32_t minDim = xs, maxVal = yp, tw = 0, srcBit = 1, dstBit = 1;
+   int shift = 0;
+   if (ys < xs) { minDim = ys; maxVal = xp; }
+   while (srcBit < minDim) {
+      if (yp & srcBit) tw |= dstBit;
+      if (xp & srcBit) tw |= dstBit << 1;
+      srcBit <<= 1; dstBit <<= 2; shift++;
+   }
+   maxVal >>= shift;
+   return tw | (maxVal << (2 * shift));
+}
+
+static void
+pvrtc_decompress_level(const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h, uint8_t bpp)
+{
+   uint32_t ww = bpp == 2 ? 8 : 4, wh = 4;
+   uint32_t nx = w / ww, ny = h / wh;
+   const uint32_t *words = (const uint32_t *)src;
+   for (int wy = -1; wy < (int)ny - 1; wy++) {
+      for (int wx = -1; wx < (int)nx - 1; wx++) {
+         struct pvrtc_indices in = {
+            { (wx + (int)nx) % (int)nx, (wy + (int)ny) % (int)ny },
+            { (wx + 1 + (int)nx) % (int)nx, (wy + (int)ny) % (int)ny },
+            { (wx + (int)nx) % (int)nx, (wy + 1 + (int)ny) % (int)ny },
+            { (wx + 1 + (int)nx) % (int)nx, (wy + 1 + (int)ny) % (int)ny },
+         };
+         uint32_t off[4] = {
+            pvrtc_twiddle(nx, ny, in.P[0], in.P[1]) * 2,
+            pvrtc_twiddle(nx, ny, in.Q[0], in.Q[1]) * 2,
+            pvrtc_twiddle(nx, ny, in.R[0], in.R[1]) * 2,
+            pvrtc_twiddle(nx, ny, in.S[0], in.S[1]) * 2,
+         };
+         struct pvrtc_word P = { words[off[0]], words[off[0] + 1] };
+         struct pvrtc_word Q = { words[off[1]], words[off[1] + 1] };
+         struct pvrtc_word R = { words[off[2]], words[off[2] + 1] };
+         struct pvrtc_word S = { words[off[3]], words[off[3] + 1] };
+         struct pvrtc_px tmp[32];
+         pvrtc_word_pixels(P, Q, R, S, tmp, bpp);
+         for (uint32_t y = 0; y < wh / 2; y++) {
+            for (uint32_t x = 0; x < ww / 2; x++) {
+               struct pvrtc_px *rowP = &((struct pvrtc_px *)dst)[((in.P[1] * wh) + y + wh / 2) * w + in.P[0] * ww + x + ww / 2];
+               struct pvrtc_px *rowQ = &((struct pvrtc_px *)dst)[((in.Q[1] * wh) + y + wh / 2) * w + in.Q[0] * ww + x];
+               struct pvrtc_px *rowR = &((struct pvrtc_px *)dst)[((in.R[1] * wh) + y) * w + in.R[0] * ww + x + ww / 2];
+               struct pvrtc_px *rowS = &((struct pvrtc_px *)dst)[((in.S[1] * wh) + y) * w + in.S[0] * ww + x];
+               *rowP = tmp[y * ww + x];
+               *rowQ = tmp[y * ww + x + ww / 2];
+               *rowR = tmp[(y + wh / 2) * ww + x];
+               *rowS = tmp[(y + wh / 2) * ww + x + ww / 2];
+            }
+         }
+      }
+   }
+}
+
 OP2MTL_API bool
 op2mtl_texture_replace(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                        const void *bytes, size_t bpr)
 {
    if (zs_refuse(t, "texture upload"))
       return false;
+   if (t->pvrtc_bpp) {
+      uint32_t lw = MAX2(t->w >> level, 1u), lh = MAX2(t->h >> level, 1u);
+      uint32_t xd = MAX2(lw, t->pvrtc_bpp == 2 ? 16u : 8u), yd = MAX2(lh, 8u);
+      uint8_t *full = malloc((size_t)xd * yd * 4);
+      if (!full)
+         return fail("texture: no memory to decode %ux%u PVRTC", lw, lh), false;
+      pvrtc_decompress_level(bytes, full, xd, yd, (uint8_t)t->pvrtc_bpp);
+      pthread_mutex_lock(&t->dev->lock);
+      t->dev->pipe->texture_subdata(t->dev->pipe, t->res, level + t->base, PIPE_MAP_WRITE,
+                                    &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w,
+                                                        .height = (int)h, .depth = 1 },
+                                    full + ((size_t)y * xd + x) * 4, xd * 4, xd * 4 * h);
+      pthread_mutex_unlock(&t->dev->lock);
+      free(full);
+      return true;
+   }
    pthread_mutex_lock(&t->dev->lock);
    t->dev->pipe->texture_subdata(t->dev->pipe, t->res, level + t->base, PIPE_MAP_WRITE,
                                  &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w,
@@ -3643,6 +3926,8 @@ binding_clear_bytes(struct binding *b)
 {
    pipe_resource_reference(&b->bytes, NULL);
    b->bytes_len = 0;
+   pipe_resource_reference(&b->res, NULL);
+   b->res_size = 0;
 }
 
 OP2MTL_API void
@@ -3653,7 +3938,8 @@ op2mtl_set_buffer(op2mtl_device *dev, unsigned stage, unsigned index, op2mtl_buf
    pthread_mutex_lock(&dev->lock);
    struct binding *b = &dev->bind[stage][index];
    binding_clear_bytes(b);
-   b->buf = buf;
+   pipe_resource_reference(&b->res, buf ? buf->res : NULL);
+   b->res_size = buf ? buf->size : 0;
    b->offset = offset;
    pthread_mutex_unlock(&dev->lock);
 }
@@ -3676,7 +3962,6 @@ op2mtl_set_bytes(op2mtl_device *dev, unsigned stage, unsigned index, const void 
    pthread_mutex_lock(&dev->lock);
    struct binding *b = &dev->bind[stage][index];
    binding_clear_bytes(b);
-   b->buf = NULL;
    b->offset = 0;
    /*
     * 2026-12-17: into the context's upload buffers (1 MiB each, a part of one per call), not a buffer of its own per
@@ -3697,6 +3982,7 @@ op2mtl_set_bytes(op2mtl_device *dev, unsigned stage, unsigned index, const void 
       b->bytes_len = len;
    } else {
       pipe_resource_reference(&b->bytes, NULL);
+      say("set_bytes: stream upload of %zu bytes failed", len);
    }
    pthread_mutex_unlock(&dev->lock);
 }
@@ -3729,9 +4015,9 @@ binding_res(struct binding *b, size_t *size)
       *size = b->bytes_len;
       return b->bytes;
    }
-   if (b->buf) {
-      *size = b->buf->size > b->offset ? b->buf->size - b->offset : 0;
-      return b->buf->res;
+   if (b->res) {
+      *size = b->res_size > b->offset ? b->res_size - b->offset : 0;
+      return b->res;
    }
    *size = 0;
    return NULL;
@@ -3840,6 +4126,17 @@ bind_for_draw(op2mtl_device *dev)
       return fail("draw: outside a render pass"), false;
    if (!p)
       return fail("draw: no render pipeline state"), false;
+   /* Device buffer reads on A4xx go through 64-byte-strided block fetches: an unaligned device-buffer offset is
+    * refused (left out of the pass, clear and later passes intact, SystemCheck metal.refused.skip). Checked before
+    * any pipe state of this draw changes so skipping the draw touches nothing. */
+   for (unsigned st = 0; st < RSTAGES; st++) {
+      u_foreach_bit(i, p->ssbo[st]) {
+         struct binding *b = &dev->bind[st][i];
+         if ((b->offset & 63) && (b->res || b->bytes))
+            return fail("draw: %s device buffer %u offset %zu is not 64-byte aligned: draw left out",
+                        st ? "fragment" : "vertex", i, b->offset), false;
+      }
+   }
    /* first, before any state of this draw is bound: the copy is a draw of its own that saves and restores state */
    if (!p->fb_known)
       pipeline_fb_info(dev, p);
@@ -4259,10 +4556,304 @@ widen_16bit_image_stores(nir_shader *s)
    return progress;
 }
 
-/* SIMD-group reductions and scans (2026-12-18): ir3 keeps them as its scan macro, a loop that ends by getone with
- * the running value in a shared register; both are a5xx/a6xx things (has_shared_regfile is gen >= 5). On the A430
- * the loop never ends: SystemCheck's metal.simd hung the GPU for 2 s each run (RBBM_STATUS 0xedc200b3, no SMMU
- * fault, nothing written). Refused at creation instead. A clustered one (quad) is lowered by NIR first. */
+/* SIMD-group reductions, scans and shuffles on the A4xx (2026-12-22, SystemCheck metal.simd and
+ * metal.functions.more): ir3's own lowering uses getone and shared registers (a5xx+), which hang the A430, and
+ * elect is an OPC_ELECT_MACRO around getone. shfl exists on a4xx, but the macro paths around it do not. Lower all
+ * of them here to threadgroup shared memory (LDL/STL), workgroup barriers outside any loop, and a uniform-trip
+ * ALU loop for reductions and scans. Scratch is `scratch_bytes` at `sub_base`, `stride` bytes per thread slot.
+ * Returns false on an op we cannot lower safely so the kernel is refused cleanly instead of hanging the GPU. */
+static bool
+is_subgroup_lowered(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+   case nir_intrinsic_elect:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_quad_broadcast:
+   case nir_intrinsic_quad_swap_horizontal:
+   case nir_intrinsic_quad_swap_vertical:
+   case nir_intrinsic_quad_swap_diagonal:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+sg_op_supported(nir_op op)
+{
+   switch (op) {
+   case nir_op_iadd: case nir_op_fadd: case nir_op_imul: case nir_op_fmul:
+   case nir_op_iand: case nir_op_ior: case nir_op_ixor:
+   case nir_op_imin: case nir_op_imax: case nir_op_umin: case nir_op_umax:
+   case nir_op_fmin: case nir_op_fmax:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+sg_identity(nir_builder *b, nir_op op)
+{
+   switch (op) {
+   case nir_op_fadd:
+      return nir_imm_float(b, 0.0f);
+   case nir_op_iadd: case nir_op_ior: case nir_op_ixor: case nir_op_umax:
+      return nir_imm_int(b, 0);
+   case nir_op_fmul:
+      return nir_imm_float(b, 1.0f);
+   case nir_op_imul:
+      return nir_imm_int(b, 1);
+   case nir_op_iand: case nir_op_umin:
+      return nir_imm_intN_t(b, 0xffffffffu, 32);
+   case nir_op_imin:
+      return nir_imm_intN_t(b, 0x7fffffffu, 32);
+   case nir_op_imax:
+      return nir_imm_intN_t(b, 0x80000000u, 32);
+   case nir_op_fmin:
+      return nir_imm_float(b, 3.402823466e38f);
+   case nir_op_fmax:
+      return nir_imm_float(b, -3.402823466e38f);
+   default:
+      return nir_imm_int(b, 0);
+   }
+}
+
+static nir_def *
+sg_load(nir_builder *b, unsigned sub_base, nir_def *byte_off)
+{
+   return nir_load_shared(b, 1, 32, byte_off, .base = (int)sub_base, .align_mul = 4, .align_offset = 0);
+}
+
+static nir_def *
+sg_slot_off(nir_builder *b, nir_def *slot, unsigned stride, unsigned c)
+{
+   return nir_iadd_imm(b, nir_imul_imm(b, slot, stride), (int)(c * 4));
+}
+
+static void
+sg_barrier(nir_builder *b)
+{
+   nir_barrier(b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQUIRE | NIR_MEMORY_RELEASE, nir_var_mem_shared);
+}
+
+static bool
+lower_subgroup_ops(nir_shader *cs, unsigned sub_base, unsigned lds_cap, unsigned *scratch_out)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(cs);
+   nir_intrinsic_instr **list = NULL;
+   unsigned n = 0, cap = 0, max_comp = 1;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (!is_subgroup_lowered(in->intrinsic))
+            continue;
+         if (in->intrinsic != nir_intrinsic_elect && in->src[0].ssa->bit_size != 32)
+            goto unsupported;
+         if (in->intrinsic != nir_intrinsic_elect) {
+            max_comp = MAX2(max_comp, in->def.num_components);
+            if (in->intrinsic == nir_intrinsic_reduce || in->intrinsic == nir_intrinsic_inclusive_scan ||
+                in->intrinsic == nir_intrinsic_exclusive_scan)
+               if (!sg_op_supported(nir_intrinsic_reduction_op(in)))
+                  goto unsupported;
+         }
+         if (n == cap) {
+            cap = cap ? cap * 2 : 32;
+            void *nl = realloc(list, cap * sizeof(*list));
+            if (!nl)
+               goto unsupported;
+            list = nl;
+         }
+         list[n++] = in;
+      }
+   }
+
+   unsigned stride = ALIGN_POT(max_comp * 4, 16);
+   unsigned bytes = stride * 1024;   /* A4xx max threads per threadgroup is 1024 */
+   if (n && sub_base + bytes > lds_cap) {
+      free(list);
+      return fail("kernel subgroup lowering: needs %u bytes of threadgroup memory at %u, limit %u",
+                  bytes, sub_base, lds_cap), false;
+   }
+
+   nir_builder b = nir_builder_create(impl);
+   for (unsigned k = 0; k < n; k++) {
+      nir_intrinsic_instr *in = list[k];
+      b.cursor = nir_before_instr(&in->instr);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *width = nir_imm_int(&b, 32);
+      nir_def *lane = nir_iand_imm(&b, lid, 31);
+      nir_def *sg_base = nir_isub(&b, lid, lane);
+      unsigned nc = in->def.num_components;
+      nir_def *val = in->src[0].ssa;
+      nir_def *res[NIR_MAX_VEC_COMPONENTS];
+
+      if (in->intrinsic == nir_intrinsic_elect) {
+         nir_def *r = nir_bcsel(&b, nir_ieq_imm(&b, lane, 0),
+                                nir_imm_intN_t(&b, 1, in->def.bit_size),
+                                nir_imm_intN_t(&b, 0, in->def.bit_size));
+         nir_def_replace(&in->def, r);
+         continue;
+      }
+
+      for (unsigned c = 0; c < nc; c++) {
+         nir_def *vc = nc == 1 ? val : nir_channel(&b, val, c);
+         nir_store_shared(&b, vc, sg_slot_off(&b, lid, stride, c), .base = (int)sub_base,
+                          .write_mask = 1, .align_mul = 4, .align_offset = 0);
+      }
+      sg_barrier(&b);
+
+      if (in->intrinsic == nir_intrinsic_reduce ||
+          in->intrinsic == nir_intrinsic_inclusive_scan ||
+          in->intrinsic == nir_intrinsic_exclusive_scan) {
+         nir_op rop = nir_intrinsic_reduction_op(in);
+         bool scan = in->intrinsic != nir_intrinsic_reduce;
+         bool excl = in->intrinsic == nir_intrinsic_exclusive_scan;
+         unsigned csz = scan ? 0 : nir_intrinsic_cluster_size(in);
+         bool full = scan || csz == 0 || csz > 64 || (csz & (csz - 1));
+         nir_def *cnt = full ? width : nir_imm_int(&b, (int)csz);
+         nir_def *base_slot = full ? sg_base : nir_isub(&b, lid, nir_iand(&b, lane, nir_imm_int(&b, (int)csz - 1)));
+
+         bool ftype = rop == nir_op_fadd || rop == nir_op_fmul || rop == nir_op_fmin || rop == nir_op_fmax;
+         for (unsigned c = 0; c < nc; c++) {
+            nir_variable *iv = nir_local_variable_create(impl, glsl_uint_type(), "sg_i");
+            nir_variable *av = nir_local_variable_create(impl, ftype ? glsl_float_type() : glsl_uint_type(), "sg_acc");
+            nir_store_var(&b, iv, nir_imm_int(&b, 0), 0x1);
+            nir_store_var(&b, av, sg_identity(&b, rop), 0x1);
+            nir_loop *lp = nir_push_loop(&b);
+            lp->control = nir_loop_control_dont_unroll;
+            nir_def *i = nir_load_var(&b, iv);
+            nir_push_if(&b, nir_uge(&b, i, cnt));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+            nir_def *v = sg_load(&b, sub_base, sg_slot_off(&b, nir_iadd(&b, base_slot, i), stride, c));
+            nir_def *cur = nir_load_var(&b, av);
+            nir_def *nxt;
+            if (scan) {
+               nir_def *take = excl ? nir_ult(&b, i, lane) : nir_uge(&b, lane, i);
+               nxt = nir_bcsel(&b, take, nir_build_alu2(&b, rop, cur, v), cur);
+            } else {
+               nxt = nir_bcsel(&b, nir_ieq_imm(&b, i, 0), v, nir_build_alu2(&b, rop, cur, v));
+            }
+            nir_store_var(&b, av, nxt, 0x1);
+            nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 0x1);
+            nir_pop_loop(&b, lp);
+            res[c] = nir_load_var(&b, av);
+         }
+      } else {
+         for (unsigned c = 0; c < nc; c++) {
+            nir_def *t_lane = NULL, *keep = NULL;
+            nir_def *own = nc == 1 ? val : nir_channel(&b, val, c);
+            switch (in->intrinsic) {
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_read_invocation:
+               t_lane = nir_iand(&b, nir_u2u32(&b, in->src[1].ssa), nir_iadd_imm(&b, width, -1));
+               break;
+            case nir_intrinsic_read_first_invocation:
+               t_lane = nir_imm_int(&b, 0);
+               break;
+            case nir_intrinsic_shuffle_down: {
+               nir_def *d = nir_u2u32(&b, in->src[1].ssa);
+               nir_def *t = nir_iadd(&b, lane, d);
+               t_lane = nir_iand(&b, t, nir_iadd_imm(&b, width, -1));
+               keep = nir_uge(&b, t, width);
+               break;
+            }
+            case nir_intrinsic_shuffle_up: {
+               nir_def *d = nir_u2u32(&b, in->src[1].ssa);
+               t_lane = nir_iand(&b, nir_isub(&b, lane, d), nir_iadd_imm(&b, width, -1));
+               keep = nir_ult(&b, lane, d);
+               break;
+            }
+            case nir_intrinsic_shuffle_xor: {
+               nir_def *d = nir_u2u32(&b, in->src[1].ssa);
+               nir_def *t = nir_ixor(&b, lane, d);
+               t_lane = nir_iand(&b, t, nir_iadd_imm(&b, width, -1));
+               keep = nir_uge(&b, t, width);
+               break;
+            }
+            case nir_intrinsic_quad_broadcast:
+               t_lane = nir_ior(&b, nir_iand_imm(&b, lane, ~3u), nir_iand_imm(&b, nir_u2u32(&b, in->src[1].ssa), 3));
+               break;
+            case nir_intrinsic_quad_swap_horizontal:
+            case nir_intrinsic_quad_swap_vertical:
+            case nir_intrinsic_quad_swap_diagonal: {
+               unsigned m = in->intrinsic == nir_intrinsic_quad_swap_horizontal ? 1 :
+                            in->intrinsic == nir_intrinsic_quad_swap_vertical ? 2 : 3;
+               t_lane = nir_iand(&b, nir_ixor(&b, lane, nir_imm_int(&b, m)), nir_iadd_imm(&b, width, -1));
+               break;
+            }
+            default:
+               break;
+            }
+            if (!t_lane) {
+               free(list);
+               return fail("kernel subgroup lowering: unhandled shuffle op"), false;
+            }
+            nir_def *v = sg_load(&b, sub_base, sg_slot_off(&b, nir_iadd(&b, sg_base, t_lane), stride, c));
+            res[c] = keep ? nir_bcsel(&b, keep, own, v) : v;
+         }
+      }
+      sg_barrier(&b);
+
+      nir_def *r = nc == 1 ? res[0] : nir_vec(&b, res, nc);
+      nir_def_replace(&in->def, r);
+   }
+   free(list);
+
+   /* ir3 leaves load_subgroup_size as an A4xx driver-param const that is never uploaded (reads 0 on
+    * A430 compute). Use a fixed 32-wide SIMD group derived from lid everywhere before ir3 runs. */
+   unsigned sg_sys = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         bool is_sz = in->intrinsic == nir_intrinsic_load_subgroup_size;
+         bool is_ln = in->intrinsic == nir_intrinsic_load_subgroup_invocation;
+         bool is_id = in->intrinsic == nir_intrinsic_load_subgroup_id;
+         if (!is_sz && !is_ln && !is_id)
+            continue;
+         b.cursor = nir_before_instr(instr);
+         nir_def *lid = nir_load_local_invocation_index(&b);
+         nir_def *r = is_sz ? nir_imm_int(&b, 32) :
+                      is_ln ? nir_iand_imm(&b, lid, 31) : nir_ushr_imm(&b, lid, 5);
+         nir_def_replace(&in->def, r);
+         sg_sys++;
+      }
+   }
+
+   if (n) {
+      cs->info.shared_size = MAX2(cs->info.shared_size, sub_base + bytes);
+      cs->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
+      *scratch_out = bytes;
+   }
+   if (n || sg_sys) {
+      bool progress = false;
+      NIR_PASS(progress, cs, nir_lower_vars_to_ssa);
+      NIR_PASS(_, cs, nir_opt_constant_folding);
+      NIR_PASS(_, cs, nir_copy_prop);
+      NIR_PASS(_, cs, nir_opt_dce);
+   }
+   nir_metadata_preserve(impl, (n || sg_sys) ? nir_metadata_none : nir_metadata_all);
+   return true;
+
+unsupported:
+   free(list);
+   return fail("kernel subgroup lowering: unsupported value type or reduction op");
+}
+
 static const char *
 hanging_subgroup_op(nir_shader *s)
 {
@@ -4272,17 +4863,8 @@ hanging_subgroup_op(nir_shader *s)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            switch (in->intrinsic) {
-            case nir_intrinsic_reduce:
-               if (nir_intrinsic_cluster_size(in) == 0)
-                  return "a SIMD-group reduction";
-               break;
-            case nir_intrinsic_inclusive_scan:
-            case nir_intrinsic_exclusive_scan:
-               return "a SIMD-group scan";
-            default:
-               break;
-            }
+            if (is_subgroup_lowered(in->intrinsic))
+               return "an unlowered SIMD-group operation (getone / shared registers)";
          }
       }
    }
@@ -4389,6 +4971,13 @@ op2mtl_kernel_new(op2mtl_device *dev, const struct op2mtl_function *fn)
    nir_shader *cs = translate(dev, k->mem, fn, MESA_SHADER_COMPUTE, &info);
    if (!cs)
       goto bad;
+   uint64_t local_max = 0;
+   dev->screen->get_compute_param(dev->screen, PIPE_SHADER_IR_NIR, PIPE_COMPUTE_CAP_MAX_LOCAL_SIZE, &local_max);
+   unsigned lds_cap = local_max ? (unsigned)local_max : 32768;
+   unsigned sub_base = ALIGN_POT(MAX2(cs->info.shared_size, info.threadgroup_bytes), 16);
+   unsigned sg_scratch = 0;
+   if (!lower_subgroup_ops(cs, sub_base, lds_cap, &sg_scratch))
+      goto bad;
    const char *hang = hanging_subgroup_op(cs);
    if (hang) {
       fail("kernel %s: %s, which hangs the A430 (ir3 needs getone and shared registers)", k->name, hang);
@@ -4439,8 +5028,7 @@ op2mtl_kernel_new(op2mtl_device *dev, const struct op2mtl_function *fn)
       memcpy(k->inline_sampler, tmp.inline_sampler[0], sizeof k->inline_sampler);
    }
 
-   uint64_t local_max = 0, threads_max = 0;
-   dev->screen->get_compute_param(dev->screen, PIPE_SHADER_IR_NIR, PIPE_COMPUTE_CAP_MAX_LOCAL_SIZE, &local_max);
+   uint64_t threads_max = 0;
    dev->screen->get_compute_param(dev->screen, PIPE_SHADER_IR_NIR, PIPE_COMPUTE_CAP_MAX_THREADS_PER_BLOCK,
                                   &threads_max);
    k->static_bytes = MAX2(cs->info.shared_size, info.threadgroup_bytes);
@@ -4451,7 +5039,7 @@ op2mtl_kernel_new(op2mtl_device *dev, const struct op2mtl_function *fn)
        * A4xx has no per-dispatch shared size to program (fd4_compute.c emits none), so the state says the most and
        * each dispatch checks its own lengths against it (op2mtl_dispatch_tg). */
       k->shared_bytes = MAX2(k->shared_bytes, k->max_shared);
-      k->tg_base = info.threadgroup_arg_base;
+      k->tg_base = sg_scratch ? sub_base + sg_scratch : info.threadgroup_arg_base;
       k->tg_mask = info.threadgroup_arg_mask;
       k->tg_bases_ubo = info.threadgroup_bases_ubo;
       if (k->tg_mask & ~((1u << OP2MTL_MAX_THREADGROUP_ARGS) - 1)) {

@@ -3312,7 +3312,12 @@ deviceNewRenderPipelineState(__unused id self, __unused SEL _cmd, MTLRenderPipel
 		strlcpy(p->f, "depth-only", sizeof p->f);
 		d->fragment.name = p->f;   /* and no library: op2mtl makes an empty fragment function */
 	}
-	if (!fillFunction(&d->vertex, pd.vertexFunction, p->v, sizeof p->v) ||
+	BOOL noVertex = !pd.vertexFunction && pd.fragmentFunction != nil && !depthOnly;
+	if (noVertex) {
+		strlcpy(p->v, "default-vertex", sizeof p->v);
+		d->vertex.name = p->v;   /* and no library: op2mtl makes Metal's default full-screen triangle */
+	}
+	if ((!noVertex && !fillFunction(&d->vertex, pd.vertexFunction, p->v, sizeof p->v)) ||
 	    (!depthOnly && !fillFunction(&d->fragment, pd.fragmentFunction, p->f, sizeof p->f))) {
 		op2_log(@"G pipeline #%u: vertex %@ / fragment %@ not on the GPU", p->serial, pd.vertexFunction.name,
 		        pd.fragmentFunction.name);
@@ -4060,7 +4065,16 @@ encBind(struct op2_encoder *e, unsigned st, id buffer, NSUInteger offset, NSUInt
 	e->off[st][index] = offset;
 	struct op2_buffer *b = buffer ? bufferOf(buffer) : NULL;
 	if (!b) {
-		M.set_buffer(gMtl, st, (unsigned)index, NULL, 0);
+		void *cp = NULL;
+		NSUInteger cl = 0;
+		if (buffer != nil && [buffer respondsToSelector:@selector(contents)])
+			cp = ((void *(*)(id, SEL))objc_msgSend)(buffer, @selector(contents));
+		if (buffer != nil && [buffer respondsToSelector:@selector(length)])
+			cl = ((NSUInteger (*)(id, SEL))objc_msgSend)(buffer, @selector(length));
+		if (cp && offset < cl)
+			M.set_bytes(gMtl, st, (unsigned)index, (const uint8_t *)cp + offset, cl - offset);
+		else
+			M.set_buffer(gMtl, st, (unsigned)index, NULL, 0);
 	} else if (b->gpu) {
 		M.set_buffer(gMtl, st, (unsigned)index, b->gpu, offset);
 	} else if (offset < b->length) {
@@ -6418,9 +6432,21 @@ makeCustomClass(const char *name, const char *baseName, const char *protocolFami
 }
 
 /* ---- OP2MetalDevice Initialization ---- */
+/* On _MTLDevice itself only for Metal's private-SPI check (SystemCheck metal.private): never called there. */
+static id
+accelPortInitStub(__unsafe_unretained id self, __unused SEL _cmd, __unused unsigned int port)
+{
+	return self;
+}
+
 OP2_INIT_METHOD static id
 deviceInit(__attribute__((ns_consumed)) id self, SEL _cmd, unsigned int port)
 {
+	Class baseDev = objc_getClass("_MTLDevice");
+	if (baseDev && !class_getInstanceMethod(baseDev, @selector(initWithAcceleratorPort:))) {
+		BOOL added = class_addMethod(baseDev, @selector(initWithAcceleratorPort:), (IMP)accelPortInitStub, "@@:I");
+		op2_log(@"_MTLDevice initWithAcceleratorPort: added %d (base %s)", added, class_getName(baseDev));
+	}
 	gAcceleratorPort = port;
 	gDeviceInstance = self;
 	(void)_cmd;
@@ -6846,6 +6872,9 @@ registerOP2Metal(void)
 
 	/* Bind essential MTLDevice methods */
 	class_addMethod(device, @selector(initWithAcceleratorPort:), (IMP)deviceInit, "@@:I");
+	Class baseDev = objc_getClass("_MTLDevice");
+	if (baseDev)
+		class_addMethod(baseDev, @selector(initWithAcceleratorPort:), (IMP)accelPortInitStub, "@@:I");
 	class_addMethod(device, sel_registerName("initLimits"), (IMP)deviceInitLimits, "v@:");
 	/* WebKit's GPU process asks for this when a page is done; without it the process crashed (2026-12-15). Nothing is
 	 * cached for the device that could be dropped here. */

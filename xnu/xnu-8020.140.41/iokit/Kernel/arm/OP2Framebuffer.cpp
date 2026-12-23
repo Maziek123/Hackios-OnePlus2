@@ -802,6 +802,7 @@ class AppleCLCD : public IOMobileFramebuffer {
 	OSDeclareDefaultStructors(AppleCLCD);
 
 	IOWorkLoop         *fWorkLoop;
+	IOWorkLoop         *fVsyncLoop;
 	IOTimerEventSource *fVsync;
 	uint64_t            fVsyncCount;
 
@@ -1075,36 +1076,58 @@ op2_apc0_set_vlevel(uint32_t v)
  * if the PMIC does not confirm, the clock stays down. Called with op2_cpu_lock held. 1: at the level asked for.
  */
 static IOLock *op2_cpu_lock;
-static int op2_cpu_fast_now;          /* 1 once the boost ran: 1536 MHz at the TURBO voltage */
-static int op2_cpu_thermal;           /* op2_snapshot.c's thermal throttle is on */
+static int op2_cpu_fast_now;          /* 1 once the boost ran: TURBO voltage applied */
+static int op2_mux_fast_now = 1;      /* current A53 mux: 1 = 1536 MHz HF PLL0, 0 = 768 MHz LF PLL0/2 */
+static int op2_cpu_thermal;           /* hard 70 C slow state (768 MHz at LK voltage) */
 static int op2_cpu_gov_on;            /* the idle governor runs (boot-arg op2gov=0: off, the old always-fast) */
+static volatile int op2_curve_on = 1;     /* Android-style curve above 55 C (boot-arg op2tcurve=0 for old binary cliff) */
+static volatile int op2_curve_duty = 16;  /* sixteenths of each 64 ms window at 1536 MHz (16 = full fast, 0 = hard slow) */
+static volatile int op2_curve_hot = 0;    /* 1 while in the sustained >=hot 768 MHz + LK voltage state */
 
 static bool
 op2_cpu_apply(int fast)
 {
-	if (op2_boost_glb == NULL || fast == op2_cpu_fast_now) {
+	if (op2_boost_glb == NULL || (fast == op2_cpu_fast_now && (!fast || op2_mux_fast_now))) {
 		return op2_boost_glb != NULL || !fast;
 	}
 	if (!fast) {
 		op2_boost_glb[0x54 / 4] = op2_boost_mux_slow;
 		__asm__ volatile("dsb sy; isb" ::: "memory");
 		IODelay(10);
+		op2_mux_fast_now = 0;
 		if (op2_vlevel_slow && !op2_apc0_set_vlevel(op2_vlevel_slow)) {
 			IOLog("OP2 THERM: APC0 did not confirm vlevel 0x%x\n", op2_vlevel_slow);
 		}
 		op2_cpu_fast_now = 0;
 		return true;
 	}
-	if (!op2_apc0_set_vlevel(op2_vlevel_fast)) {
-		IOLog("OP2 THERM: APC0 did not confirm TURBO vlevel 0x%x: staying at 768 MHz\n", op2_vlevel_fast);
-		return false;
+	if (!op2_cpu_fast_now) {
+		if (!op2_apc0_set_vlevel(op2_vlevel_fast)) {
+			IOLog("OP2 THERM: APC0 did not confirm TURBO vlevel 0x%x: staying at 768 MHz\n", op2_vlevel_fast);
+			return false;
+		}
+		IODelay(300);   /* slew up, as the boost does */
 	}
-	IODelay(300);   /* slew up, as the boost does */
 	op2_boost_glb[0x54 / 4] = op2_boost_mux_fast;
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 	IODelay(10);
+	op2_mux_fast_now = 1;
 	op2_cpu_fast_now = 1;
 	return true;
+}
+
+/* Curve intermediate levels: switch ONLY the clock mux at the fixed TURBO voltage (no PMIC churn, so no TSENS
+ * voltage-offset feedback and no 10 ms interrupt-off op2_measure_cpu_mhz). Lower clock at TURBO V is always safe.
+ * Called with op2_cpu_lock held. */
+static void
+op2_curve_mux_set(int fast)
+{
+	if (op2_boost_glb == NULL || fast == op2_mux_fast_now) {
+		return;
+	}
+	op2_boost_glb[0x54 / 4] = fast ? op2_boost_mux_fast : op2_boost_mux_slow;
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	op2_mux_fast_now = fast;
 }
 
 /*
@@ -1177,25 +1200,56 @@ op2_gov_thread(__unused void *param, __unused wait_result_t wr)
 	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
 	nanoseconds_to_absolutetime(20 * NSEC_PER_SEC, &s20);
 	s60 = minute;
-	uint64_t winStart = mach_absolute_time(), fastTicks = 0, ticks = 0, lastFire = 0, seenPresent = 0;
+	uint64_t winStart = mach_absolute_time(), epoch = winStart, lastNow = winStart, fastAbs = 0, lastFire = 0, seenPresent = 0;
+	nanoseconds_to_absolutetime(64 * NSEC_PER_MSEC, &tick);   /* reuse tick: 64 ms curve window */
+	uint64_t cycle = tick;
 	uint32_t switches = 0, touchesAtPresent = op2_ui_touches;
-	IOLog("OP2 GOV: on: 768 MHz after 2 s without touches or frames, 1536 MHz at the next one; frozen-UI watchdog %s\n",
-	    freeze ? "on" : "off");
+	int prevMuxFast = 1;
+	IOLog("OP2 GOV: on: curve %s (55 C full 1536 down to 69 C, 70 C 768 MHz LK V), idle 768 MHz after 2 s; freeze watchdog %s\n",
+	    op2_curve_on ? "on" : "off", freeze ? "on" : "off");
+	int sleep_ms = 50;
 	for (;;) {
-		IOSleep(50);
+		IOSleep(sleep_ms);
 		uint64_t now = mach_absolute_time();
+		fastAbs += prevMuxFast ? (now - lastNow) : 0;
+		lastNow = now;
+		uint64_t lp0 = op2_fb_last_present_abs, act0 = op2_ui_activity_abs, idleAbs;
+		nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &idleAbs);
+		uint64_t lastAct = act0 > lp0 ? act0 : lp0;
+		bool uiActive = !op2_cpu_thermal && (op2_fb_ui_frames < OP2_UI_UP || now - lastAct < idleAbs);
+		int duty = op2_curve_duty;
+		bool modulating = op2_curve_on && !op2_curve_hot && duty > 0 && duty < 16 && uiActive;
 		IOLockLock(op2_cpu_lock);
-		int was = op2_cpu_fast_now;
-		(void)op2_cpu_apply(op2_gov_want_fast(now));
-		switches += (op2_cpu_fast_now != was);
-		fastTicks += op2_cpu_fast_now;
+		int wasMux = op2_mux_fast_now;
+		if (!op2_curve_on || op2_curve_hot || duty == 0) {
+			(void)op2_cpu_apply(0);
+			sleep_ms = 50;
+		} else if (!uiActive) {
+			(void)op2_cpu_apply(0);   /* idle >2 s: full slow 768 MHz at LK voltage to keep leakage cool */
+			sleep_ms = 25;
+		} else if (duty == 16) {
+			(void)op2_cpu_apply(1);
+			sleep_ms = 50;
+		} else {
+			if (!op2_cpu_fast_now) {
+				(void)op2_cpu_apply(1);   /* voltage back to TURBO first (curve left the 70 C low-voltage state) */
+			}
+			if (op2_cpu_fast_now) {
+				uint64_t pos = (now - epoch) % cycle;
+				uint32_t slot = (uint32_t)(pos * 16 / cycle);
+				op2_curve_mux_set(slot < (uint32_t)duty ? 1 : 0);
+			}
+			sleep_ms = 4;
+		}
+		switches += (op2_mux_fast_now != wasMux);
+		prevMuxFast = op2_mux_fast_now;
 		IOLockUnlock(op2_cpu_lock);
-		ticks++;
 		if (now - winStart >= minute) {
-			IOLog("OP2 GOV: last minute at 1536 MHz %llu%%, %u switches%s\n", fastTicks * 100 / (ticks ? ticks : 1),
-			    switches, op2_cpu_thermal ? " (thermal limit on now)" : "");
+			IOLog("OP2 GOV: last minute at fast clock %llu%% (%u mux switches), curve duty now %d/16%s\n",
+			    fastAbs * 100 / (now - winStart), switches, op2_curve_duty,
+			    op2_curve_hot ? " (70 C 768 MHz state)" : "");
 			winStart = now;
-			fastTicks = ticks = 0;
+			fastAbs = 0;
 			switches = 0;
 		}
 		if (!freeze) {
@@ -1224,7 +1278,10 @@ op2_gov_start(void)
 {
 	int on = 1;
 	PE_parse_boot_argn("op2gov", &on, sizeof(on));
-	if (!on || op2_cpu_lock == NULL) {
+	uint32_t tcurve = 1;
+	PE_parse_boot_argn("op2tcurve", &tcurve, sizeof(tcurve));
+	op2_curve_on = tcurve != 0;
+	if ((!on && !op2_curve_on) || op2_cpu_lock == NULL) {
 		IOLog("OP2 GOV: off (op2gov=0): 1536 MHz unless too hot, as before\n");
 		return;
 	}
@@ -2266,8 +2323,16 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(fWorkLoop);
 		return false;
 	}
+	fVsyncLoop = NULL;
+	uint32_t vsyncloop = 1;
+	PE_parse_boot_argn("op2vsyncloop", &vsyncloop, sizeof(vsyncloop));
+	if (vsyncloop != 0) {
+		fVsyncLoop = IOWorkLoop::workLoop();
+	}
+	IOWorkLoop *vsLoop = fVsyncLoop != NULL ? fVsyncLoop : fWorkLoop;
+	IOLog("OP2 FB: vsync timer workloop %s\n", fVsyncLoop != NULL ? "dedicated (op2vsyncloop=1)" : "shared fWorkLoop");
 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
-	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+	if (fVsync == NULL || vsLoop->addEventSource(fVsync) != kIOReturnSuccess) {
 		IOLog("OP2 FB: no vsync timer\n");
 		return false;
 	}
@@ -2497,15 +2562,37 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	uint64_t fired = mach_absolute_time();
 	uint64_t now = (op2_tick_due != 0 && op2_tick_due <= fired) ? op2_tick_due : fired;
 	uint64_t count = ++fb->fVsyncCount;
+	static int telock_arg = -1;
+	if (telock_arg < 0) {
+		int v = 1;
+		PE_parse_boot_argn("op2tevsync", &v, sizeof(v));
+		telock_arg = v != 0;
+	}
+	const uint64_t te_period = 1932ULL * 165ULL;   /* 318780 ticks = 16.604 ms, the panel's real TE period */
+	bool telock = telock_arg && op2_fb_te_on && op2_fb_pp0 != NULL;
+	uint64_t te_last = 0;
+	if (telock) {
+		uint32_t line = op2_fb_pp0[0x14 / 4] & 0xffff;
+		if (line >= 1920 && line < 1920 + 1932) {
+			te_last = fired - (uint64_t)(line - 1920) * 165ULL;   /* true last hardware TE from line counter */
+		} else {
+			telock = false;
+		}
+	}
+	uint64_t caNow = telock ? te_last : now;
+	static uint64_t sTeExpected;
 	{
 		/* log only: the ticks' real spacing, once a minute */
 		static uint64_t sFirst, sLateSum, sLateMax;
+		uint64_t sExpected = sTeExpected;
 		static uint32_t sN;
 		if (sN == 0) {
 			sFirst = fired;
 			sLateSum = sLateMax = 0;
+			sExpected = 0;
 		}
-		uint64_t late = fired - now;
+		uint64_t refDue = (telock && sExpected != 0) ? sExpected : (op2_tick_due != 0 ? op2_tick_due : fired);
+		uint64_t late = fired > refDue ? fired - refDue : 0;
 		sLateSum += late;
 		if (late > sLateMax) {
 			sLateMax = late;
@@ -2514,7 +2601,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			uint32_t n = sN - 1;
 			IOLog("OP2 FB TICK: %u ticks, %llu us apart on average, late %llu us on average, %llu us at most (%s)\n", n,
 			    (fired - sFirst) * 10 / 192 / n, sLateSum * 10 / 192 / sN, sLateMax * 10 / 192,
-			    op2_tick60_on() ? "fixed clock" : "op2tick60=0");
+			    telock ? "te-locked" : (op2_tick60_on() ? "fixed clock" : "op2tick60=0"));
 			sN = 0;
 		}
 	}
@@ -2524,10 +2611,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	 * it began and cancelled a swap on every tick (~3000 SwapBegin+SwapCancel a minute, backboardd ~60 % CPU).
 	 * Interval = the vsync period in mach ticks (19.2 MHz).
 	 */
-	uint64_t interval = ((uint64_t)op2_fb_vsync_us * 192) / 10;
+	uint64_t interval = telock ? te_period : ((uint64_t)op2_fb_vsync_us * 192) / 10;
 	uint64_t values[6] = {
 		(uint32_t)count, (uint32_t)(count >> 32),
-		(uint32_t)now, (uint32_t)(now >> 32),
+		(uint32_t)caNow, (uint32_t)(caNow >> 32),
 		(uint32_t)interval, (uint32_t)(interval >> 32),
 	};
 
@@ -2583,7 +2670,20 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	}
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
 	IOLockUnlock(fb->fLock);
-	if (op2_tick60_on()) {
+	if (telock) {
+		uint64_t nextTe = te_last + te_period;
+		uint64_t wake = nextTe + 19200ULL;   /* ~1 ms after the next hardware TE: next_vsync stays ~15 ms ahead of CA */
+		uint64_t at = mach_absolute_time();
+		if (wake <= at + 1920ULL) {
+			nextTe += te_period;
+			wake += te_period;
+		}
+		op2_tick_due = nextTe;   /* for FB TICK log reference only */
+		sTeExpected = nextTe;
+		AbsoluteTime due;
+		due = wake;
+		sender->wakeAtTime(due);
+	} else if (op2_tick60_on()) {
 		uint64_t at = mach_absolute_time();
 		op2_tick_due = now + interval;
 		if (op2_tick_due <= at) {   /* held up for a whole period or more: the next one still to come, same phase */
@@ -2596,7 +2696,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		sender->setTimeoutUS(op2_fb_vsync_us);
 	}
 	if (flush) {
-		fb->presentPending();   /* safety net; SwapEnd normally presents at once */
+		if (fb->fVsyncLoop != NULL) {
+			if (fb->fPresentNow != NULL) {
+				fb->fPresentNow->setTimeoutUS(1);
+			}
+		} else {
+			fb->presentPending();   /* safety net; SwapEnd normally presents at once */
+		}
 	}
 }
 
@@ -2683,7 +2789,9 @@ op2_fb_nosleep_arm(void)
 #define OP2_FB_MIN_KICK_TICKS op2_fb_kick_ticks
 
 static uint64_t op2_fb_perf_n, op2_fb_perf_sum_us, op2_fb_perf_max_us;
-static uint64_t op2_fb_civac_us_sum;   /* the cache clean of the source surface, summed like op2_fb_perf_sum_us */
+static uint64_t op2_fb_civac_us_sum;
+uint64_t op2_perf_gw_ticks, op2_perf_kick_ticks;   /* the cache clean of the source surface, summed like op2_fb_perf_sum_us */
+uint64_t op2_perf_head_ticks, op2_perf_mid_ticks;
 static uint64_t op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_timeouts, op2_fb_swapwait_waits;
 static bool op2_fb_hwscale_active = false;  /* VIG scaler currently programmed (must be cleared for copy path) */
 static uint64_t op2_fb_hwscale_count = 0;
@@ -2817,11 +2925,13 @@ AppleCLCD::presentPending(void)
 		absolutetime_to_nanoseconds(nowp - sWinStart, &ns);
 		uint64_t fps10 = (sWinN > 1 && ns > 0) ? (uint64_t)(sWinN - 1) * 10000000000ULL / ns : 0;
 		IOLog("OP2 FB PERF: presents=%llu avg=%lluus (clean %lluus) max=%lluus fps=%llu.%llu (%u frames in %llu ms of drawing) "
-		    "deferred=%llu early=%llu swapwait waits=%llu timeouts=%llu dbl=%d\n",
+		    "deferred=%llu early=%llu swapwait waits=%llu timeouts=%llu dbl=%d gw=%lluus kick=%lluus head=%lluus mid=%lluus\n",
 		    op2_fb_perf_n, op2_fb_perf_sum_us / 120, op2_fb_civac_us_sum / 120, op2_fb_perf_max_us, fps10 / 10, fps10 % 10,
 		    sWinN, ns / 1000000ULL,
-		    op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_waits, op2_fb_swapwait_timeouts,
-		    (int)fDoubleBuffer);
+		    		    op2_fb_perf_deferred, op2_fb_perf_early, op2_fb_swapwait_waits, op2_fb_swapwait_timeouts,
+		    (int)fDoubleBuffer, op2_perf_gw_ticks * 10 / 192 / 120, op2_perf_kick_ticks * 10 / 192 / 120,
+		    op2_perf_head_ticks * 10 / 192 / 120, op2_perf_mid_ticks * 10 / 192 / 120);
+		op2_perf_gw_ticks = op2_perf_kick_ticks = op2_perf_head_ticks = op2_perf_mid_ticks = 0;
 		if (op2_fb_damage_on() && op2_fb_dmg_frames != 0) {
 			/* software path: how much of each frame was really written (segments of 1/4 row) */
 			IOLog("OP2 FB DMG: %llu frames: wrote %llu of %llu segments (%llu%%), %llu frames unchanged, %llu whole, "
@@ -3959,6 +4069,7 @@ op2_fb_try_hwscale(AppleCLCD *fb, OP2Surface *s, uint64_t direct_phys, uint64_t 
 void
 AppleCLCD::present(const uint8_t *rec)
 {
+	uint64_t pEntryT = mach_absolute_time();
 	uint64_t pc = ++op2_fb_present_count;
 	memcpy(op2_fb_last_rec, rec, sizeof(op2_fb_last_rec));
 	op2_fb_last_pc = pc;
@@ -4258,7 +4369,11 @@ AppleCLCD::present(const uint8_t *rec)
 		 * 2026-12-13: not before the GPU has finished drawing it (op2_gpu_wait_surface, OP2GPU.cpp; boot-arg
 		 * op2fb_gpuwait=0 off): without the CPU copy the panel read half-drawn frames, a black band moving down.
 		 */
+		uint64_t gwT0 = mach_absolute_time();
+		{ extern uint64_t op2_perf_head_ticks; op2_perf_head_ticks += gwT0 - pEntryT; }
 		op2_gpu_wait_surface(direct_phys + s->offset, 40);
+		{ extern uint64_t op2_perf_gw_ticks; op2_perf_gw_ticks += mach_absolute_time() - gwT0; }
+		pEntryT = mach_absolute_time();
 		/* tearing diagnostic: the same page presented again (redrawn in place), and how soon after its kick */
 		op2_fb_td_presents++;
 		if (direct_phys == op2_fb_direct_cur) {
@@ -4447,6 +4562,7 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 	}
 
+	{ extern uint64_t op2_perf_mid_ticks; op2_perf_mid_ticks += mach_absolute_time() - pEntryT; }
 	if ((pc % 240) == 0)
 		op2_fb_thumb(s, pc);
 
@@ -4459,7 +4575,9 @@ AppleCLCD::present(const uint8_t *rec)
 
 	/* Kick command-mode panel to send newly swapped frame to display GRAM */
 	if (!fEarlyCopy) {
+		uint64_t kT0 = mach_absolute_time();
 		op2_fb_kick_panel(fMdpCtl);
+		{ extern uint64_t op2_perf_kick_ticks; op2_perf_kick_ticks += mach_absolute_time() - kT0; }
 	}
 }
 
@@ -4980,9 +5098,18 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 			}
 		}
 		if (ahead >= 0 && ahead < 16 && (int32_t)(w - fFB->fCompletedSwapID) > 0) {
-			/* 2026-12-04: answering busy here (with a one-frame-late release) froze the welcome screen: reverted */
+			/* Timed release (scan_end, Dec 13) bounds the busy window without needing another present, unlike Dec 4. */
+			static int swapbusy_arg = -1;
+			if (swapbusy_arg < 0) {
+				int v = 1;
+				PE_parse_boot_argn("op2swapbusy", &v, sizeof(v));
+				swapbusy_arg = v != 0;
+			}
 			if (poll) {
 				op2_fb_swapwait_busy++;
+				if (swapbusy_arg) {
+					ret = kIOReturnBusy;
+				}
 			} else {
 				uint64_t deadline = 0;
 				clock_interval_to_deadline(50, kMillisecondScale, &deadline);
@@ -4998,6 +5125,9 @@ IOMobileFramebufferUserClient::op2ExternalMethod(uint32_t selector, IOExternalMe
 						}
 						if (mach_absolute_time() >= deadline) {
 							op2_fb_swapwait_timeouts++;
+							if (swapbusy_arg) {
+								ret = kIOReturnTimeout;
+							}
 							break;
 						}
 					}
@@ -5141,6 +5271,13 @@ op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
 		op2_usb_start();
 	}
 	int crit_count = 0, peak = -1000;
+	uint32_t tcurve = 1;
+	PE_parse_boot_argn("op2tcurve", &tcurve, sizeof(tcurve));
+	op2_curve_on = tcurve != 0;
+	int hist[5] = { 0 }, nh = 0, hi = 0, hot_hits = 0, cool_hits = 0;
+	uint64_t hot_since = 0, last_duty_at = 0, oneSec, threeSec;
+	nanoseconds_to_absolutetime(1 * NSEC_PER_SEC, &oneSec);
+	nanoseconds_to_absolutetime(3 * NSEC_PER_SEC, &threeSec);
 	for (uint32_t tick = 0;; tick++) {
 		int t[16], mx = -1000, valid = 0;
 		for (int i = 0; i < 16; i++) {
@@ -5156,11 +5293,11 @@ op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
 		if (mx > peak) {
 			peak = mx;
 		}
-		if (tick == 0 || (tick % 150) == 0) {   /* all sixteen at start and every 5 min */
+		if (tick == 0 || (tick % 1500) == 0) {   /* all sixteen at start and every 5 min (200 ms ticks) */
 			IOLog("OP2 THERM: %d valid; C: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", valid, t[0], t[1],
 			    t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
 		}
-		if ((tick % 150) == 15) {   /* 30 s after the start, then every 5 min */
+		if ((tick % 1500) == 150) {   /* 30 s after the start, then every 5 min */
 			/* every switching supply, reads only (2026-12-16, heat: the whole chip is warm, not just the cores): PM8994 S1 to
 			 * S12 (slave 1) and PMI8994 S1 to S3 (slave 3), as volt/mode/enable. Compare with TWRP's in HANDOVER. */
 			char ln[220];
@@ -5174,9 +5311,9 @@ op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
 			}
 			IOLog("OP2 RAILS:%s\n", ln);
 		}
-		if ((tick % 30) == 0) {   /* once a minute */
-			IOLog("OP2 THERM: max %d C (peak %d), %s, cpu ~%u MHz at last measure\n", mx, peak,
-			    op2_temp_throttled ? "THROTTLED to 768 MHz" : "not throttled", op2_cpu_mhz_now);
+		if ((tick % 300) == 0) {   /* once a minute (200 ms ticks) */
+			IOLog("OP2 THERM: max %d C (peak %d), curve duty %d/16%s\n", mx, peak,
+			    op2_curve_duty, op2_curve_hot ? ", 70 C cap 768 MHz LK V" : "");
 			/* the small cores' supply, PM8994 S8 (slave 1, 0x2900), reads only: 80 mV + 5 mV a step; 0x45/0x46 are
 			 * the mode and the enable (2026-12-16, heat) */
 			uint8_t vs[7] = { 0 };
@@ -5188,24 +5325,97 @@ op2_thermal_thread(__unused void *param, __unused wait_result_t wr)
 			}
 		}
 		if (valid > 0 && mx > -40 && mx < 150) {   /* plausible readings only drive decisions */
-			if (!op2_temp_throttled && mx >= (int)hot) {
+			if (op2_curve_on) {
+				hist[hi] = mx;
+				hi = (hi + 1) % 5;
+				if (nh < 5) {
+					nh++;
+				}
+				int sum = 0;
+				for (int j = 0; j < nh; j++) {
+					sum += hist[j];
+				}
+				int tavg10 = sum * 10 / nh;   /* 5-sample (1 s) moving average, tenths of C */
+				uint64_t nowAbs = mach_absolute_time();
+				if (!op2_curve_hot) {
+					if ((tavg10 >= (int)hot * 10 && mx >= (int)hot - 1) || mx >= (int)hot + 3) {
+						hot_hits++;
+					} else {
+						hot_hits = 0;
+					}
+					if (hot_hits >= 3) {
+						op2_curve_hot = 1;
+						op2_curve_duty = 0;
+						op2_temp_throttled = 1;
+						hot_since = nowAbs;
+						hot_hits = 0;
+						cool_hits = 0;
+						last_duty_at = nowAbs;
+						if (op2_cpu_lock != NULL) {
+							IOLockLock(op2_cpu_lock);
+							op2_cpu_thermal = 1;
+							(void)op2_cpu_apply(0);
+							IOLockUnlock(op2_cpu_lock);
+						}
+						IOLog("OP2 THERM CURVE: avg %d.%d C (max %d) reached %u C cap: 768 MHz + LK V\n",
+						    tavg10 / 10, tavg10 % 10, mx, hot);
+					} else if (nh == 5 && nowAbs - last_duty_at >= oneSec) {
+						/* every 1 s at most, <=2/16 per step; 1 C above 55 C = -1/16 (~48 MHz avg) */
+						int want = tavg10 <= 550 ? 16 : (tavg10 >= 695 ? 1 : 16 - (tavg10 - 550) / 10);
+						int cur = op2_curve_duty;
+						if (want != cur) {
+							int step = want - cur;
+							if (step > 2) step = 2;
+							if (step < -2) step = -2;
+							int nd = cur + step;
+							op2_curve_duty = nd;
+							last_duty_at = nowAbs;
+							op2_temp_throttled = nd < 16;
+							IOLog("OP2 THERM CURVE: avg %d.%d C -> %d/16 fast (~%u MHz avg, TURBO V)\n",
+							    tavg10 / 10, tavg10 % 10, nd, 768u + 768u * (uint32_t)nd / 16u);
+						} else {
+							last_duty_at = nowAbs;
+						}
+					}
+				} else {
+					if (tavg10 <= ((int)hot - 9) * 10) {
+						cool_hits++;
+					} else {
+						cool_hits = 0;
+					}
+					if (cool_hits >= 5 && nowAbs - hot_since >= threeSec) {
+						op2_curve_hot = 0;
+						op2_curve_duty = 8;   /* resume at half curve, not full 1536, after TURBO V restores */
+						op2_temp_throttled = 1;
+						cool_hits = 0;
+						last_duty_at = nowAbs;
+						if (op2_cpu_lock != NULL) {
+							IOLockLock(op2_cpu_lock);
+							op2_cpu_thermal = 0;
+							IOLockUnlock(op2_cpu_lock);
+						}
+						IOLog("OP2 THERM CURVE: avg %d.%d C cooled clear of voltage offset: exit 768 MHz cap -> 8/16\n",
+						    tavg10 / 10, tavg10 % 10);
+					}
+				}
+			} else if (!op2_temp_throttled && mx >= (int)hot) {
 				op2_temp_throttled = 1;
 				int mhz = op2_cpu_set_throttle(1);
 				IOLog("OP2 THERM: %d C >= %u: CPU throttled to ~%d MHz\n", mx, hot, mhz);
-			} else if (op2_temp_throttled && mx <= (int)hot - 10) {   /* 60 C with the default */
+			} else if (!op2_curve_on && op2_temp_throttled && mx <= (int)hot - 2) {
 				op2_temp_throttled = 0;
 				int mhz = op2_cpu_set_throttle(0);
 				IOLog("OP2 THERM: %d C: CPU back to ~%d MHz\n", mx, mhz);
 			}
 			crit_count = mx >= (int)crit ? crit_count + 1 : 0;
-			if (crit_count >= 2) {
-				IOLog("OP2 THERM: %d C >= %u twice: syncing and resetting to recovery\n", mx, crit);
+			if (crit_count >= 20) {   /* 20 x 200 ms = 4 s, same cutoff delay as 2 x 2 s before */
+				IOLog("OP2 THERM: %d C >= %u twenty times: syncing and resetting to recovery\n", mx, crit);
 				op2_fs_sync();
 				IOSleep(2000);
 				panic("OP2: thermal cutoff at %d C\n", mx);
 			}
 		}
-		IOSleep(2000);
+		IOSleep(200);
 	}
 }
 

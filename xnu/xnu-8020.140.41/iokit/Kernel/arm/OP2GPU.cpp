@@ -291,7 +291,17 @@ op2_gpu_wait_note(int kind, uint32_t fence, uint64_t t0, uint64_t size)
 static uint64_t
 op2_gpu_hold_until(uint64_t now, uint64_t end, uint64_t first)
 {
-	uint64_t until = end + OP2_GPU_HOLD_MARGIN, last = first + OP2_GPU_HOLD_MAX;
+	static uint64_t margin_ticks = ~0ULL;
+	if (margin_ticks == ~0ULL) {
+		int us = 2700;   /* xf_start + 12.2 + 2.7 = 14.9 ms, just past scan_end's 14.69 ms; 0.3 ms glitched at the bottom */
+		PE_parse_boot_argn("op2holdmargin", &us, sizeof(us));
+		if (us < 0) {
+			us = 0;
+		}
+		margin_ticks = (uint64_t)us * 192 / 10;
+		op2_gpu_log("OP2 GPU HOLD: margin after transfer end %d us (%llu ticks)\n", us, margin_ticks);
+	}
+	uint64_t until = end + margin_ticks, last = first + OP2_GPU_HOLD_MAX;
 	if (end == 0 || until <= now || now >= last) {
 		return 0;
 	}

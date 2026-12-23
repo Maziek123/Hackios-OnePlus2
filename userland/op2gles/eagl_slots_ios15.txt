@@ -1,0 +1,410 @@
+# iOS 15.6 OpenGLES macro-context slots, exact disassembly of trampolines
+0x0030 * glAlphaFunc
+0x0050 * glBindTexture
+0x0060 * glBlendFunc
+0x0078 * glClear
+0x0088 * glClearColor
+0x00a0 * glClearStencil
+0x0150 * glColor4f
+0x0180 * glColor4ub
+0x01b0 * glColorMask
+0x01c0 * glColorPointer
+0x01d8 * glCopyTexImage2D
+0x01e8 * glCopyTexSubImage2D
+0x01f0 * glCullFace
+0x0200 * glDeleteTextures
+0x0208 * glDepthFunc
+0x0210 * glDepthMask
+0x0220 * glDisable
+0x0228 * glDisableClientState
+0x0230 * glDrawArrays
+0x0240 * glDrawElements
+0x0268 * glEnable
+0x0270 * glEnableClientState
+0x02f0 * glFinish
+0x02f8 * glFlush
+0x0300 * glFogf
+0x0308 * glFogfv
+0x0320 * glFrontFace
+0x0338 * glGenTextures
+0x0340 * glGetBooleanv
+0x0358 * glGetError
+0x0360 * glGetFloatv
+0x0368 * glGetIntegerv
+0x0370 * glGetLightfv
+0x0398 * glGetMaterialfv
+0x03c0 * glGetPointerv
+0x03d0 * glGetString
+0x03d8 * glGetTexEnvfv
+0x03e0 * glGetTexEnviv
+0x0400 * glGetTexImage
+0x0408 * glGetTexLevelParameterfv
+0x0410 * glGetTexLevelParameteriv
+0x0418 * glGetTexParameterfv
+0x0420 * glGetTexParameteriv
+0x0428 * glHint
+0x04a0 * glIsEnabled
+0x04b0 * glIsTexture
+0x04b8 * glLightModelf
+0x04c0 * glLightModelfv
+0x04d8 * glLightf
+0x04e0 * glLightfv
+0x0500 * glLineWidth
+0x0510 * glLoadIdentity
+0x0520 * glLoadMatrixf
+0x0530 * glLogicOp
+0x0578 * glMaterialf
+0x0580 * glMaterialfv
+0x0598 * glMatrixMode
+0x05a8 * glMultMatrixf
+0x05d8 * glNormal3f
+0x0608 * glNormalPointer
+0x0640 * glPixelStorei
+0x0660 * glPointSize
+0x0670 * glPolygonOffset
+0x0690 * glPopMatrix
+0x06b8 * glPushMatrix
+0x0788 * glReadBuffer
+0x0790 * glReadPixels
+0x07e8 * glRotatef
+0x07f8 * glScalef
+0x0800 * glScissor
+0x0810 * glShadeModel
+0x0818 * glStencilFunc
+0x0820 * glStencilMask
+0x0828 * glStencilOp
+0x0930 * glTexCoordPointer
+0x0938 * glTexEnvf
+0x0940 * glTexEnvfv
+0x0948 * glTexEnvi
+0x0950 * glTexEnviv
+0x0990 * glTexImage2D
+0x0998 * glTexParameterf
+0x09a0 * glTexParameterfv
+0x09a8 * glTexParameteri
+0x09b0 * glTexParameteriv
+0x09c0 * glTexSubImage2D
+0x09d0 * glTranslatef
+0x0a98 * glVertexPointer
+0x0aa0 * glViewport
+0x0aa8 * glBlendFuncSeparate glBlendFuncSeparateOES
+0x0ab0 * glBlendColor
+0x0ab8 * glBlendEquation glBlendEquationOES
+0x0ad0 * glClientActiveTexture
+0x0ad8 * glActiveTexture
+0x0bb0 * glMultiTexCoord4f
+0x0c00 * glCompressedTexImage3D
+0x0c08 * glCompressedTexImage2D
+0x0c18 * glCompressedTexSubImage3D
+0x0c20 * glCompressedTexSubImage2D
+0x0cd0 * glDrawRangeElements
+0x0dd8 * glTexImage3D
+0x0de0 * glTexSubImage3D
+0x0de8 * glCopyTexSubImage3D
+0x0df0 * glGetUniformIndices
+0x0df8 * glGetActiveUniformsiv
+0x0e08 * glGetUniformBlockIndex
+0x0e10 * glGetActiveUniformBlockiv
+0x0e18 * glGetActiveUniformBlockName
+0x0e20 * glUniformBlockBinding
+0x0e78 * glBlendEquationSeparate glBlendEquationSeparateOES
+0x0e80 * glSampleCoverage
+0x0ea0 * glGenFencesAPPLE
+0x0ea8 * glDeleteFencesAPPLE
+0x0eb0 * glSetFenceAPPLE
+0x0eb8 * glIsFenceAPPLE
+0x0ec0 * glTestFenceAPPLE
+0x0ec8 * glFinishFenceAPPLE
+0x0ed0 * glTestObjectAPPLE
+0x0ed8 * glFinishObjectAPPLE
+0x0f08 * glVertexAttrib1f
+0x0f20 * glVertexAttrib2f
+0x0f38 * glVertexAttrib3f
+0x0f50 * glVertexAttrib4f
+0x0f70 * glVertexAttrib1fv
+0x0f88 * glVertexAttrib2fv
+0x0fa0 * glVertexAttrib3fv
+0x0fe0 * glVertexAttrib4fv
+0x1020 * glVertexAttribPointer
+0x1028 * glEnableVertexAttribArray
+0x1030 * glDisableVertexAttribArray
+0x1040 * glGetVertexAttribfv
+0x1048 * glGetVertexAttribiv
+0x1050 * glGetVertexAttribPointerv
+0x1108 * glPointParameterf
+0x1110 * glPointParameterfv
+0x1278 * glStencilOpSeparate
+0x12a0 * glDeleteProgram glDeleteShader
+0x12b0 * glDetachShader
+0x12b8 * glCreateShader
+0x12c0 * glShaderSource
+0x12c8 * glCompileShader
+0x12d0 * glCreateProgram
+0x12d8 * glAttachShader
+0x12e0 * glLinkProgram
+0x12e8 * glUseProgram
+0x12f0 * glValidateProgram
+0x12f8 * glUniform1f
+0x1300 * glUniform2f
+0x1308 * glUniform3f
+0x1310 * glUniform4f
+0x1318 * glUniform1i
+0x1320 * glUniform2i
+0x1328 * glUniform3i
+0x1330 * glUniform4i
+0x1338 * glUniform1fv
+0x1340 * glUniform2fv
+0x1348 * glUniform3fv
+0x1350 * glUniform4fv
+0x1358 * glUniform1iv
+0x1360 * glUniform2iv
+0x1368 * glUniform3iv
+0x1370 * glUniform4iv
+0x1378 * glUniformMatrix2fv
+0x1380 * glUniformMatrix3fv
+0x1388 * glUniformMatrix4fv
+0x13b0 * glGetUniformLocation
+0x13b8 * glGetActiveUniform
+0x13c0 * glGetUniformfv
+0x13c8 * glGetUniformiv
+0x13d0 * glGetShaderSource
+0x13d8 * glBindAttribLocation
+0x13e0 * glGetActiveAttrib
+0x13e8 * glGetAttribLocation
+0x13f8 * glGenQueries glGenQueriesEXT
+0x1400 * glDeleteQueries glDeleteQueriesEXT
+0x1408 * glIsQuery glIsQueryEXT
+0x1410 * glBeginQuery glBeginQueryEXT
+0x1418 * glEndQuery glEndQueryEXT
+0x1420 * glGetQueryiv glGetQueryivEXT
+0x1428 * glGetQueryObjectivEXT
+0x1430 * glGetQueryObjectuiv glGetQueryObjectuivEXT
+0x1438 * glBindBuffer
+0x1440 * glDeleteBuffers
+0x1448 * glGenBuffers
+0x1450 * glIsBuffer
+0x1458 * glBufferData
+0x1460 * glBufferSubData
+0x1470 * glMapBufferOES
+0x1478 * glUnmapBuffer glUnmapBufferOES
+0x1480 * glGetBufferParameteriv
+0x1488 * glGetBufferPointerv glGetBufferPointervOES
+0x1498 * glDrawBuffers
+0x14a0 * glIsShader
+0x14a8 * glIsProgram
+0x14b0 * glGetShaderiv
+0x14b8 * glGetProgramiv
+0x14c0 * glGetShaderInfoLog
+0x14c8 * glGetProgramInfoLog
+0x14d0 * glStencilFuncSeparate
+0x14d8 * glStencilMaskSeparate
+0x14f0 * glIsRenderbuffer glIsRenderbufferOES
+0x14f8 * glBindRenderbuffer glBindRenderbufferOES
+0x1500 * glDeleteRenderbuffers glDeleteRenderbuffersOES
+0x1508 * glGenRenderbuffers glGenRenderbuffersOES
+0x1510 * glRenderbufferStorage glRenderbufferStorageOES
+0x1518 * glGetRenderbufferParameteriv glGetRenderbufferParameterivOES
+0x1520 * glIsFramebuffer glIsFramebufferOES
+0x1528 * glBindFramebuffer glBindFramebufferOES
+0x1530 * glDeleteFramebuffers glDeleteFramebuffersOES
+0x1538 * glGenFramebuffers glGenFramebuffersOES
+0x1540 * glCheckFramebufferStatus glCheckFramebufferStatusOES
+0x1550 * glFramebufferTexture2D glFramebufferTexture2DOES
+0x1560 * glFramebufferRenderbuffer glFramebufferRenderbufferOES
+0x1568 * glGetFramebufferAttachmentParameteriv glGetFramebufferAttachmentParameterivOES
+0x1570 * glGenerateMipmap glGenerateMipmapOES
+0x15b0 * glProgramParameteri glProgramParameteriEXT
+0x15c0 * glFramebufferTextureLayer
+0x15d0 * glBindBufferRange
+0x15e0 * glBindBufferBase
+0x15e8 * glBeginTransformFeedback
+0x15f0 * glEndTransformFeedback
+0x15f8 * glTransformFeedbackVaryings
+0x1600 * glGetTransformFeedbackVarying
+0x1608 * glGetIntegeri_v
+0x1678 * glVertexAttribI4i
+0x1698 * glVertexAttribI4ui
+0x16b8 * glVertexAttribI4iv
+0x16d8 * glVertexAttribI4uiv
+0x1700 * glVertexAttribIPointer
+0x1708 * glGetVertexAttribIiv
+0x1710 * glGetVertexAttribIuiv
+0x1718 * glUniform1ui
+0x1720 * glUniform2ui
+0x1728 * glUniform3ui
+0x1730 * glUniform4ui
+0x1738 * glUniform1uiv
+0x1740 * glUniform2uiv
+0x1748 * glUniform3uiv
+0x1750 * glUniform4uiv
+0x1758 * glGetUniformuiv
+0x1768 * glGetFragDataLocation
+0x1790 * glUniformMatrix2x3fv
+0x1798 * glUniformMatrix3x2fv
+0x17a0 * glUniformMatrix2x4fv
+0x17a8 * glUniformMatrix4x2fv
+0x17b0 * glUniformMatrix3x4fv
+0x17b8 * glUniformMatrix4x3fv
+0x17c0 * glBlitFramebuffer
+0x17c8 * glRenderbufferStorageMultisample glRenderbufferStorageMultisampleAPPLE
+0x17e0 * glGetAttachedShaders
+0x17f0 * glVertexAttribDivisor glVertexAttribDivisorEXT
+0x17f8 * glDrawArraysInstanced glDrawArraysInstancedEXT
+0x1800 * glDrawElementsInstanced glDrawElementsInstancedEXT
+0x1828 * glBindVertexArray glBindVertexArrayOES
+0x1830 * glDeleteVertexArrays glDeleteVertexArraysOES
+0x1838 * glGenVertexArrays glGenVertexArraysOES
+0x1840 * glIsVertexArray glIsVertexArrayOES
+0x1848 * glPointSizePointerOES
+0x1858 * glClearBufferiv
+0x1860 * glClearBufferuiv
+0x1868 * glClearBufferfv
+0x1870 * glClearBufferfi
+0x1878 * glGetStringi
+0x1880 * glFenceSync glFenceSyncAPPLE
+0x1888 * glIsSync glIsSyncAPPLE
+0x1890 * glDeleteSync glDeleteSyncAPPLE
+0x1898 * glClientWaitSync glClientWaitSyncAPPLE
+0x18a0 * glWaitSync glWaitSyncAPPLE
+0x18a8 * glGetInteger64v glGetInteger64vAPPLE
+0x18b0 * glGetSynciv glGetSyncivAPPLE
+0x18e0 * glCopyBufferSubData
+0x1900 * glMapBufferRange glMapBufferRangeEXT
+0x1908 * glFlushMappedBufferRange glFlushMappedBufferRangeEXT
+0x1918 * glGetInteger64i_v
+0x1920 * glGetBufferParameteri64v
+0x1928 * glGenSamplers
+0x1930 * glDeleteSamplers
+0x1938 * glIsSampler
+0x1940 * glBindSampler
+0x1948 * glSamplerParameteri
+0x1950 * glSamplerParameteriv
+0x1958 * glSamplerParameterf
+0x1960 * glSamplerParameterfv
+0x1978 * glGetSamplerParameteriv
+0x1980 * glGetSamplerParameterfv
+0x1998 * glLabelObjectEXT
+0x19a0 * glGetObjectLabelEXT
+0x19a8 * glInsertEventMarkerEXT
+0x19b0 * glPushGroupMarkerEXT
+0x19b8 * glPopGroupMarkerEXT
+0x19c0 * glUseProgramStagesEXT
+0x19c8 * glActiveShaderProgramEXT
+0x19d0 * glCreateShaderProgramvEXT
+0x19d8 * glBindProgramPipelineEXT
+0x19e0 * glDeleteProgramPipelinesEXT
+0x19e8 * glGenProgramPipelinesEXT
+0x19f0 * glIsProgramPipelineEXT
+0x19f8 * glGetProgramPipelineivEXT
+0x1a00 * glValidateProgramPipelineEXT
+0x1a08 * glGetProgramPipelineInfoLogEXT
+0x1a10 * glProgramUniform1iEXT
+0x1a18 * glProgramUniform2iEXT
+0x1a20 * glProgramUniform3iEXT
+0x1a28 * glProgramUniform4iEXT
+0x1a30 * glProgramUniform1fEXT
+0x1a38 * glProgramUniform2fEXT
+0x1a40 * glProgramUniform3fEXT
+0x1a48 * glProgramUniform4fEXT
+0x1a50 * glProgramUniform1ivEXT
+0x1a58 * glProgramUniform2ivEXT
+0x1a60 * glProgramUniform3ivEXT
+0x1a68 * glProgramUniform4ivEXT
+0x1a70 * glProgramUniform1fvEXT
+0x1a78 * glProgramUniform2fvEXT
+0x1a80 * glProgramUniform3fvEXT
+0x1a88 * glProgramUniform4fvEXT
+0x1a90 * glProgramUniformMatrix2fvEXT
+0x1a98 * glProgramUniformMatrix3fvEXT
+0x1aa0 * glProgramUniformMatrix4fvEXT
+0x1aa8 * glProgramUniform1uiEXT
+0x1ab0 * glProgramUniform2uiEXT
+0x1ab8 * glProgramUniform3uiEXT
+0x1ac0 * glProgramUniform4uiEXT
+0x1ac8 * glProgramUniform1uivEXT
+0x1ad0 * glProgramUniform2uivEXT
+0x1ad8 * glProgramUniform3uivEXT
+0x1ae0 * glProgramUniform4uivEXT
+0x1ae8 * glProgramUniformMatrix2x3fvEXT
+0x1af0 * glProgramUniformMatrix3x2fvEXT
+0x1af8 * glProgramUniformMatrix2x4fvEXT
+0x1b00 * glProgramUniformMatrix4x2fvEXT
+0x1b08 * glProgramUniformMatrix3x4fvEXT
+0x1b10 * glProgramUniformMatrix4x3fvEXT
+0x1b78 * glReleaseShaderCompiler
+0x1b80 * glShaderBinary
+0x1b88 * glGetShaderPrecisionFormat
+0x1b90 * glDepthRangef
+0x1b98 * glClearDepthf
+0x1be0 * glGetProgramBinary
+0x1be8 * glProgramBinary
+0x1c68 * glBindTransformFeedback
+0x1c70 * glGenTransformFeedbacks
+0x1c78 * glDeleteTransformFeedbacks
+0x1c80 * glPauseTransformFeedback
+0x1c88 * glResumeTransformFeedback
+0x1c90 * glIsTransformFeedback
+0x1e68 * glAlphaFuncx
+0x1e70 * glClearColorx
+0x1e78 * glClearDepthx
+0x1e80 * glClipPlanef
+0x1e88 * glClipPlanex
+0x1e90 * glColor4x
+0x1e98 * glDepthRangex
+0x1ea0 * glFogx
+0x1ea8 * glFogxv
+0x1eb0 * glFrustumf
+0x1eb8 * glFrustumx
+0x1ec0 * glGetClipPlanef
+0x1ec8 * glGetClipPlanex
+0x1ed0 * glGetFixedv
+0x1ed8 * glGetLightxv
+0x1ee0 * glGetMaterialxv
+0x1ee8 * glGetTexEnvxv
+0x1ef0 * glGetTexParameterxv
+0x1ef8 * glLightModelx
+0x1f00 * glLightModelxv
+0x1f08 * glLightx
+0x1f10 * glLightxv
+0x1f18 * glLineWidthx
+0x1f20 * glLoadMatrixx
+0x1f28 * glMaterialx
+0x1f30 * glMaterialxv
+0x1f38 * glMultMatrixx
+0x1f40 * glNormal3x
+0x1f48 * glOrthof
+0x1f50 * glOrthox
+0x1f58 * glPointSizex
+0x1f60 * glPolygonOffsetx
+0x1f68 * glRotatex
+0x1f70 * glScalex
+0x1f78 * glTexEnvx
+0x1f80 * glTexEnvxv
+0x1f88 * glTexParameterx
+0x1f90 * glTexParameterxv
+0x1f98 * glTranslatex
+0x1fa0 * glMultiTexCoord4x
+0x1fa8 * glSampleCoveragex
+0x1fb0 * glPointParameterx
+0x1fb8 * glPointParameterxv
+0x1fc0 * glCurrentPaletteMatrixOES
+0x1fc8 * glLoadPaletteFromModelViewMatrixOES
+0x1fd0 * glMatrixIndexPointerOES
+0x1fd8 * glWeightPointerOES
+0x1fe0 * glDrawTexsOES
+0x1fe8 * glDrawTexiOES
+0x1ff0 * glDrawTexxOES
+0x1ff8 * glDrawTexsvOES
+0x2000 * glDrawTexivOES
+0x2008 * glDrawTexxvOES
+0x2010 * glDrawTexfOES
+0x2018 * glDrawTexfvOES
+0x2020 * glInvalidateFramebuffer glDiscardFramebufferEXT
+0x2028 * glFramebufferParameteriAPPLE
+0x2030 * glGetFramebufferParameteriAPPLE
+0x2038 * glResolveMultisampleFramebufferAPPLE
+0x2040 * glCopyTextureLevelsAPPLE
+0x2048 * glInvalidateSubFramebuffer
+0x2050 * glGetInternalformativ
+0x2060 * glTexStorage2D glTexStorage2DEXT
+0x2068 * glTexStorage3D
