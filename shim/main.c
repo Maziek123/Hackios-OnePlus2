@@ -126,6 +126,46 @@ static void watchdog_arm(uint32_t seconds)
 	ramoops_puts("s at 0xf9017000)\n");
 }
 
+static void drop_ps_hold(void)
+{
+	__asm__ volatile("dmb sy" ::: "memory");
+	*(volatile uint32_t *)0xfc4ab000UL = 0;
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
+/* PM8994 over SPMI, the way LK's pmic_arb_write_cmd / pm8994_reset_configure do it (channel 0 at 0xfc4cf800) */
+static void pmic_write(uint32_t addr, uint32_t slave, uint8_t val)
+{
+	volatile uint32_t *spmi = (volatile uint32_t *)0xfc4cf800UL;
+	spmi[0x10 / 4] = val;					/* WDATA0 */
+	spmi[0] = (addr << 4) | (slave << 20);			/* opcode 0 (extended write, byte count 0 = 1 byte) */
+	for (int i = 0; i < 20000; i++) {
+		uint32_t st = spmi[2];				/* STATUS */
+		if (st & 1)
+			return;
+	}
+}
+
+static void delay_us(uint32_t us)
+{
+	uint64_t start = get_cntvct();
+	while (get_cntvct() - start < (uint64_t)us * 192ULL)
+		;
+}
+
+/* reset_type: 1 = warm reset, 4 = shutdown (dev/pmic/pm8x41/pm8x41.c pm8994_reset_configure) */
+static void pm8994_reset_configure(uint8_t reset_type)
+{
+	for (uint32_t s = 0; s <= 2; s += 2)
+		pmic_write(0x85b, s, 0);			/* PON_PS_HOLD_RESET_CTL2 */
+	delay_us(300);
+	for (uint32_t s = 0; s <= 2; s += 2)
+		pmic_write(0x85a, s, reset_type);		/* PON_PS_HOLD_RESET_CTL */
+	for (uint32_t s = 0; s <= 2; s += 2)
+		pmic_write(0x85b, s, 0x80);			/* S2_RESET_EN */
+}
+
 static void reset_to_recovery(void)
 {
 	if (is_qemu) {
@@ -137,9 +177,43 @@ static void reset_to_recovery(void)
 	*(volatile uint32_t *)0xfe87f65cUL = 0x77665502;
 
 	ramoops_puts("[SHIM] Deasserting PS_HOLD (0xfc4ab000) for PMIC reset...\n");
-	*(volatile uint32_t *)0xfc4ab000UL = 0;
-	for (;;)
-		__asm__ volatile("wfe");
+	drop_ps_hold();
+}
+
+/* Menu's Recovery list (lk2nd's items): never returns. Values from target/msm8994/init.c and dload_util.c. */
+static void menu_action_reboot(int action)
+{
+	if (is_qemu) {
+		ramoops_puts("\n[SHIM] QEMU menu action, execution halted.\n");
+		for (;;) __asm__ volatile("wfi");
+	}
+	if (action == MENU_RECOVERY)
+		reset_to_recovery();
+	if (action == MENU_FASTBOOT) {
+		ramoops_puts("\n[SHIM] Restarting into FASTBOOT (0x77665500, warm reset)\n");
+		*(volatile uint32_t *)0xfe87f65cUL = 0x77665500U;
+		pm8994_reset_configure(1);
+		drop_ps_hold();
+	}
+	if (action == MENU_EDL) {
+		ramoops_puts("\n[SHIM] Restarting into EDL (emergency download, 0xF0000002 + IMEM cookie)\n");
+		volatile uint32_t *cookie = (volatile uint32_t *)0xfe87ffe0UL;
+		cookie[0] = 0x322A4F99U;
+		cookie[1] = 0xC67E4350U;
+		cookie[2] = 0x77777777U;
+		*(volatile uint32_t *)0xfe87f65cUL = 0xF0000002U;
+		pm8994_reset_configure(1);
+		drop_ps_hold();
+	}
+	if (action == MENU_REBOOT) {
+		ramoops_puts("\n[SHIM] Restarting the phone (restart_reason 0)\n");
+		*(volatile uint32_t *)0xfe87f65cUL = 0;
+		drop_ps_hold();
+	}
+	/* MENU_SHUTDOWN */
+	ramoops_puts("\n[SHIM] Powering off (PON_PSHOLD_SHUTDOWN)\n");
+	pm8994_reset_configure(4);
+	drop_ps_hold();
 }
 
 void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
@@ -200,8 +274,9 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 			/* The boot menu (menu.c): op2menu=N waits N seconds, op2menu=0 skips it; 10 when not given */
 			static char line[MENU_LINE];
 			const char *base = (const char *)(rd_start + 0x48);
-			if (menu_boot(base, line, is_qemu ? 0 : line_num(base, "op2menu", 10)) == MENU_RECOVERY)
-				reset_to_recovery();
+			int menu_rc = menu_boot(base, line, is_qemu ? 0 : line_num(base, "op2menu", 10));
+			if (menu_rc != MENU_START)
+				menu_action_reboot(menu_rc);
 			/* never without the way out of a hang, whatever was chosen */
 			if (line_num(line, "op2_deadline", 0) < 30 && !is_qemu)
 				line_set(line, MENU_LINE, "op2_deadline", "480");

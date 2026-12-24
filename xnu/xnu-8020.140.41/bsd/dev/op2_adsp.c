@@ -207,6 +207,37 @@ adsp_smp2p(bool say)
 	return v;
 }
 
+static bool cx_lowered;
+static int cx_low_corner = -1;
+static uint32_t cx_last_poll;
+
+/* After ADSP flag 4 ("votes-done": its power votes are no longer needed), drop the VDD_CX corner vote from
+ * CX_CORNER to op2cxlow (default OP2_RPM_CORNER_SVS_HIGH = 4; 0 keeps CX_CORNER). */
+void
+op2_adsp_cx_poll(void)
+{
+	if (cx_lowered) return;
+	if (cx_low_corner < 0) {
+		int v = OP2_RPM_CORNER_SVS_HIGH;
+		PE_parse_boot_argn("op2cxlow", &v, sizeof(v));
+		if (v < 0 || v > 7) v = OP2_RPM_CORNER_SVS_HIGH;
+		cx_low_corner = v;
+	}
+	if (cx_low_corner == 0) { cx_lowered = true; return; }
+	uint32_t ms = now_ms();
+	if (cx_last_poll != 0 && ms - cx_last_poll < 500) return;
+	cx_last_poll = ms;
+	uint32_t flags = adsp_smp2p(false);
+	if (!(flags & 4) || (flags & 1)) return;             /* not votes-done yet, or ADSP fatal error */
+	if (op2_rpm_set_corner(OP2_RPM_RSC_SMPA, 1, (uint32_t)cx_low_corner)) {
+		cx_lowered = true;
+		printf("OP2 ADSP: +%u ms VDD_CX corner vote lowered %u -> %d after votes-done (flags 0x%x)\n",
+		    now_ms() - t0_ms, CX_CORNER, cx_low_corner, flags & 0x7fffffff);
+	} else {
+		printf("OP2 ADSP: VDD_CX corner vote %d failed, will retry\n", cx_low_corner);
+	}
+}
+
 /* ---- firmware ---- */
 
 static uint64_t fw_first, fw_count;
@@ -335,8 +366,8 @@ adsp_boot(void)
 	printf("OP2 ADSP: +%u ms TrustZone start: %d, %u (resumed %u)\n", now_ms() - t0_ms, rc, ret, res);
 	ok = rc == 0 && ret == 0;
 unvote:
-	/* The crypto clock was only for the check. The power vote stays: what the bootloader had set is not known, and less
-	 * than that could disturb the display or the GPU. To lower later. */
+	/* The crypto clock was only for the check. VDD_CX stays at CX_CORNER only until votes-done (flag 4), which
+	 * op2_adsp_cx_poll() then lowers; if the ADSP never comes up cleanly the vote stays. */
 	v = 0;
 	if (ce && !op2_rpm_request(OP2_RPM_SET_ACTIVE, RPM_TYPE_CE, 0, &k, &v, 1)) {
 		printf("OP2 ADSP: crypto clock vote not removed\n");
@@ -376,6 +407,7 @@ op2_adsp_thread(void *param, __unused wait_result_t wr)
 	for (int i = 0; i < 1000 && !apr; i++) {        /* 10 s at most */
 		n = adsp_channels(&seen, &apr);
 		flags = adsp_smp2p(false);
+		op2_adsp_cx_poll();
 		if (flags != last) {
 			printf("OP2 ADSP: +%u ms flags 0x%x%s%s%s\n", now_ms() - t0_ms, flags & 0x7fffffff, flags & 2 ? " ready" : "",
 			    flags & 4 ? " votes-done" : "", flags & 1 ? " FATAL" : "");

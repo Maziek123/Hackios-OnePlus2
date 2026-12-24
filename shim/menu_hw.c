@@ -149,7 +149,10 @@ int menu_boot(const char *base, char *out, unsigned wait_s)
 		n = put_num(note, n, sizeof(note), more[i]);
 	}
 	line_set(out, MENU_LINE, "op2menu", note);
-	ramoops_puts(r == MENU_RECOVERY ? "[MENU] recovery chosen" : "[MENU] start");
+	const char *what = r == MENU_START ? "[MENU] start" : r == MENU_RECOVERY ? "[MENU] recovery chosen" :
+	    r == MENU_FASTBOOT ? "[MENU] fastboot chosen" : r == MENU_EDL ? "[MENU] EDL chosen" :
+	    r == MENU_REBOOT ? "[MENU] reboot chosen" : "[MENU] power off chosen";
+	ramoops_puts(what);
 	ramoops_puts(" after 0x");
 	ramoops_hex(hw_ms() - t, 6);
 	ramoops_puts(" ms\n");

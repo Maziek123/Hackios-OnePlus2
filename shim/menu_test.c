@@ -84,8 +84,16 @@ int main(int c, char **v)
 	/* nothing pressed: the image's own line, after 10 s */
 	now_ms = 1000; assert(run(B, "", 10) == MENU_START && !strcmp(out, B)); assert(now_ms >= 11000 && now_ms < 11300);
 	assert(run(B, "o", 10) == MENU_START && !strcmp(out, B));
-	/* up from the first row: recovery */
-	assert(run(B, "uo", 10) == MENU_RECOVERY);
+	/* up from the first row: Recovery opens its list, then TWRP is the first item */
+	assert(run(B, "uoo", 10) == MENU_RECOVERY);
+	/* the LK2ND items: fastboot, EDL, reboot, power off; Back returns to row 4 on the main page */
+	assert(run(B, "uodo", 10) == MENU_FASTBOOT);
+	assert(run(B, "uoddo", 10) == MENU_EDL);
+	assert(run(B, "uodddo", 10) == MENU_REBOOT);
+	assert(run(B, "uoddddo", 10) == MENU_SHUTDOWN);
+	assert(run(B, "uouooo", 10) == MENU_RECOVERY);
+	/* letting the menu time out inside the list still starts iOS with the usual line */
+	assert(run(B, "uod.", 10) == MENU_START && !strcmp(out, B));
 	/* options: cores 3 -> 4, Wi-Fi off, back, start */
 	assert(run(B, "ddoododddddoo", 10) == MENU_START);
 	assert(!strcmp(out, "-v debug=0x8 serial=3 cpus=4 keepsyms=1 op2_deadline=480 rd=emmcroot0 metal=3 op2nudge=0 gpu_wc=6 op2remote=1 op2caport=1 wifi=0 op2save=123456"));
@@ -108,20 +116,20 @@ int main(int c, char **v)
 	keep = 1; wipe();
 	assert(sizeof(struct op2_saved) == 512);
 	run(B, "", 10); assert(writes == 0 && res.saved == 0 && !strcmp(out, B));			/* untouched: nothing is ever written */
-	run(B, "uo", 10); assert(writes == 0);
+	run(B, "uoo", 10); assert(writes == 0);
 	run(B, "ddododddddoo", 10); assert(writes == 1 && res.saved == 1 && has(out, "wifi=0") && has(out, "op2save=123456"));
 	assert(saved_valid(&card) && !strcmp(card.words, "wifi=0") && card.tries == 1);
 	ios_up(); assert(saved_valid(&card) && card.tries == 0);
 	run(B, "", 10); assert(has(out, "wifi=0") && !res.original && card.tries == 1);			/* the next start, nothing pressed */
 	run(B, "", 10); assert(!strcmp(out, B) && res.original && card.tries == 1 && !strcmp(card.words, "wifi=0"));	/* it hung: original, record kept */
 	run(B, "", 10); assert(!strcmp(out, B));
-	run(B, "uo", 10); assert(has(out, "wifi=0") && card.tries == 2);				/* chosen by hand: tried again */
+	run(B, "uoo", 10); assert(has(out, "wifi=0") && card.tries == 2);				/* chosen by hand: tried again */
 	ios_up(); run(B, "", 10); assert(has(out, "wifi=0")); ios_up();
 	writes = 0; run(B, "do", 10); assert(!strcmp(out, B) && writes == 0 && !strcmp(card.words, "wifi=0"));	/* original once */
 	run(B, "ddododddddoo", 10); assert(!strcmp(out, B) && writes == 1 && !card.words[0] && saved_valid(&card));	/* switched back: empty record */
 	run(B, "", 10); assert(writes == 1);								/* and no write after that */
-	run(B, "ddoodo" "dddddo" "uo", 10); assert(card.tries == 0 && !strcmp(card.words, "cpus=4 wifi=0"));
-	wipe(); run(B, "ddoo" "uo" "uo", 10); assert(run(B, "uo", 10) == MENU_RECOVERY);		/* recovery keeps changes, not a start */
+	run(B, "ddoodo" "dddddo" "uoo", 10); assert(card.tries == 0 && !strcmp(card.words, "cpus=4 wifi=0"));
+	wipe(); run(B, "ddoo" "uo" "uoo", 10); assert(run(B, "uoo", 10) == MENU_RECOVERY);		/* recovery keeps changes, not a start */
 	assert(!strcmp(card.words, "cpus=4") && card.tries == 0);
 	/* the failure notice goes away when the settings are changed */
 	wipe(); saved_fill(&card, "cpus=4", 1); run(B, "do" "do" "dddddo" "o", 10); assert(!res.original && has(out, "wifi=0") && has(out, "cpus=4") && card.tries == 1);
@@ -155,7 +163,7 @@ int main(int c, char **v)
 	keep = 0;
 	wipe();
 	if (c > 1) { shot(v[1], 1, B, ""); shot(v[1], 2, B, "d."); shot(v[1], 3, B, "ddo."); shot(v[1], 4, B, "ddodo.");
-		wipe(); shot(v[1], 5, B, "uo...");
+		wipe(); shot(v[1], 5, B, "uo."); shot(v[1], 7, B, "uod.");
 		wipe(); saved_fill(&card, "wifi=0", 1); shot(v[1], 6, B, "."); }
 	puts("menu_test OK");
 	return 0;

@@ -10,7 +10,7 @@
 #define MENU_LINE	608	/* xnu-8020's BOOT_LINE_LENGTH */
 
 enum { KEY_NONE, KEY_UP, KEY_DOWN, KEY_OK };
-enum { MENU_START, MENU_RECOVERY };
+enum { MENU_START, MENU_RECOVERY, MENU_FASTBOOT, MENU_EDL, MENU_REBOOT, MENU_SHUTDOWN };
 
 struct menu_io {
 	volatile uint32_t *fb;			/* 0xAARRGGBB */

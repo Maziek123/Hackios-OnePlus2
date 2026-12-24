@@ -323,13 +323,24 @@ static void logo(int top)
 	}
 }
 
-/* ---- the two pages ---- */
+/* ---- the pages ---- */
 
+enum { PAGE_MAIN, PAGE_OPTIONS, PAGE_RECOVERY_LIST };
 enum { ROW_START, ROW_ORIGINAL, ROW_OPTIONS, ROW_RECOVERY, MAIN_ROWS };
 
-static int row_y(int options_page, int i)
+/* after LK2ND's boot menu (Reboot, Recovery, Bootloader, EDL, Shutdown), with Back to our own menu */
+static const struct { const char *name, *note; int result; } recovery_items[] = {
+	{ "Recovery (TWRP)", "Restarts into the TWRP recovery", MENU_RECOVERY },
+	{ "Fastboot", "Bootloader mode, for fastboot commands", MENU_FASTBOOT },
+	{ "EDL (9008)", "Qualcomm emergency download mode", MENU_EDL },
+	{ "Reboot", "Restarts the phone", MENU_REBOOT },
+	{ "Power off", "Turns the phone off", MENU_SHUTDOWN },
+};
+#define RECOVERY_N ((int)(sizeof(recovery_items) / sizeof(recovery_items[0])))
+
+static int row_y(int page, int i)
 {
-	return options_page ? 400 + i * 176 : 590 + i * 220;
+	return page != PAGE_MAIN ? 400 + i * 176 : 590 + i * 220;
 }
 
 static void summary(const char *line, char *t, int max)
@@ -346,21 +357,27 @@ static void summary(const char *line, char *t, int max)
 	put(t, n, max, same(v, "All apps") ? "for all apps" : same(v, "System") ? "for the system" : "off");
 }
 
-static void draw_row(int options_page, int i, int on, const char *line)
+static void draw_row(int page, int i, int on, const char *line)
 {
-	int y = row_y(options_page, i), h = options_page ? 156 : 196;
+	int y = row_y(page, i), h = page != PAGE_MAIN ? 156 : 196;
 	uint32_t bg = on ? GREEN : CARD, fg = on ? INK : WHITE, fg2 = on ? INK2 : GREY;
 	char t[64], v[24];
 	const char *name, *note;
 
 	v[0] = 0;
-	if (options_page && i == OPTIONS) {
+	if (page == PAGE_OPTIONS && i == OPTIONS) {
 		name = "Back";
 		note = "Keeps these settings from now on";
-	} else if (options_page) {
+	} else if (page == PAGE_OPTIONS) {
 		name = options[i].name;
 		note = options[i].note;
 		option_text(&options[i], line, v, sizeof(v));
+	} else if (page == PAGE_RECOVERY_LIST && i == RECOVERY_N) {
+		name = "Back";
+		note = "Returns to the boot menu";
+	} else if (page == PAGE_RECOVERY_LIST) {
+		name = recovery_items[i].name;
+		note = recovery_items[i].note;
 	} else if (i == ROW_START) {
 		name = "Start iOS";
 		summary(line, t, sizeof(t));
@@ -373,7 +390,7 @@ static void draw_row(int options_page, int i, int on, const char *line)
 		note = "Cores, Wi-Fi, graphics, time limit";
 	} else {
 		name = "Recovery";
-		note = "Restarts into TWRP";
+		note = "TWRP, fastboot, EDL and more";
 	}
 	card(CARD_X, y, CARD_W, h, bg, BG);
 	text(&menu_row, CARD_X + 44, y + h / 2 - 8, name, fg, bg);
@@ -396,20 +413,28 @@ static void draw_footer(unsigned left, unsigned of)
 	text_mid(&menu_sub, 1826, "Volume: move     Power: choose", GREY);
 }
 
-static void draw_page(int options_page, int sel, const char *line, int failed)
+static int page_rows(int page)
+{
+	return page == PAGE_OPTIONS ? OPTIONS + 1 : page == PAGE_RECOVERY_LIST ? RECOVERY_N + 1 : MAIN_ROWS;
+}
+
+static void draw_page(int page, int sel, const char *line, int failed)
 {
 	fill(0, 0, MENU_W, MENU_H, BG);
-	if (options_page) {
+	if (page == PAGE_OPTIONS) {
 		text_mid(&menu_big, 260, "Options", WHITE);
 		text_mid(&menu_sub, 326, "Saved on the phone when iOS starts", GREY);
+	} else if (page == PAGE_RECOVERY_LIST) {
+		text_mid(&menu_big, 260, "Recovery and restart", WHITE);
+		text_mid(&menu_sub, 326, "TWRP, fastboot, EDL, reboot or power off", GREY);
 	} else {
 		logo(140);
 		text_mid(&menu_big, 490, "iOS on OnePlus 2", WHITE);
 		if (failed)
 			text_mid(&menu_sub, 552, "The last start did not reach the home screen", WHITE);
 	}
-	for (int i = 0; i < (options_page ? OPTIONS + 1 : MAIN_ROWS); i++)
-		draw_row(options_page, i, i == sel, line);
+	for (int i = 0; i < page_rows(page); i++)
+		draw_row(page, i, i == sel, line);
 }
 
 /* ---- */
@@ -452,27 +477,36 @@ int menu_run(const struct menu_io *with, const char *base, char *out, unsigned w
 		last = io->ms();
 		of = IDLE_S;
 		shown = ~0u;			/* footer and picture again */
-		int rows = page ? OPTIONS + 1 : MAIN_ROWS, was = sel;
+		int rows = page_rows(page), was = sel;
 		if (k == KEY_UP || k == KEY_DOWN) {
 			sel = (sel + (k == KEY_DOWN ? 1 : rows - 1)) % rows;
 			draw_row(page, was, 0, out);
 			draw_row(page, sel, 1, out);
-		} else if (page && sel < OPTIONS) {
+		} else if (page == PAGE_OPTIONS && sel < OPTIONS) {
 			option_next(&options[sel], out);
 			failed = 0;		/* other settings than the ones that failed */
 			draw_row(page, sel, 1, out);
-		} else if (page) {
-			page = 0;
+		} else if (page == PAGE_RECOVERY_LIST && sel < RECOVERY_N) {
+			result = recovery_items[sel].result;
+			break;
+		} else if (page == PAGE_RECOVERY_LIST) {
+			page = PAGE_MAIN;
+			sel = ROW_RECOVERY;
+			draw_page(page, sel, out, failed);
+		} else if (page == PAGE_OPTIONS) {
+			page = PAGE_MAIN;
 			sel = failed ? ROW_ORIGINAL : ROW_START;
 			draw_page(page, sel, out, failed);
 		} else if (sel == ROW_OPTIONS) {
-			page = 1;
+			page = PAGE_OPTIONS;
+			sel = 0;
+			draw_page(page, sel, out, failed);
+		} else if (sel == ROW_RECOVERY) {
+			page = PAGE_RECOVERY_LIST;
 			sel = 0;
 			draw_page(page, sel, out, failed);
 		} else {
 			*original = sel == ROW_ORIGINAL;
-			if (sel == ROW_RECOVERY)
-				result = MENU_RECOVERY;
 			break;
 		}
 	}
@@ -485,8 +519,13 @@ int menu_run(const struct menu_io *with, const char *base, char *out, unsigned w
 	/* the same picture the kernel draws first: the logo in the middle, no jump */
 	fill(0, 0, MENU_W, MENU_H, BG);
 	logo(960 - APPLE_LOGO_HEIGHT / 2);
-	if (result == MENU_RECOVERY)
-		text_mid(&menu_sub, 1180, "Restarting into recovery", GREY);
+	const char *bye = result == MENU_RECOVERY ? "Restarting into recovery" :
+	    result == MENU_FASTBOOT ? "Restarting into fastboot" :
+	    result == MENU_EDL ? "Restarting into EDL (9008)" :
+	    result == MENU_REBOOT ? "Restarting the phone" :
+	    result == MENU_SHUTDOWN ? "Turning the phone off" : 0;
+	if (bye)
+		text_mid(&menu_sub, 1180, bye, GREY);
 	io->show();
 	return result;
 }

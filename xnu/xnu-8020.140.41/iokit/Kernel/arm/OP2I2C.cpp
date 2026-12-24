@@ -761,9 +761,9 @@ OP2I2C::pollLoop(void)
 	/* 1885: narrow virtual Home strip along the very bottom center edge (glass bezel) */
 	uint32_t kHomeStripY = 1885;
 	PE_parse_boot_argn("op2_homey", &kHomeStripY, sizeof(kHomeStripY));
-	/* op2hs=0 (Home strip): no virtual Home key, every touch goes to iOS. For the iPhone X gesture navigation
-	 * (MobileGestalt HomeButtonType 2): SpringBoard's own home gesture wants the swipe from the bottom edge. */
-	uint32_t homeStrip = 1;
+	/* Virtual Home strip is off by default (op2hs=1 turns it on): its bottom-center touches were swallowed as Home
+	 * presses, which stopped Control Center from opening when swiping up from the bottom center (2026-12-23). */
+	uint32_t homeStrip = 0;
 	PE_parse_boot_argn("op2hs", &homeStrip, sizeof(homeStrip));
 	IOLog("OP2I2C: virtual Home strip %s (y >= %u)\n", homeStrip ? "on" : "off", kHomeStripY);
 	uint32_t lastX = 0, lastY = 0;

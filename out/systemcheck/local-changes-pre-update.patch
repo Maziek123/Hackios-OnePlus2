@@ -1,0 +1,62 @@
+diff --git a/effects.m b/effects.m
+index f9ceb36..1871fa6 100644
+--- a/effects.m
++++ b/effects.m
+@@ -226,14 +226,14 @@ camera_probe(void)
+ 		effects_log([NSString stringWithFormat:@"camera probe: session takes the input %@, the photo output %@; the "
+ 		    "device's active format now %@ (%lu formats)", in ? @"yes" : @"NO", out ? @"yes" : @"NO",
+ 		    device.activeFormat ? @"set" : @"NIL", (unsigned long)device.formats.count]);
+-		NSArray<NSValue *> *sizes = device.activeFormat.supportedMaxPhotoDimensions;
++		NSArray<NSValue *> *sizes = [device.activeFormat valueForKey:@"supportedMaxPhotoDimensions"];   /* iOS 16 API, by KVC for the iOS 15.5 SDK (op2) */
+ 		CMVideoDimensions want = { 0, 0 };
+ 
+ 		if (sizes.count > 0) {
+ 			[sizes.lastObject getValue:&want];
+ 		}
+ 		@try {
+-			photo.maxPhotoDimensions = want;   /* what Nagram does, and where it threw */
++			[photo setValue:[NSValue valueWithBytes:&want objCType:@encode(CMVideoDimensions)] forKey:@"maxPhotoDimensions"];   /* what Nagram does, and where it threw */
+ 			effects_log([NSString stringWithFormat:@"camera probe: maxPhotoDimensions %dx%d taken", want.width,
+ 			    want.height]);
+ 		} @catch (NSException *e) {
+diff --git a/main.m b/main.m
+index 90255bf..2bba111 100644
+--- a/main.m
++++ b/main.m
+@@ -348,6 +348,13 @@ static const struct tab {
+ int
+ main(int argc, char *argv[])
+ {
++	if (dlopen("/usr/local/lib/op2gles.dylib", RTLD_NOW | RTLD_GLOBAL) != NULL) {
++		int fd = open("/dev/console", O_WRONLY | O_NONBLOCK);
++		if (fd >= 0) { (void)!write(fd, "op2gles: SystemCheck dlopen ok\n", 31); close(fd); }
++	} else {
++		int fd = open("/dev/console", O_WRONLY | O_NONBLOCK);
++		if (fd >= 0) { dprintf(fd, "op2gles: SystemCheck dlopen failed: %s\n", dlerror()); close(fd); }
++	}
+ 	@autoreleasepool {
+ 		return UIApplicationMain(argc, argv, nil, NSStringFromClass(CheckDelegate.class));
+ 	}
+diff --git a/metal.m b/metal.m
+index 0640908..7368589 100644
+--- a/metal.m
++++ b/metal.m
+@@ -482,6 +482,9 @@ test_metal_services(MetalTest *t)
+ static void
+ test_metal_private(MetalTest *t)
+ {
++	/* Create the device first so Metal loads the GPU bundle: its constructor installs the driver's
++	 * _MTLDevice private methods (initWithAcceleratorPort:) before we check for them below. */
++	(void)MTLCreateSystemDefaultDevice();
+ 	static const struct {
+ 		const char *cls, *sel;
+ 	} parts[] = {
+@@ -7383,7 +7386,7 @@ test_metal_api(MetalTest *t)
+ 			{ MTLGPUFamilyApple4, "Apple4" }, { MTLGPUFamilyApple5, "Apple5" }, { MTLGPUFamilyApple6, "Apple6" },
+ 			{ MTLGPUFamilyApple7, "Apple7" }, { MTLGPUFamilyApple8, "Apple8" }, { MTLGPUFamilyCommon1, "Common1" },
+ 			{ MTLGPUFamilyCommon2, "Common2" }, { MTLGPUFamilyCommon3, "Common3" }, { MTLGPUFamilyMac2, "Mac2" },
+-			{ MTLGPUFamilyMetal3, "Metal3" },
++			{ (MTLGPUFamily)5001 /* MTLGPUFamilyMetal3, iOS 16 SDK */, "Metal3" },
+ 		};
+ 		NSMutableArray<NSString *> *yes = [NSMutableArray array];
+ 		SEL profile = NSSelectorFromString(@"featureProfile");

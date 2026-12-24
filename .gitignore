@@ -29,6 +29,7 @@
 /tools/camgrab/camgrab.app/
 # private: AI chat transcripts, session prompts (README "Repository layout")
 /history/
+/kernel-backup/
 /out/op2audio-ios15/
 # 2026-12-05: more build output and local files: tested boot images (tools/snapshot.sh), userdata images and their
 # dated copies, the file tool's test images, OP2Metal's iOS 15 build, the camera tools' compiled binaries, stray

@@ -27,7 +27,7 @@ struct menu_result {
 	int saved;				/* 0: nothing to write, 1: written, 10 + n: write error -n */
 };
 
-/* the whole menu: read the saved settings, show it, save what changed. Returns MENU_START or MENU_RECOVERY */
+/* the whole menu: read the saved settings, show it, save what changed. Returns MENU_START, MENU_RECOVERY or another action */
 struct menu_io;
 int menu_session(const struct menu_io *io, const struct menu_disk *disk, const char *base, char *out, unsigned wait_s,
     struct menu_result *res);

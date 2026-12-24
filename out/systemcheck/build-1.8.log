@@ -1,0 +1,30 @@
+/Users/admin/ios-xnu-combo/out/systemcheck/src/metal.m:5269:53: warning: 'keyWindow' is deprecated: first deprecated in iOS 13.0 - Should not be used for applications that support multiple scenes as it returns a key window across all connected scenes [-Wdeprecated-declarations]
+        UIWindow *window = UIApplication.sharedApplication.keyWindow;
+                                                           ^
+/Users/admin/xcode-13.4.1/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS15.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:135:51: note: 'keyWindow' has been explicitly marked deprecated here
+@property(nullable, nonatomic,readonly) UIWindow *keyWindow API_DEPRECATED("Should not be used for applications that support multiple scenes as it returns a key window across all connected scenes", ios(2.0, 13.0));
+                                                  ^
+/Users/admin/ios-xnu-combo/out/systemcheck/src/metal.m:5765:53: warning: 'keyWindow' is deprecated: first deprecated in iOS 13.0 - Should not be used for applications that support multiple scenes as it returns a key window across all connected scenes [-Wdeprecated-declarations]
+        UIWindow *window = UIApplication.sharedApplication.keyWindow;
+                                                           ^
+/Users/admin/xcode-13.4.1/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS15.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:135:51: note: 'keyWindow' has been explicitly marked deprecated here
+@property(nullable, nonatomic,readonly) UIWindow *keyWindow API_DEPRECATED("Should not be used for applications that support multiple scenes as it returns a key window across all connected scenes", ios(2.0, 13.0));
+                                                  ^
+2 warnings generated.
+/Users/admin/ios-xnu-combo/out/systemcheck/src/gps.m:339:19: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+        self.shownButton.contentEdgeInsets = UIEdgeInsetsMake(4, 10, 4, 10);
+                         ^
+/Users/admin/xcode-13.4.1/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS15.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:159:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+@property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+                                  ^
+/Users/admin/ios-xnu-combo/out/systemcheck/src/gps.m:340:19: warning: 'imageEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+        self.shownButton.imageEdgeInsets = UIEdgeInsetsMake(0, -4, 0, 4);
+                         ^
+/Users/admin/xcode-13.4.1/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS15.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:161:35: note: 'imageEdgeInsets' has been explicitly marked deprecated here
+@property(nonatomic) UIEdgeInsets imageEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0));                // default is UIEdgeInsetsZero
+                                  ^
+2 warnings generated.
+build.sh: signed by /Users/admin/ios-xnu-combo/out/systemcheck/ldid-codesign.sh with Entitlements.plist
+2026-12-23 15:37:45.661 xcodebuild[43547:1276600] Requested but did not find extension point with identifier Xcode.IDEKit.ExtensionSentinelHostApplications for extension Xcode.DebuggerFoundation.AppExtensionHosts.watchOS of plug-in com.apple.dt.IDEWatchSupportCore
+2026-12-23 15:37:45.662 xcodebuild[43547:1276600] Requested but did not find extension point with identifier Xcode.IDEKit.ExtensionPointIdentifierToBundleIdentifier for extension Xcode.DebuggerFoundation.AppExtensionToBundleIdentifierMap.watchOS of plug-in com.apple.dt.IDEWatchSupportCore
+-rw-r--r--  1 admin  staff  1168481 Dec 23 15:38 /Users/admin/ios-xnu-combo/out/systemcheck/build-v1.8/SystemCheck.ipa
