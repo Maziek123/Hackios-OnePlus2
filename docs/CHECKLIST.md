@@ -35,8 +35,8 @@ covers it. Items still open are in the same order as the original to-do list (mo
   countdown) as of this checklist; the boot-menu delay is `op2menu=N` in `shim/menu.c`
   ([HANDOVER, Start time](HANDOVER-IOS15.md#start-time-15-december)).
 - [x] **Sound** — works through the speaker (quiet; amplifier voltage booster off). The ADSP start leaves a shared
-  VDD_CX vote at corner 6 that is never lowered after `votes-done` (costs heat). One panel froze at ~3.5 min with sound
-  and notification light on (iOS and GPU kept running at 54 fps); cause unproven, sound and light not tested apart.
+  VDD_CX vote at corner 6 that is never lowered after `votes-done` (costs heat). ~~One panel froze at ~3.5 min with sound
+  and notification light on (iOS and GPU kept running at 54 fps); cause unproven, sound and light not tested apart.~~ (fixed)
   The audio path (ADSP + TFA9890 amplifier, `OP2NullAudio` / `VirtualAudio`) is described in
   [SOUND-PLAN.md](SOUND-PLAN.md) (speaker-protection risk there); the heat investigation is in
   [HANDOVER §7](HANDOVER-IOS15.md#7-what-was-learned-do-not-repeat).
@@ -44,21 +44,22 @@ covers it. Items still open are in the same order as the original to-do list (mo
   (`op2edge=<px>`); see [HANDOVER, Findings of 17 December](HANDOVER-IOS15.md#findings-of-17-december-tried-on-the-phone-only-where-it-says-so).
 - [x] **SSH** — root over USB with `op2ssh=1` (`userland/op2ssh/`); see
   [USB-CONSOLE-PLAN.md, SSH on iOS 15](USB-CONSOLE-PLAN.md#ssh-on-ios-15-works-17-december-2026-1635-boot-snapshot-ssh1).
-
-## To do, most important first
-
 - [x] **Clock chip and time zone** — checked by 20 December. The PM8994 RTC counter is read only (`OP2Battery.cpp`);
   `bsd/dev/op2_clock.c` saves the offset in `/private/var/db/op2clock` and restores it on boot, so after the
   first Wi-Fi time sync the clock keeps advancing across reboots (`op2clock=0` turns it off). The time zone was
   set to the Mac's (`/private/var/db/timezone/localtime`); see
   [HANDOVER §5](HANDOVER-IOS15.md#5-what-is-in-the-kernel-all-on-ios15) and
   [Findings of 17 December](HANDOVER-IOS15.md#findings-of-17-december-tried-on-the-phone-only-where-it-says-so).
+  - [x] **OnePlus 2 own alert slider** Top - normal, middle - silent mode on, bottom - focus mode on.
+
+## To do, most important first
+
 - [ ] **Wi-Fi leftovers: switch, forget a network, other networks, speed** — see
   [IOS15-WIFI.md, what iOS 15 userland still needs](IOS15-WIFI.md#what-ios-15-userland-still-needs).
 - [ ] **TrollStore: test installing an app** — packaged in `ipa/TrollStore.ipa`; installing an IPA is untested
   ([HANDOVER §4](HANDOVER-IOS15.md#4-tools)).
 - [ ] **Keychain: real password protection** — `OP2KeyStore.cpp` now stores class keys, but with a constant mask
-  and no protection ([IOS15-WIFI.md](IOS15-WIFI.md#what-ios-15-userland-still-needs)).
+  and no protection ([IOS15-WIFI.md](IOS15-WIFI.md#what-ios-15-userland-still-needs)). https://github.com/UniXNU/AppleAuthStore <- Planning to use this
 - [ ] **Mobile network and calls (maybe)** — not started; cellular is still missing
   ([HANDOVER §1](HANDOVER-IOS15.md#1-state)).
 - [ ] **Camera** — not started (`docs/HANDOVER-IOS15.md`, "Missing").
