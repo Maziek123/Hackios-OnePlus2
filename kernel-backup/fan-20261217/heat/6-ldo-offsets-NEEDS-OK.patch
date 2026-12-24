@@ -1,0 +1,38 @@
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2CPU.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2CPU.cpp
+@@ -227,20 +227,22 @@
+ 	 * qcom,ldo-vref-ret (live.dts); 0x3e belongs to the A57 LDOs. */
+ 	v = ldo[0x28 / 4];
+ 	ldo[0x28 / 4] = (v & 0xffffff00) | 0x12; // LDO_BHS_PWR_CTL
+-	v = ldo[0x18 / 4];
+-	ldo[0x18 / 4] = (v & 0xffffff00) | 0xc2; // LDO_CFG1
+-	v = ldo[0x18 / 4];
+-	ldo[0x18 / 4] = (v & 0xffff00ff) | (0xf8 << 8);
+-	v = ldo[0x1c / 4];
+-	ldo[0x1c / 4] = (v & 0xffffff00) | 0x60; // LDO_CFG2
+-	v = ldo[0x1c / 4];
+-	ldo[0x1c / 4] = (v & 0xff00ffff) | (0x4a << 16);
+-
+-	v = ldo[0x20 / 4];
+-	v &= ~(1 << 16);
+-	ldo[0x20 / 4] = v; // LDO_VREF_CFG
++	/* 2026-12-17: offsets corrected. CFG1, CFG2 and VREF are at 0x0c, 0x10 and 0x04 (Linux cpu_pwr_ctl.c);
++	 * until now the values went to 0x18, 0x1c and 0x20. Only retention uses them, which we do not enter. */
++	v = ldo[0x0c / 4];
++	ldo[0x0c / 4] = (v & 0xffffff00) | 0xc2; // LDO_CFG1
++	v = ldo[0x0c / 4];
++	ldo[0x0c / 4] = (v & 0xffff00ff) | (0xf8 << 8);
++	v = ldo[0x10 / 4];
++	ldo[0x10 / 4] = (v & 0xffffff00) | 0x60; // LDO_CFG2
++	v = ldo[0x10 / 4];
++	ldo[0x10 / 4] = (v & 0xff00ffff) | (0x4a << 16);
++
++	v = ldo[0x04 / 4];
++	v &= ~(1 << 16);
++	ldo[0x04 / 4] = v; // LDO_VREF_CFG
+ 	v = (v & 0xffff80ff) | (0x2a << 8);
+-	ldo[0x20 / 4] = v;
++	ldo[0x04 / 4] = v;
+ 
+ 	ldo[0] = 0;
+ 	ldo[0] = 1;

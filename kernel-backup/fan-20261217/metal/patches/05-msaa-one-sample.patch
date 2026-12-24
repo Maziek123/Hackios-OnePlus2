@@ -1,0 +1,106 @@
+--- a/userland/OP2Metal/OP2Metal.m
++++ b/userland/OP2Metal/OP2Metal.m
+@@ -1733,8 +1733,11 @@
+ }
+ 
+ static NSUInteger
+-textureSampleCount(__unused id self, __unused SEL _cmd)
++textureSampleCount(id self, __unused SEL _cmd)
+ {
++	struct op2_texture *t = textureOf(self);
++	if (t && t->textureType == 4 && [t->descriptor respondsToSelector:@selector(sampleCount)])
++		return [(MTLTextureDescriptor *)t->descriptor sampleCount];
+ 	return 1;
+ }
+ 
+@@ -1998,7 +2001,7 @@
+ 	/* G5b: 2D textures on the GPU; 2026-12-09 also 2D arrays (3) and cubes (5); anything else keeps the CPU copy */
+ 	op2mtl_device *dev = mtl();
+ 	blitLookup();
+-	if (dev && t->textureType == 2 /* MTLTextureType2D */) {
++	if (dev && (t->textureType == 2 /* MTLTextureType2D */ || t->textureType == 4 /* 2DMultisample: one sample */)) {
+ 		t->gpu = M.texture_new(dev, (uint32_t)t->pixelFormat, (uint32_t)t->width, (uint32_t)t->height,
+ 		                       (uint32_t)t->levels, (uint32_t)t->usage);
+ 		if (!t->gpu)
+@@ -2996,6 +2999,8 @@
+ 	op2mtl_texture *zsView;   /* the depth/stencil attachment's, likewise */
+ 	id depthState;            /* kept until the pass ends (Metal's encoder keeps it: the app may let go of it) */
+ 	struct op2mtl_raster raster;   /* culling, winding, clip mode, bias as last set */
++	id resolveFrom[OP2MTL_MAX_COLOR], resolveTo[OP2MTL_MAX_COLOR];   /* copied when the pass ends */
++	NSUInteger resolveLevel[OP2MTL_MAX_COLOR], resolveSlice[OP2MTL_MAX_COLOR];
+ };
+ 
+ /* one whole frame logged, draw by draw (round fable-22: icons and dock missing under metal=2): the first commit
+@@ -3039,7 +3044,10 @@
+ static void
+ encoderFree(void *state)
+ {
+-	encoderClose((struct op2_encoder *)state);   /* an encoder dropped without endEncoding must not hold the lock */
++	struct op2_encoder *e = state;
++	encoderClose(e);   /* an encoder dropped without endEncoding must not hold the lock */
++	for (unsigned i = 0; i < OP2MTL_MAX_COLOR; i++)
++		e->resolveFrom[i] = e->resolveTo[i] = nil;
+ 	free(state);
+ }
+ 
+@@ -3127,10 +3135,27 @@
+ 			return enc;
+ 		}
+ 		MTLClearColor cc = a.clearColor;
++		NSUInteger lv = a.level, sl = a.slice;
++		/* 2026-12-17: multisampling is drawn with one sample (edges stay jagged; before, such a pass drew nothing).
++		 * A resolve-only pass draws straight into the resolve texture, the others copy into it at the end. */
++		struct op2_texture *rs = a.resolveTexture ? textureOf(a.resolveTexture) : NULL;
++		if (rs && rs->gpu && (a.storeAction == MTLStoreActionMultisampleResolve ||
++		                      a.storeAction == MTLStoreActionStoreAndMultisampleResolve)) {
++			if (a.storeAction == MTLStoreActionMultisampleResolve && a.loadAction != MTLLoadActionLoad) {
++				tex = a.resolveTexture;
++				t = rs;
++				lv = a.resolveLevel;
++				sl = a.resolveSlice;
++			} else {
++				e->resolveFrom[i] = tex;
++				e->resolveTo[i] = a.resolveTexture;
++				e->resolveLevel[i] = a.resolveLevel;
++				e->resolveSlice[i] = a.resolveSlice;
++			}
++		}
+ 		/* 2026-12-09: a pass into a mip level or a cube face / array slice draws into a one-level, one-layer view
+ 		 * (it drew into level 0, slice 0 whatever the attachment said: SystemCheck metal.view.range) */
+ 		op2mtl_texture *target = t->gpu;
+-		NSUInteger lv = a.level, sl = a.slice;
+ 		if (lv || sl) {
+ 			blitLookup();
+ 			e->levelView[i] = BL.view_layers ? BL.view_layers(t->gpu, 0, (uint32_t)lv, 1, (uint32_t)sl, 1, 0) : NULL;
+@@ -3239,7 +3264,15 @@
+ 	op2mtl_texture *rb = ee && ee->gpu ? ee->att0 : NULL;
+ 	unsigned rbw = ee ? ee->att0w : 0, rbh = ee ? ee->att0h : 0, rbn = ee ? ee->passNo : 0;
+ 	unsigned rbd = ee ? gStat.draws - ee->drawsAtBegin : 0;
++	BOOL drew = ee && ee->gpu;
+ 	encoderClose(ee);
++	for (unsigned i = 0; ee && i < OP2MTL_MAX_COLOR; i++) {
++		struct op2_texture *f = ee->resolveFrom[i] ? textureOf(ee->resolveFrom[i]) : NULL;
++		if (drew && f)
++			blitCopyTexture(nil, NULL, ee->resolveFrom[i], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(f->width, f->height, 1),
++			                ee->resolveTo[i], ee->resolveSlice[i], ee->resolveLevel[i], MTLOriginMake(0, 0, 0));
++		ee->resolveFrom[i] = ee->resolveTo[i] = nil;
++	}
+ 	if (rb && rbw && rbh) {
+ 		uint32_t px[4] = { 0, 0, 0, 0 };
+ 		unsigned xs[4] = { 0, rbw / 2, rbw / 4, rbw - 1 }, ys[4] = { 0, rbh / 2, rbh / 4, rbh - 1 };
+--- a/userland/op2mtl/op2mtl.c
++++ b/userland/op2mtl/op2mtl.c
+@@ -2115,8 +2115,11 @@
+ OP2MTL_API op2mtl_pipeline *
+ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
+ {
+-   if (d->sample_count > 1)
+-      return fail("pipeline: %u samples: MSAA is not done yet", d->sample_count);
++   if (d->sample_count > 1) {
++      static unsigned said;
++      if (said++ < 3)
++         say("pipeline: %u samples: drawn with one (no antialiasing)", d->sample_count);
++   }
+    op2mtl_pipeline *p = CALLOC_STRUCT(op2mtl_pipeline);
+    p->dev = dev;
+    p->mem = ralloc_context(NULL);

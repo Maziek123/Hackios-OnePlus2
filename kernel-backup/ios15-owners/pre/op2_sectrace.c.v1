@@ -1,0 +1,172 @@
+/*
+ * OnePlus 2, iOS 15 / xnu-8020: trace of the system calls that FAIL in securityd and mobileactivationd.
+ *
+ * mobileactivationd's data migration fails with "Failed to copy certificate (com.apple.mobileactivation.ucrt):
+ * -25291" (errSecNotAvailable: the keychain is not available), and securityd never asks AppleKeyStore to wrap or
+ * unwrap a key, so it fails before that, most likely opening its keychain database. Its own log goes to logd, which
+ * we cannot read yet. This prints each distinct failure once:
+ *   "OP2 SECTRACE: securityd[pid] open(5) err 2 path /private/var/..."
+ *   "OP2 SECTRACE: securityd[pid] fcntl(92) cmd 0x40 err 22"
+ * Path for path syscalls (copied from the caller), cmd for fcntl/ioctl. Deduplicated by (call, error, cmd, path
+ * hash); 120 lines at most per boot. Read-only: changes no result. Boot-arg op2sectrace=0 turns it off.
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/proc_internal.h>
+#include <sys/user.h>
+#include <pexpert/pexpert.h>
+
+#define OP2_SECTRACE_MAX   120
+#define OP2_SECTRACE_SEEN  256
+
+static int op2_sectrace_state;      /* 0 = boot-arg not read, 1 = on, 2 = off */
+static int op2_sectrace_lines;
+static uint32_t op2_sectrace_seen[OP2_SECTRACE_SEEN];
+static int op2_sectrace_nseen;
+
+/* path argument index for syscalls that take a path; -1 = none */
+static int
+op2_sectrace_path_arg(int code)
+{
+	switch (code) {
+	case 5: case 10: case 15: case 33: case 58: case 128: case 136: case 137: case 200: case 216: case 220:
+	case 221: case 234: case 236: case 238: case 242: case 338: case 340: case 345: case 398: case 441: case 484:
+		return 0;
+	case 462: case 463: case 464: case 465: case 466: case 470: case 472: case 475: case 476: case 488:
+		return 1;
+	default:
+		return -1;
+	}
+}
+
+static const char *
+op2_sectrace_name(int code)
+{
+	switch (code) {
+	case 5: return "open";
+	case 10: return "unlink";
+	case 15: return "chmod";
+	case 33: return "access";
+	case 54: return "ioctl";
+	case 58: return "readlink";
+	case 92: return "fcntl";
+	case 95: return "fsync";
+	case 128: return "rename";
+	case 131: return "flock";
+	case 136: return "mkdir";
+	case 137: return "rmdir";
+	case 200: return "truncate";
+	case 216: return "open_dprotected_np";
+	case 220: return "getattrlist";
+	case 221: return "setattrlist";
+	case 234: return "getxattr";
+	case 235: return "fgetxattr";
+	case 236: return "setxattr";
+	case 237: return "fsetxattr";
+	case 238: return "removexattr";
+	case 242: return "fsctl";
+	case 245: return "ffsctl";
+	case 338: return "stat64";
+	case 340: return "lstat64";
+	case 345: return "statfs64";
+	case 398: return "open_nocancel";
+	case 406: return "fcntl_nocancel";
+	case 441: return "guarded_open_np";
+	case 462: return "clonefileat";
+	case 463: return "openat";
+	case 464: return "openat_nocancel";
+	case 465: return "renameat";
+	case 466: return "faccessat";
+	case 470: return "fstatat64";
+	case 472: return "unlinkat";
+	case 475: return "mkdirat";
+	case 476: return "getattrlistat";
+	case 484: return "guarded_open_dprotected_np";
+	case 488: return "renameatx_np";
+	default: return "syscall";
+	}
+}
+
+static bool
+op2_sectrace_wanted(proc_t p)
+{
+	/* p_comm holds 16 characters: "mobileactivationd" is stored as "mobileactivation" */
+	return strcmp(p->p_comm, "securityd") == 0 || strncmp(p->p_comm, "mobileactivation", 16) == 0;
+}
+
+/* returns true the first time this key is seen (table full: false, nothing more is printed) */
+static bool
+op2_sectrace_first(uint32_t key)
+{
+	for (int i = 0; i < op2_sectrace_nseen; i++) {
+		if (op2_sectrace_seen[i] == key) {
+			return false;
+		}
+	}
+	if (op2_sectrace_nseen >= OP2_SECTRACE_SEEN) {
+		return false;
+	}
+	op2_sectrace_seen[op2_sectrace_nseen++] = key;
+	return true;
+}
+
+void op2_sectrace_syscall(proc_t p, struct uthread *ut, int code, int error);
+
+void
+op2_sectrace_syscall(proc_t p, struct uthread *ut, int code, int error)
+{
+	if (error == 0 || error == ERESTART || error == EJUSTRETURN || p == NULL || ut == NULL) {
+		return;
+	}
+	if (op2_sectrace_state == 0) {
+		int on = 1;
+		PE_parse_boot_argn("op2sectrace", &on, sizeof(on));
+		op2_sectrace_state = on ? 1 : 2;
+	}
+	if (op2_sectrace_state != 1 || op2_sectrace_lines >= OP2_SECTRACE_MAX || !op2_sectrace_wanted(p)) {
+		return;
+	}
+
+	char path[160];
+	path[0] = '\0';
+	int pa = op2_sectrace_path_arg(code);
+	if (pa >= 0) {
+		size_t done = 0;
+		if (copyinstr((user_addr_t)ut->uu_arg[pa], path, sizeof(path), &done) != 0) {
+			path[0] = '\0';
+		}
+		path[sizeof(path) - 1] = '\0';
+	}
+	uint64_t cmd = 0;
+	bool has_cmd = (code == 92 || code == 406 || code == 54);
+	if (has_cmd) {
+		cmd = ut->uu_arg[1];
+	}
+
+	/* FNV-1a over (code, error, cmd, path) */
+	uint32_t h = 2166136261u;
+	uint32_t parts[3] = { (uint32_t)code, (uint32_t)error, (uint32_t)cmd };
+	for (int i = 0; i < 3; i++) {
+		h = (h ^ parts[i]) * 16777619u;
+	}
+	for (const char *c = path; *c != '\0'; c++) {
+		h = (h ^ (uint8_t)*c) * 16777619u;
+	}
+	if (!op2_sectrace_first(h)) {
+		return;
+	}
+	op2_sectrace_lines++;
+
+	if (path[0] != '\0') {
+		printf("OP2 SECTRACE: %s[%d] %s(%d) err %d path %s\n", p->p_comm, proc_pid(p), op2_sectrace_name(code),
+		    code, error, path);
+	} else if (has_cmd) {
+		printf("OP2 SECTRACE: %s[%d] %s(%d) cmd 0x%llx err %d\n", p->p_comm, proc_pid(p), op2_sectrace_name(code),
+		    code, cmd, error);
+	} else {
+		printf("OP2 SECTRACE: %s[%d] %s(%d) err %d\n", p->p_comm, proc_pid(p), op2_sectrace_name(code), code, error);
+	}
+	if (op2_sectrace_lines == OP2_SECTRACE_MAX) {
+		printf("OP2 SECTRACE: %d lines, no more this boot\n", OP2_SECTRACE_MAX);
+	}
+}

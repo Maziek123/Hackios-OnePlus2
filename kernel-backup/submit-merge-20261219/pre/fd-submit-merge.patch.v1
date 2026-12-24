@@ -1,0 +1,72 @@
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-19 13:39:50
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c	2026-12-19 13:39:50
+@@ -253,6 +253,19 @@
+    struct fd_submit *submit = job;
+    fd_submit_del(submit);
+ }
++
++/*
++ * OnePlus 2 (2026-12-19): submit merging. The App Library made about 10 jobs a frame, each its own kernel call
++ * (a Mach message, the buffer list looked up, 1.3 MB of pool buffers cleaned): about 5 ms of a 25 ms frame was kernel.
++ * Upstream defers only jobs of 30 buffers or fewer and none with a shared (imported) buffer; ours have 50-60, and an
++ * IOSurface is shared. Neither matters to OP2GPU: one ring in order and no implicit sync between processes, so a merged
++ * job runs exactly as its parts would. OP2GPU takes at most 128 commands and 256 buffers a job, so the deferred list is
++ * flushed first when this job would take it past 100 commands or 240 buffers (a sum: the merged list has no more).
++ * op2mtl_commit flushes the list at the end of each commit, so the GPU gets each frame as soon as the CPU is done with it.
++ * OP2MTL_NOMERGE (op2_fd_no_merge): as upstream.
++ */
++int op2_fd_no_merge;
++static unsigned op2_deferred_bos;
+ 
+ static void
+ flush_deferred_submits(struct fd_device *dev)
+@@ -269,6 +282,7 @@
+    list_replace(&dev->deferred_submits, &fd_submit->submit_list);
+    list_inithead(&dev->deferred_submits);
+    dev->deferred_cmds = 0;
++   op2_deferred_bos = 0;
+ 
+    /* If we have multiple submits with in-fence-fd's then merge them: */
+    foreach_submit (submit, &fd_submit->submit_list) {
+@@ -311,8 +325,10 @@
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+ 
+    /* if too many bo's, it may not be worth the CPU cost of submit merging: */
+-   if (fd_submit->nr_bos > 30)
++   if (op2_fd_no_merge && fd_submit->nr_bos > 30)
+       return false;
++   if (!op2_fd_no_merge && fd_submit->nr_bos > 240)
++      return false;
+ 
+    /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
+     * cmds before we exceed the size of the ringbuffer, which results in
+@@ -347,6 +363,12 @@
+       flush_deferred_submits(dev);
+    }
+ 
++   if (!op2_fd_no_merge && !list_is_empty(&dev->deferred_submits) &&
++       (dev->deferred_cmds + fd_ringbuffer_cmd_count(submit->primary) > 100 ||
++        op2_deferred_bos + to_fd_submit_sp(submit)->nr_bos > 240)) {
++      flush_deferred_submits(dev);
++   }
++
+    list_addtail(&fd_submit_ref(submit)->node, &dev->deferred_submits);
+ 
+    if (!dev->deferred_submits_fence)
+@@ -366,7 +388,7 @@
+    /* The rule about skipping submit merging with shared buffers is only
+     * needed for implicit-sync.
+     */
+-   if (pipe->no_implicit_sync)
++   if (pipe->no_implicit_sync || !op2_fd_no_merge)
+       has_shared = false;
+ 
+    assert(fd_fence_before(pipe->last_enqueue_fence, submit->fence));
+@@ -381,6 +403,7 @@
+    if (!use_fence_fd && !has_shared && should_defer(submit)) {
+       DEBUG_MSG("defer: %u", submit->fence);
+       dev->deferred_cmds += fd_ringbuffer_cmd_count(submit->primary);
++      op2_deferred_bos += to_fd_submit_sp(submit)->nr_bos;
+       assert(dev->deferred_cmds == fd_dev_count_deferred_cmds(dev));
+       simple_mtx_unlock(&dev->submit_lock);
+ 

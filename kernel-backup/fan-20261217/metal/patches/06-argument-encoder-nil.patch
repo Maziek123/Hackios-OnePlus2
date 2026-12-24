@@ -1,0 +1,24 @@
+--- a/userland/OP2Metal/OP2Metal.m
++++ b/userland/OP2Metal/OP2Metal.m
+@@ -4562,6 +4562,12 @@
+ 	                (IMP)deviceNewLibraryStitchedAsync, "v@:@@?");
+ 	if (gLibraryClass)
+ 		class_addMethod(gLibraryClass, sel_registerName("externFunctionNames"), (IMP)libraryExternFunctionNames, "@@:");
++}
++
++static id
++deviceNoArgumentEncoder(__unused id self, __unused SEL _cmd, __unused id arguments)
++{
++	return nil;
+ }
+ 
+ /* Descriptor Stubs */
+@@ -5093,6 +5099,8 @@
+ 	class_addMethod(device, sel_registerName("maxFramebufferHeight"), (IMP)deviceMaxTextureDimension2D, "Q@:");
+ 
+ 	class_addMethod(device, sel_registerName("newPipelineLibraryWithFilePath:error:"), (IMP)deviceNewPipelineLibrary, "@@:@^@");
++	/* argument buffers are tier 0 here; Metal's own method ends in abort() in newIndirectArgumentEncoderWithLayout: */
++	class_addMethod(device, sel_registerName("newArgumentEncoderWithArguments:"), (IMP)deviceNoArgumentEncoder, "@@:@");
+ 	class_addMethod(device, sel_registerName("newCommandQueue"), (IMP)deviceNewQueue, "@@:");
+ 	class_addMethod(device, sel_registerName("newCommandQueueWithMaxCommandBufferCount:"), (IMP)deviceNewQueueMax, "@@:Q");
+ 

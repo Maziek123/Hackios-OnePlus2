@@ -1,0 +1,157 @@
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2I2C.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2I2C.cpp
+@@ -819,6 +819,7 @@
+ 	bool nudgeDown = false, nudgeStopped = false;
+ 	uint32_t nudgePostsAtStart = 0xffffffff;
+ 
++	thread_set_thread_name(current_thread(), "op2.touch");
+ 	IOLog("OP2I2C: touch poll thread started (20ms)\n");
+ 	for (;;) {
+ 		IOSleep(20);
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Ath10k.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Ath10k.cpp
+@@ -5738,6 +5738,7 @@
+ static bool
+ run_manager(char *res, size_t len, uint32_t limit_ms)
+ {
++	thread_set_thread_name(current_thread(), "op2.wifi");
+ 	gManager = true;
+ 	gStep = "mgr";
+ 	mgr_publish_scan();
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Buttons.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Buttons.cpp
+@@ -411,6 +411,7 @@
+ static void
+ op2_homekey_thread(__unused void *param, __unused wait_result_t wr)
+ {
++	thread_set_thread_name(current_thread(), "op2.homekey");
+ 	/* the level at start is "not pressed" (a high idle level read as a press published the service before the UI
+ 	 * was up, 2026-12-04); a change counts after two equal samples (40 ms) */
+ 	uint32_t idle = op2_hk_rd(OP2_HK_INOUT(90)) & 1, last = idle;
+@@ -547,6 +548,7 @@
+ static void
+ op2_keys_thread(__unused void *param, __unused wait_result_t wr)
+ {
++	thread_set_thread_name(current_thread(), "op2.keys");
+ 	bool last[OP2_KEYS] = {}, down[OP2_KEYS] = {}, sent[OP2_KEYS] = {};
+ 	uint32_t presses = 0, fails = 0;
+ 	uint8_t v = 0, cfg2[7] = {}, cfg3[7] = {};
+--- a/xnu/xnu-8020.140.41/bsd/dev/op2_usb.c
++++ b/xnu/xnu-8020.140.41/bsd/dev/op2_usb.c
+@@ -51,6 +51,7 @@
+ extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, void *physicalAddress);
+ extern uint64_t kvtophys(vm_offset_t va);
+ extern void IOSleep(unsigned milliseconds);
++extern void thread_set_thread_name(thread_t th, const char *name);
+ extern void IODelay(unsigned microseconds);
+ extern void (*op2_usb_putc_hook)(int c);   /* pexpert/arm/pe_serial.c op2_ramoops_td0 */
+ 
+@@ -375,6 +376,7 @@
+ __attribute__((noreturn)) static void
+ remote_thread(__unused void *param, __unused wait_result_t wr)
+ {
++	thread_set_thread_name(current_thread(), "op2.remote");
+ 	for (;;) {
+ 		while (remote_tail != remote_head) {
+ 			char c[80];
+@@ -1440,6 +1442,7 @@
+ __attribute__((noreturn)) static void
+ op2_usb_thread(__unused void *param, __unused wait_result_t wr)
+ {
++	thread_set_thread_name(current_thread(), "op2.usb");
+ 	ecm_desc_check();
+ 	/* 1. stop, device soft reset */
+ 	WR(DCTL, RD(DCTL) & ~DCTL_RUN_STOP);
+--- a/xnu/xnu-8020.140.41/osfmk/kern/op2_psnap.c
++++ b/xnu/xnu-8020.140.41/osfmk/kern/op2_psnap.c
+@@ -216,11 +216,20 @@
+ 			if (thread->state & TH_RUN) {
+ 				pp->nrun++;
+ 			}
+-			if (!user) {
++			if (ps_nt >= PSNAP_THREADS) {
++				ps_lost += user;
+ 				continue;
+ 			}
+-			if (ps_nt >= PSNAP_THREADS) {
+-				ps_lost++;
++			if (!user) {   /* kernel threads: CPU time and name only (2026-12-17, heat) */
++				struct psnap_thread *kt = &ps_t[ps_nt++];
++				bzero(kt, sizeof(*kt));
++				kt->pid = pp->pid;
++				kt->pidx = (uint16_t)ps_np;
++				kt->state = (uint8_t)thread->state;
++				kt->tid = thread_tid(thread);
++				kt->cpu = cpu;
++				kt->ctx = (thread->state & TH_IDLE) != 0;
++				thread_get_thread_name(thread, (char *)kt->fr);   /* 64 bytes at most; fr holds 80 */
+ 				continue;
+ 			}
+ 			struct psnap_thread *t = &ps_t[ps_nt];
+@@ -373,6 +382,14 @@
+ 		    (long long)psnap_delta(have_prev ? ps_prev_p : NULL, ps_prev_np, (uint64_t)pp->pid, pp->cpu));
+ 		for (; ti < ps_nt && ps_t[ti].pidx == i; ti++) {
+ 			struct psnap_thread *t = &ps_t[ti];
++			if (pp->pid == 0) {   /* a kernel thread that used over 0.1 s since the last snapshot */
++				int64_t d = psnap_delta(have_prev ? ps_prev_t : NULL, ps_prev_nt, t->tid, t->cpu);
++				if (d >= 100) {
++					printf("OP2 PSNAP K %llu %s cpu %llu d %lld\n", (unsigned long long)t->tid,
++					    t->ctx != 0 ? "idle" : ((char *)t->fr)[0] != '\0' ? (char *)t->fr : "-", (unsigned long long)(t->cpu / 19200), (long long)d);
++				}
++				continue;
++			}
+ 			if (psnap_idle(t)) {
+ 				continue;
+ 			}
+--- a/xnu/xnu-8020.140.41/osfmk/kern/op2_prof.c
++++ b/xnu/xnu-8020.140.41/osfmk/kern/op2_prof.c
+@@ -22,6 +22,7 @@
+ #if defined(ARM64_BOARD_CONFIG_MSM8994)
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <kern/processor.h>
+ #include <kern/timer.h>
+ #include <kern/debug.h>
+ #include <libkern/OSAtomic.h>
+@@ -281,9 +282,41 @@
+ 	}
+ }
+ 
++/*
++ * Real CPU time (2026-12-17, heat). The samples below come with timer interrupts and say nothing about load. The idle
++ * threads' own CPU time does: "OP2 LOAD: cpu0 12% cpu1 9% ..." is the busy share of each core since the last report.
++ */
+ static void
++op2_prof_load(void)
++{
++	static uint64_t sIdle[MAX_CPUS], sAt;
++	uint64_t now = mach_absolute_time();
++	char line[96];
++	int len = 0;
++	line[0] = '\0';
++	for (int i = 0; i < MAX_CPUS && i < 8; i++) {
++		processor_t p = processor_array[i];
++		if (p == PROCESSOR_NULL || p->idle_thread == THREAD_NULL) {
++			continue;
++		}
++		uint64_t idle = timer_grab(&p->idle_thread->system_timer) + timer_grab(&p->idle_thread->user_timer);
++		uint64_t win = now - sAt, di = idle - sIdle[i];
++		if (sAt != 0 && win != 0 && len < (int)sizeof(line) - 14) {
++			len += snprintf(line + len, sizeof(line) - (size_t)len, " cpu%d %llu%%", i,
++			    (unsigned long long)(di >= win ? 0 : (win - di) * 100 / win));
++		}
++		sIdle[i] = idle;
++	}
++	sAt = now;
++	if (len > 0) {
++		printf("OP2 LOAD:%s busy\n", line);
++	}
++}
++
++static void
+ op2_prof_report(void)
+ {
++	op2_prof_load();
+ 	printf("OP2 WAKE: in 30 s: timer due %u, idle pop %u, nothing due %u, fallback %u\n", op2_tmr_why[0], op2_tmr_why[1],
+ 	    op2_tmr_why[2], op2_tmr_why[3]);
+ 	for (int i = 0; i < 4; i++)

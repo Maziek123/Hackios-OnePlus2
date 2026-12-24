@@ -1,0 +1,75 @@
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Digitizer.cpp	2026-12-17 17:19:36
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Digitizer.cpp	2026-12-17 17:19:36
+@@ -147,6 +147,7 @@
+ 	IOSharedDataQueue  *fQueue;
+ 	IOLock             *fLock;
+ 	uint64_t            fSenderID;
++	bool                fToldDown;   /* the last event in the queue had the finger on the glass (under fLock) */
+ 
+ public:
+ 	uint32_t            fPosts, fDrops;
+@@ -365,6 +366,20 @@
+ 	if (!touchDown) {
+ 		sEdge = 0;
+ 	}
++
++	/*
++	 * Update mask (IOHIDDigitizerEventMask): what CHANGED with this event. Range (1) and Touch (2) only when the finger
++	 * goes down or lifts, a move is Position (4) alone. 2026-12-17: moves carried 0x07 until now. backboardd (19G71,
++	 * 0x1000748cc) takes "Touch changed, and touching" as a new finger and gives it the next touch identifier, so every
++	 * move had a new one. UIScreenEdgePanGestureRecognizer keeps one set of checks per identifier
++	 * (-[_UISEMuxGestureFeature _incorporateSample:]): each set saw one point only, never a distance, and no edge swipe
++	 * was ever recognised. Never 0 ("nothing updated" is dropped), no cancel bit (0x80).
++	 * Compared with the last event that really went into the queue: after a full queue, or a new reader, the next event
++	 * of a finger still on the glass tells the touch-down again.
++	 */
++	IOLockLock(fLock);
++	bool changed = (touchDown != 0) != fToldDown;
++	uint32_t mask = (touchDown ? 0x04 : 0x03) | (changed ? 0x03 : 0);
+ 
+ 	IOHIDDigitizerPacket pkt;
+ 	bzero(&pkt, sizeof(pkt));
+@@ -385,8 +400,8 @@
+ 	pkt.parent.y = y_fp16;
+ 	/* Parent carries the frame's update mask too: ContainsUpdates is
+ 	 * evaluated on the top-level event. No cancel bit (0x80) ever. */
+-	pkt.parent.eventMask = touchDown ? 0x07 : 0x03;
+-	pkt.parent.childEventMask = (touchDown ? 0x07 : 0x03) | edge;
++	pkt.parent.eventMask = mask;
++	pkt.parent.childEventMask = mask | edge;
+ 
+ 	/* Child: the finger transducer (depth 1). */
+ 	pkt.child.size = sizeof(IOHIDDigitizerRecord);
+@@ -400,10 +415,8 @@
+ 	pkt.child.transducerIndex = 1;
+ 	pkt.child.transducerType = 2; /* finger */
+ 	pkt.child.identity = 2; /* finger */
+-	/* Update mask (IOHIDDigitizerEventMask): BKSHIDEventContainsUpdates
+-	 * gates the arbiter on this. DOWN/MOVE = range|touch|position;
+-	 * UP = range|touch cleared. Mask 0x00 = "nothing updated" = ignored. */
+-	pkt.child.eventMask = (touchDown ? 0x07 : 0x03) | edge;
++	/* down 0x07, move 0x04, lift 0x03 (above) */
++	pkt.child.eventMask = mask | edge;
+ 	pkt.child.childEventMask = 0;
+ 	pkt.child.buttonMask = touchDown ? 1 : 0;
+ 	if (touchDown) {
+@@ -418,8 +431,10 @@
+ 	pkt.child.orientation[4] = 5 << 16;
+ 	pkt.child.orientation[5] = 5 << 16;
+ 
+-	IOLockLock(fLock);
+ 	bool ok = fQueue->enqueue(&pkt, sizeof(pkt));
++	if (ok) {
++		fToldDown = touchDown != 0;
++	}
+ 	IOLockUnlock(fLock);
+ 
+ 	if (ok) {
+@@ -451,6 +466,7 @@
+ 	while (fQueue->dequeue(NULL, NULL)) {
+ 		old++;
+ 	}
++	fToldDown = false;   /* the new reader knows of no finger */
+ 	fQueue->setNotificationPort(port);
+ 	IOLockUnlock(fLock);
+ 	if (old != 0) {

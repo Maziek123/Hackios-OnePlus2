@@ -1,0 +1,2 @@
+F=$1; DEV="$HOME/xcode-13.4.1/Xcode.app/Contents/Developer"; R=/Users/admin/ios-xnu-combo; H=$2
+"$DEV/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang" -arch arm64 -isysroot "$DEV/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS15.5.sdk" -miphoneos-version-min=15.0 -fobjc-arc -Oz -fvisibility=hidden -I$H -I$R/userland/OP2Metal -I$R/userland/op2mtl -Wall -Wno-deprecated-declarations -c $F -o /private/tmp/claude-501/s/897412136173/scratchpad/fan-metal/w/om.o

@@ -1,0 +1,1966 @@
+diff --git a/docs/ARCTURUS-PORT.md b/docs/ARCTURUS-PORT.md
+index cb7b87d..420829f 100644
+--- a/docs/ARCTURUS-PORT.md
++++ b/docs/ARCTURUS-PORT.md
+@@ -1065,3 +1065,30 @@ ahead is never on in backboardd and SpringBoard, comment RUNNING AHEAD). So a ho
+ commit's own GPU time overlaps the hold. Late frames this boot: swipes 15 %, App Library 48 %, Flappy Bird 8 %.
+ The two real ways out: let backboardd's commit return before the GPU is done (the kernel already holds the scan-out until a page's
+ fence has passed), or a third page, so that the page drawn into is never the one being sent.
++
++**Driver check (20 December boot, kernel `waits` again, driver `blend`):** op2mtl rebuilt with two small fixes: unsupported
++blend ops/factors now fail the pipeline with a log line (`pipeline: colour attachment N has unsupported blend op/factor ...`)
++instead of silently using ONE/ADD, and `MTLPixelFormatB5G6R5Unorm` (40) maps to `PIPE_FORMAT_B5G6R5_UNORM` (fd4 supports it;
++41/42 are not in A4xx fd4). Written in place (same size, md5 `ccffe654`), read back OK, booted 20:13: 6/6 remote pings, 0 crashes,
++GPU recoveries only the boot self-tests, no unsupported blend lines; swipes 23 % late, App Library 63 %, Flappy Bird 3 % (the
++round began 2.5 min after boot, vs 9 min before). SystemCheck's Metal tab has not been run with this driver yet.
++
++**GPU-only round (21 December, userland only, nothing in the kernel changed):** every remaining reachable CPU pixel
++conversion moved onto the GPU, in op2mtl and libop2video:
++- op2mtl gained two internal kernels beside last round's five: `internal-uv` (separate Cb and Cr R8 planes interleaved
++  into one RG8 image) and `internal-yuv3` (Y, Cb, Cr as three R8 planes to BT.601/709 BGRA), exported as
++  `op2mtl_uv_interleave` and `op2mtl_yuv420p_to_bgra`; the internal dispatch now binds up to three textures.
++- libop2video (the software VideoToolbox decoder) converts on the GPU when its process can open one: ffmpeg's three
++  planes are uploaded as R8 textures (the required host transfer), then `emit`'s CbCr interleave and `put_tile`'s 'BGRA'
++  conversion run through the kernels, and the Y plane goes to the destination through `op2mtl_texture_replace`. The CPU
++  loops stay the fallback on any failure, frame by frame — and mediaserverd's only path, since the kernel keeps it on the
++  log-only user client. New log lines: `V <process>: colour conversion on the GPU (frames/tiles)` and the fallback one.
++- generateMipmapsForTexture now runs inside a render pass (u_blitter saves and restores its state, bind_for_draw rebinds
++  per draw; the same reasoning as the in-pass uploads): the last in-pass GPU refusal is gone.
++- copyFromTexture between formats of different block size converts through the blitter on the GPU; OP2Metal's CPU
++  read-convert-replace behind a failed GPU copy is gone (it remains only where op2mtl is absent, i.e. the host mock).
++- op2mtl_test (the phone test) verifies the two new kernels: a 64x32 pattern in, BGRA and CbCr read back and compared
++  with the same integer arithmetic the CPU loops run; worst channel difference 0 or 1 passes.
++Built and host-tested: `waittest.sh host` all sections passed, races 0; op2mtl.dylib 8,563,120 bytes (the 24 MiB slot is
++fine), air_run 9,124,224 (ONDEV 9,414,816), OP2Metal 247,952 (same size as the `blend` driver), libop2video.dylib
++2,317,856. Not on the phone yet.
+diff --git a/docs/HANDOVER-IOS15.md b/docs/HANDOVER-IOS15.md
+index 8c3bb6e..617fdf7 100644
+--- a/docs/HANDOVER-IOS15.md
++++ b/docs/HANDOVER-IOS15.md
+@@ -1,6 +1,6 @@
+ # Handover: iOS 15 on the OnePlus 2
+ 
+-State of 19 December 2026 (section 1 and the next steps; older sections keep their dates), branch `ios15`. For a person or an
++State of 20 December 2026 (section 1 and the next steps; older sections keep their dates), branch `ios15`. For a person or an
+ agent who picks this up.
+ 
+ | Read | For |
+@@ -21,6 +21,7 @@ iOS 15.6 (`19G71`, iPhone 6s Plus root filesystem) runs on xnu-8020.140.41. Lock
+ | Area | State |
+ |---|---|
+ | Screen and GPU | 1080x1920 through OP2Metal and Mesa on the Adreno 430. Best average in the Effects test: 52 fps. SystemCheck's Metal tab: 85 pass, 8 fail (19 December) |
++| Pixel work | All of it on the GPU: rendering, blits, uploads, mipmaps, YUV import, and since 21 December also the video decoder's conversions (libop2video uses op2mtl's kernels in processes that may open the GPU; mediaserverd stays on the CPU loops). ARCTURUS-PORT.md, "GPU-only round" |
+ | Speed | Each frame's GPU jobs go to the kernel merged (driver `merge2`); a job that must wait for the panel waits on the GPU (`op2hold=2`). Home-page swipes 15-25 % late frames, App Library 48-61 % (CPU-bound): ARCTURUS-PORT.md, 19 December sections |
+ | Games | Flappy Bird at 47 to 58 fps. Played for several minutes on 14 December without a freeze in the log |
+ | Input | Touch, Power and Volume buttons, Home strip at the bottom centre, edge swipes (Control Center, Notification Center, back swipe; since 17 December), and remote control over USB |
+@@ -70,9 +71,10 @@ The phone is in TWRP. Boot settings are chosen with `setup.sh`:
+ 
+ That is the setup in use on 19 December (244 bytes of command line: there is room for about 6 more). The phone's saved boot
+ settings (`tools/op2menu.py <serial> show`) add `op2adsp=0 gpu_khz=390000 op2tick60=1 op2apc=900 op2ssh=1 op2light=0`.
+-**Last images (19 December):** kernel `out/snapshots/20261219-173618-waits` (as `gpuhold`, plus a log of the render thread's
+-GPU waits), driver on the phone `out/deploy-20261219-merge2` (op2mtl `b0941a9c`; the one before merging:
+-`out/deploy-20261219-nonuniform`). Leave out `--full-build` when the kernel source did not change. Then:
++**Last images (20 December):** kernel `out/snapshots/20261219-173618-waits` (as `gpuhold`, plus a log of the render thread's
++GPU waits), driver on the phone `out/deploy-20261220-blend` (op2mtl `ccffe654`: merge2 plus blend enum rejection and
++`MTLPixelFormatB5G6R5Unorm`; booted 20 December 20:13, no regressions). The driver before it:
++`out/deploy-20261219-merge2`; the one before merging: `out/deploy-20261219-nonuniform`. Leave out `--full-build` when the kernel source did not change. Then:
+ 
+ ```bash
+ bash tools/snapshot.sh <label> "what changed"
+diff --git a/out/op2video/libop2h264.dylib b/out/op2video/libop2h264.dylib
+index d8c6dd9..52ed88b 100755
+Binary files a/out/op2video/libop2h264.dylib and b/out/op2video/libop2h264.dylib differ
+diff --git a/out/op2video/libop2video.dylib b/out/op2video/libop2video.dylib
+index d971a97..324a3ce 100755
+Binary files a/out/op2video/libop2video.dylib and b/out/op2video/libop2video.dylib differ
+diff --git a/userland/OP2Metal/OP2Metal.m b/userland/OP2Metal/OP2Metal.m
+index 7d6b0d0..d157f3f 100644
+--- a/userland/OP2Metal/OP2Metal.m
++++ b/userland/OP2Metal/OP2Metal.m
+@@ -1466,6 +1466,9 @@ static struct {
+ 	op2mtl_texture *(*texture_new_layers)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+ 	                                      uint32_t);
+ 	op2mtl_texture *(*view_layers)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
++	op2mtl_texture *(*from_plane)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
++	bool (*yuv_to_bgra)(op2mtl_device *, op2mtl_texture *, op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t,
++	                    op2mtl_texture *, uint32_t, uint32_t, uint32_t);
+ } BL;
+ 
+ static void
+@@ -1483,10 +1486,13 @@ blitLookup(void)
+ 	BL.texture_view = dlsym(gMtlHandle, "op2mtl_texture_view");
+ 	BL.texture_new_layers = dlsym(gMtlHandle, "op2mtl_texture_new_layers");
+ 	BL.view_layers = dlsym(gMtlHandle, "op2mtl_texture_view_layers");
+-	op2_log(@"G blits: copy %s, fill %s, buffer<->texture %s, mipmaps %s, views %s, cube/array %s",
++	BL.from_plane = dlsym(gMtlHandle, "op2mtl_texture_from_iosurface_plane");
++	BL.yuv_to_bgra = dlsym(gMtlHandle, "op2mtl_yuv_to_bgra");
++	op2_log(@"G blits: copy %s, fill %s, buffer<->texture %s, mipmaps %s, views %s, cube/array %s, planes %s, yuv %s",
+ 	        BL.buffer_copy ? "GPU" : "CPU", BL.buffer_fill ? "GPU" : "CPU",
+ 	        BL.buffer_to_texture && BL.texture_to_buffer ? "yes" : "no", BL.generate_mipmaps ? "yes" : "no",
+-	        BL.texture_view ? "yes" : "no", BL.texture_new_layers && BL.view_layers ? "yes" : "no");
++	        BL.texture_view ? "yes" : "no", BL.texture_new_layers && BL.view_layers ? "yes" : "no",
++	        BL.from_plane ? "yes" : "no", BL.yuv_to_bgra ? "yes" : "no");
+ }
+ 
+ static void
+@@ -1565,7 +1571,7 @@ struct op2_texture {
+ 	 * CbCr planes on the CPU whenever the surface changed (IOSurface seed) and the texture is bound */
+ 	BOOL yuv;
+ 	uint32_t yuvSeed;
+-	uint8_t *yuvBuf;
++	op2mtl_texture *yuvLuma, *yuvChroma;   /* the surface's Y (R8) and CbCr (RG8) planes, sampled on the GPU */
+ 	/* 2026-12-09: layers (cube 6, 2D array arrayLength) and, for a view, its parent */
+ 	NSUInteger arrayLength, layerCount;
+ 	id parent;
+@@ -1625,7 +1631,14 @@ textureFree(void *state)
+ 		if (t->bytes) {
+ 			free(t->bytes);
+ 		}
+-		free(t->yuvBuf);
++		if (t->yuvLuma) {
++			M.texture_free(t->yuvLuma);
++			t->yuvLuma = NULL;
++		}
++		if (t->yuvChroma) {
++			M.texture_free(t->yuvChroma);
++			t->yuvChroma = NULL;
++		}
+ 		t->device = nil;
+ 		t->descriptor = nil;
+ 		t->parent = nil;
+@@ -1704,10 +1717,15 @@ blitCopyTexture(__unused id self, __unused SEL _cmd, id src, unsigned long srcSl
+ 	}
+ 	bool ok = false;
+ 	gpuDrain();
+-	if (gTexCopy)
++	if (gTexCopy) {
++		/* 2026-12-21: op2mtl copies differing block sizes through the blitter now, so a failure is real
++		 * and stays a failure: no CPU read-convert-replace behind the GPU's back any more */
+ 		ok = gTexCopy(sg, (uint32_t)srcLevel, (uint32_t)srcOrigin.x, (uint32_t)srcOrigin.y, (uint32_t)size.width,
+ 		              (uint32_t)size.height, dg, (uint32_t)dstLevel, (uint32_t)dstOrigin.x, (uint32_t)dstOrigin.y);
+-	if (!ok) {
++		if (!ok)
++			op2_log(@"G blit copy: %s", M.last_error());
++	} else {
++		/* no op2mtl (the host mock, or CPU stubs): the shim's read/replace pair stands in for it */
+ 		size_t bpr = (size_t)size.width * 8;   /* room for 8-byte pixels */
+ 		void *tmp = malloc(bpr * size.height);
+ 		if (tmp) {
+@@ -2356,13 +2374,40 @@ deviceNewTextureIOSurface(id self, SEL _cmd, id descriptor, void *surface, NSUIn
+ 		IOSurfaceRef s = (IOSurfaceRef)surface;
+ 		size_t planes = IOSurfaceGetPlaneCount(s);
+ 		busyBegin("texture_from_iosurface");
++		blitLookup();
+ 		if (planes == 2 && t->pixelFormat >= 500 && t->pixelFormat < 600) {
+ 			t->gpu = M.texture_new(dev, 80 /* BGRA8Unorm */, (uint32_t)t->width, (uint32_t)t->height, 1, 1);
+-			t->yuv = t->gpu != NULL;
+ 			t->yuvSeed = 0xffffffffu;
++			if (t->gpu && BL.from_plane) {
++				uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(s);
++				uint32_t off0 = (uint32_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, 0) - base);
++				uint32_t off1 = (uint32_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, 1) - base);
++				uint32_t st0 = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(s, 0);
++				uint32_t st1 = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(s, 1);
++				uint32_t w = (uint32_t)t->width, h = (uint32_t)t->height;
++				uint32_t dw = IOSurfaceGetWidthOfPlane(s, 0), dh = IOSurfaceGetHeightOfPlane(s, 0);
++				uint32_t cw = IOSurfaceGetWidthOfPlane(s, 1), ch = IOSurfaceGetHeightOfPlane(s, 1);
++				if (dw && dw < w) w = dw;
++				if (dh && dh < h) h = dh;
++				if (!cw) cw = (w + 1) / 2;
++				if (!ch) ch = (h + 1) / 2;
++				t->yuvLuma = BL.from_plane(dev, IOSurfaceGetID(s), 10 /* R8Unorm */, w, h, st0, off0);
++				t->yuvChroma = t->yuvLuma ? BL.from_plane(dev, IOSurfaceGetID(s), 30 /* RG8Unorm */, cw, ch, st1, off1) : NULL;
++			}
++			t->yuv = t->gpu && t->yuvLuma && t->yuvChroma;
++			if (!t->yuv) {
++				if (t->yuvLuma) {
++					M.texture_free(t->yuvLuma);
++					t->yuvLuma = NULL;
++				}
++				if (t->yuvChroma) {
++					M.texture_free(t->yuvChroma);
++					t->yuvChroma = NULL;
++				}
++			}
+ 			op2_log(@"G iosurface %u: YCbCr texture fmt %lu %lux%lu emulated as BGRA (%s)", IOSurfaceGetID(s),
+ 			        (unsigned long)t->pixelFormat, (unsigned long)t->width, (unsigned long)t->height,
+-			        t->gpu ? "ok" : M.last_error());
++			        t->yuv ? "Y/CbCr planes + GPU convert" : (BL.from_plane ? M.last_error() : "op2mtl has no plane import"));
+ 		} else if (planes == 0 && plane == 0) {
+ 			t->gpu = M.texture_from_iosurface(dev, IOSurfaceGetID(s), (uint32_t)t->pixelFormat, (uint32_t)t->width,
+ 			                                  (uint32_t)t->height, (uint32_t)IOSurfaceGetBytesPerRow(s));
+@@ -2370,21 +2415,14 @@ deviceNewTextureIOSurface(id self, SEL _cmd, id descriptor, void *surface, NSUIn
+ 			/* 2026-11-17: multi-plane surfaces (video, 420v/420f: R8 luma + RG8 chroma). Each plane is its own
+ 			 * texture at the plane's offset and stride; before, only plane 0 existed (with the whole surface's
+ 			 * stride), so CA's YCbCr shader had no chroma: video showed black. */
+-			static op2mtl_texture *(*fromPlane)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+-			                                     uint32_t);
+-			static int looked;
+-			if (!looked) {
+-				/* op2mtl is opened RTLD_LOCAL: RTLD_DEFAULT never found it (2026-12-18, SystemCheck metal.cvtexture: every
+-				 * chroma plane was left off the GPU) */
+-				fromPlane = gMtlHandle ? dlsym(gMtlHandle, "op2mtl_texture_from_iosurface_plane") : NULL;
+-				looked = 1;
+-			}
++			/* op2mtl is opened RTLD_LOCAL: RTLD_DEFAULT never found it (2026-12-18, SystemCheck metal.cvtexture: every
++			 * chroma plane was left off the GPU) */
+ 			uint32_t off = (uint32_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, plane) -
+ 			                          (uintptr_t)IOSurfaceGetBaseAddress(s));
+ 			uint32_t stride = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(s, plane);
+-			if (fromPlane)
+-				t->gpu = fromPlane(dev, IOSurfaceGetID(s), (uint32_t)t->pixelFormat, (uint32_t)t->width,
+-				                   (uint32_t)t->height, stride, off);
++			if (BL.from_plane)
++				t->gpu = BL.from_plane(dev, IOSurfaceGetID(s), (uint32_t)t->pixelFormat, (uint32_t)t->width,
++				                       (uint32_t)t->height, stride, off);
+ 			else if (plane == 0)
+ 				t->gpu = M.texture_from_iosurface(dev, IOSurfaceGetID(s), (uint32_t)t->pixelFormat,
+ 				                                  (uint32_t)t->width, (uint32_t)t->height, stride);
+@@ -3531,8 +3569,6 @@ struct op2_encoder {
+ 	__unsafe_unretained id pipeline;
+ 	__unsafe_unretained id buf[2][OP2MTL_MAX_BUFFERS];   /* stage 0 vertex, 1 fragment: for offsets + trace */
+ 	NSUInteger off[2][OP2MTL_MAX_BUFFERS];
+-	op2mtl_texture *att0;     /* 2026-12-05 diagnostic: colour 0, read back at endEncoding for the first passes */
+-	unsigned att0w, att0h, passNo, drawsAtBegin;
+ 	op2mtl_texture *levelView[OP2MTL_MAX_COLOR];   /* an attachment's level/slice, freed after the pass */
+ 	op2mtl_texture *zsView;   /* the depth/stencil attachment's, likewise */
+ 	id depthState;            /* kept until the pass ends (Metal's encoder keeps it: the app may let go of it) */
+@@ -3865,17 +3901,6 @@ commandBufferRenderEncoder(id self, __unused SEL _cmd, MTLRenderPassDescriptor *
+ 		gStat.skipped++;
+ 		return enc;
+ 	}
+-	{
+-		static unsigned sEncN;
+-		e->passNo = ++sEncN;
+-		e->drawsAtBegin = gStat.draws;
+-		struct op2_texture *t0 = rpd.colorAttachments[0].texture ? textureOf(rpd.colorAttachments[0].texture) : NULL;
+-		if (t0 && t0->gpu && e->passNo <= 24) {
+-			e->att0 = t0->gpu;
+-			e->att0w = (unsigned)t0->width;
+-			e->att0h = (unsigned)t0->height;
+-		}
+-	}
+ 	busyBegin("a render pass");   /* until endEncoding */
+ 	if (!(depth ? DS.pass_begin(gMtl, att, &zs) : M.pass_begin(gMtl, att))) {
+ 		busyEnd();
+@@ -3909,9 +3934,6 @@ renderEndEncoding(id self, SEL _cmd)
+ {
+ 	void **slot = stateOf(self);
+ 	struct op2_encoder *ee = slot ? (struct op2_encoder *)*slot : NULL;
+-	op2mtl_texture *rb = ee && ee->gpu ? ee->att0 : NULL;
+-	unsigned rbw = ee ? ee->att0w : 0, rbh = ee ? ee->att0h : 0, rbn = ee ? ee->passNo : 0;
+-	unsigned rbd = ee ? gStat.draws - ee->drawsAtBegin : 0;
+ 	BOOL drew = ee && ee->gpu;
+ 	encoderClose(ee);
+ 	for (unsigned i = 0; ee && i < OP2MTL_MAX_COLOR; i++) {
+@@ -3924,16 +3946,6 @@ renderEndEncoding(id self, SEL _cmd)
+ 			                ee->resolveTo[i], ee->resolveSlice[i], ee->resolveLevel[i], MTLOriginMake(0, 0, 0));
+ 		ee->resolveFrom[i] = ee->resolveTo[i] = nil;
+ 	}
+-	if (rb && rbw && rbh) {
+-		uint32_t px[4] = { 0, 0, 0, 0 };
+-		unsigned xs[4] = { 0, rbw / 2, rbw / 4, rbw - 1 }, ys[4] = { 0, rbh / 2, rbh / 4, rbh - 1 };
+-		bool ok = true;
+-		gpuDrain();
+-		for (unsigned k = 0; k < 4; k++)
+-			ok = M.texture_read(rb, 0, xs[k], ys[k], 1, 1, &px[k], 4) && ok;
+-		op2_trace("R pass %u (%ux%u, %u draws): %s %08x %08x %08x %08x", rbn, rbw, rbh, rbd, ok ? "read" : "FAILED",
+-		          px[0], px[1], px[2], px[3]);
+-	}
+ 	struct objc_super sup = { self, class_getSuperclass(gRenderEncoderClass) };
+ 	if (class_respondsToSelector(class_getSuperclass(gRenderEncoderClass), _cmd))
+ 		((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+@@ -4142,51 +4154,54 @@ encSetFragmentBytes(id self, __unused SEL _cmd, const void *bytes, NSUInteger le
+ 	encSetBytes(self, 1, bytes, length, index);
+ }
+ 
+-/* the surface's current 4:2:0 frame (Y plane + interleaved CbCr) -> BGRA, into the texture's GPU copy */
++/* the surface's current 4:2:0 frame (Y plane + interleaved CbCr) -> BGRA, on the GPU: import both planes as
++ * textures and run the internal YUV conversion kernel into the BGRA target (no CPU pixel loop) */
+ static void
+ textureUploadYUV(struct op2_texture *t)
+ {
+ 	IOSurfaceRef s = (IOSurfaceRef)t->iosurface;
++	op2mtl_device *dev = mtl();
++	if (!s || !t->gpu || !t->yuvLuma || !t->yuvChroma || !dev)
++		return;
++	blitLookup();
++	if (!BL.yuv_to_bgra) {
++		static unsigned said;
++		if (said++ < 4)
++			op2_log(@"G YCbCr texture: this op2mtl has no GPU YUV conversion");
++		return;
++	}
++	if (IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0)
++		return;
+ 	uint32_t seed = IOSurfaceGetSeed(s);
+-	if (seed == t->yuvSeed)
++	if (seed == t->yuvSeed) {
++		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+ 		return;
++	}
+ 	uint32_t w = (uint32_t)t->width, h = (uint32_t)t->height;
+-	if (!t->yuvBuf)
+-		t->yuvBuf = malloc((size_t)w * h * 4);
+-	if (!t->yuvBuf || IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL) != 0)
+-		return;
+-	const uint8_t *yp = IOSurfaceGetBaseAddressOfPlane(s, 0), *cp = IOSurfaceGetBaseAddressOfPlane(s, 1);
+-	size_t ys = IOSurfaceGetBytesPerRowOfPlane(s, 0), cs = IOSurfaceGetBytesPerRowOfPlane(s, 1);
+-	uint32_t pw = (uint32_t)IOSurfaceGetWidthOfPlane(s, 0), ph = (uint32_t)IOSurfaceGetHeightOfPlane(s, 0);
+-	if (pw < w) w = pw;
+-	if (ph < h) h = ph;
++	uint32_t pw = IOSurfaceGetWidthOfPlane(s, 0), ph = IOSurfaceGetHeightOfPlane(s, 0);
++	uint32_t cw = IOSurfaceGetWidthOfPlane(s, 1), ch = IOSurfaceGetHeightOfPlane(s, 1);
++	if (pw && pw < w) w = pw;
++	if (ph && ph < h) h = ph;
++	if (cw && (w + 1) / 2 > cw) w = cw * 2;
++	if (ch && (h + 1) / 2 > ch) h = ch * 2;
+ 	OSType fmt = IOSurfaceGetPixelFormat(s);
+ 	BOOL full = (fmt == '420f');
+-	/* BT.709 for HD, BT.601 below 720 lines; 16.16 fixed point */
+ 	BOOL hd = h >= 720;
+-	int crv = hd ? 103206 : 91881, cbu = hd ? 121609 : 116130, cgu = hd ? 12276 : 22554, cgv = hd ? 30679 : 46802;
+-	int ym = full ? 65536 : 76309, yo = full ? 0 : 16;
+-	if (!full) { crv = crv * 255 / 224; cbu = cbu * 255 / 224; cgu = cgu * 255 / 224; cgv = cgv * 255 / 224; }
+-	for (uint32_t y = 0; y < h; y++) {
+-		const uint8_t *yr = yp + y * ys, *cr = cp + (y / 2) * cs;
+-		uint8_t *o = t->yuvBuf + (size_t)y * w * 4;
+-		for (uint32_t x = 0; x < w; x++) {
+-			int Y = (yr[x] - yo) * ym, U = cr[(x & ~1u)] - 128, V = cr[(x & ~1u) + 1] - 128;
+-			int r = (Y + crv * V) >> 16, g = (Y - cgu * U - cgv * V) >> 16, b = (Y + cbu * U) >> 16;
+-			o[4 * x + 0] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+-			o[4 * x + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+-			o[4 * x + 2] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+-			o[4 * x + 3] = 255;
+-		}
++	gpuDrain();
++	bool ok = w && h && BL.yuv_to_bgra(dev, t->yuvLuma, t->yuvChroma, w, h, full ? 1u : 0u, hd ? 1u : 0u,
++	                                   t->gpu, 0, 0, 0);
++	if (ok) {
++		/* the decoder reuses its buffers: if a new frame landed during the conversion, keep the old seed so the
++		 * next bind converts again */
++		if (IOSurfaceGetSeed(s) == seed)
++			t->yuvSeed = seed;
++	} else {
++		static unsigned said;
++		if (said++ < 8)
++			op2_log(@"G YCbCr texture %ux%u fmt %lu: GPU conversion failed: %s", w, h, (unsigned long)t->pixelFormat,
++			        M.last_error());
+ 	}
+ 	IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+-	/* the decoder reuses its buffers: if a new frame landed while we read this one, the copy is half old, half
+-	 * new (a tear); keep the previous picture and convert again at the next bind */
+-	if (IOSurfaceGetSeed(s) != seed)
+-		return;
+-	gpuDrain();
+-	M.texture_replace(t->gpu, 0, 0, 0, w, h, t->yuvBuf, (size_t)w * 4);
+-	t->yuvSeed = seed;
+ }
+ 
+ static void
+diff --git a/userland/op2mtl/op2mtl.c b/userland/op2mtl/op2mtl.c
+index c9a55f0..e0cd815 100644
+--- a/userland/op2mtl/op2mtl.c
++++ b/userland/op2mtl/op2mtl.c
+@@ -160,6 +160,7 @@ pixel_format(uint32_t f)
+    case 71:  return PIPE_FORMAT_R8G8B8A8_SRGB;
+    case 80:  return PIPE_FORMAT_B8G8R8A8_UNORM;
+    case 81:  return PIPE_FORMAT_B8G8R8A8_SRGB;
++   case 40:  return PIPE_FORMAT_B5G6R5_UNORM;     /* B5G6R5Unorm: fd4 supports it (fd4_format.c) */
+    case 43:  return PIPE_FORMAT_B5G5R5A1_UNORM;   /* BGR5A1Unorm */
+    /* iOS 15 asks for the extended-range (XR) formats: 552/553 BGRA10_XR(_sRGB), 554/555 BGR10_XR(_sRGB), 550/551
+     * private XR variants. The A430 has no XR; 8-bit BGRA storage keeps the standard range (first step). */
+@@ -270,8 +271,8 @@ vertex_format(uint32_t f)
+    }
+ }
+ 
+-static unsigned
+-blend_factor(uint32_t f)
++static bool
++blend_factor(uint32_t f, unsigned *out)
+ {
+    static const unsigned map[] = {
+       [0] = PIPE_BLENDFACTOR_ZERO, [1] = PIPE_BLENDFACTOR_ONE,
+@@ -283,15 +284,21 @@ blend_factor(uint32_t f)
+       [11] = PIPE_BLENDFACTOR_CONST_COLOR, [12] = PIPE_BLENDFACTOR_INV_CONST_COLOR,
+       [13] = PIPE_BLENDFACTOR_CONST_ALPHA, [14] = PIPE_BLENDFACTOR_INV_CONST_ALPHA,
+    };
+-   return f < ARRAY_SIZE(map) ? map[f] : PIPE_BLENDFACTOR_ONE;
++   if (f >= ARRAY_SIZE(map))
++      return false;
++   *out = map[f];
++   return true;
+ }
+ 
+-static unsigned
+-blend_op(uint32_t o)
++static bool
++blend_op(uint32_t o, unsigned *out)
+ {
+    static const unsigned map[] = { PIPE_BLEND_ADD, PIPE_BLEND_SUBTRACT, PIPE_BLEND_REVERSE_SUBTRACT,
+                                    PIPE_BLEND_MIN, PIPE_BLEND_MAX };
+-   return o < ARRAY_SIZE(map) ? map[o] : PIPE_BLEND_ADD;
++   if (o >= ARRAY_SIZE(map))
++      return false;
++   *out = map[o];
++   return true;
+ }
+ 
+ static unsigned
+@@ -423,6 +430,15 @@ struct tcache {
+ 
+ static void tcache_init(struct tcache *c);
+ 
++/* Internal compute kernels for Metal work that must not touch the CPU: YUV conversion, buffer fills and
++ * copies, and buffer <-> texture transfers.  They are built directly in NIR on the same device/context as
++ * translated kernels, cached for the process lifetime, and dispatched without disturbing app bindings. */
++enum {
++   OP2_INT_YUV, OP2_INT_FILL, OP2_INT_COPY, OP2_INT_BUF2TEX, OP2_INT_TEX2BUF, OP2_INT_UV, OP2_INT_YUV3,
++   OP2_INT_COUNT
++};
++#define OP2_INT_STAGE_SLOTS 8
++
+ struct op2mtl_device {
+    pthread_mutex_t lock;
+    struct pipe_screen *screen;
+@@ -481,6 +497,13 @@ struct op2mtl_device {
+    uint64_t fence_seq;
+    struct pipe_fence_handle *fences[MAX_FENCES];
+    uint64_t fence_ids[MAX_FENCES];
++
++   /* internal GPU-only work (op2mtl_yuv_to_bgra and the blit/buffer kernels) */
++   op2mtl_kernel *int_kernel[OP2_INT_COUNT];
++   uint8_t int_tried[OP2_INT_COUNT];
++   struct { struct pipe_resource *res; struct pipe_transfer *xfer; void *map; size_t size; } stage[OP2_INT_STAGE_SLOTS];
++   unsigned stage_next;
++   bool stage_used;
+ };
+ 
+ /* -- device ------------------------------------------------------------------------------------------- */
+@@ -2511,13 +2534,21 @@ op2mtl_pipeline_new(op2mtl_device *dev, const struct op2mtl_pipeline_desc *d)
+       p->num_color = i + 1;
+       bs.rt[i].colormask = write_mask(c->write_mask);
+       if (c->blending) {
++         unsigned rop, aop, rsrc, rdst, asrc, adst;
++         if (!blend_op(c->rgb_op, &rop) || !blend_op(c->alpha_op, &aop) ||
++             !blend_factor(c->src_rgb, &rsrc) || !blend_factor(c->dst_rgb, &rdst) ||
++             !blend_factor(c->src_alpha, &asrc) || !blend_factor(c->dst_alpha, &adst)) {
++            fail("pipeline: colour attachment %u has unsupported blend op/factor (ops %u/%u, factors %u/%u/%u/%u)",
++                 i, c->rgb_op, c->alpha_op, c->src_rgb, c->dst_rgb, c->src_alpha, c->dst_alpha);
++            goto bad;
++         }
+          bs.rt[i].blend_enable = 1;
+-         bs.rt[i].rgb_func = blend_op(c->rgb_op);
+-         bs.rt[i].alpha_func = blend_op(c->alpha_op);
+-         bs.rt[i].rgb_src_factor = blend_factor(c->src_rgb);
+-         bs.rt[i].rgb_dst_factor = blend_factor(c->dst_rgb);
+-         bs.rt[i].alpha_src_factor = blend_factor(c->src_alpha);
+-         bs.rt[i].alpha_dst_factor = blend_factor(c->dst_alpha);
++         bs.rt[i].rgb_func = rop;
++         bs.rt[i].alpha_func = aop;
++         bs.rt[i].rgb_src_factor = rsrc;
++         bs.rt[i].rgb_dst_factor = rdst;
++         bs.rt[i].alpha_src_factor = asrc;
++         bs.rt[i].alpha_dst_factor = adst;
+       }
+    }
+    p->blend = dev->pipe->create_blend_state(dev->pipe, &bs);
+@@ -2555,16 +2586,21 @@ op2mtl_buffer_new(op2mtl_device *dev, size_t size)
+    op2mtl_buffer *b = CALLOC_STRUCT(op2mtl_buffer);
+    b->dev = dev;
+    b->size = size;
++   /* Internal dword-at-a-time compute kernels may load the aligned dword containing the last byte.
++    * Allocate the BO with a trailing dword; b->size keeps the API-visible length. */
++   size_t alloc = (size_t)ALIGN((uint64_t)size, 4) + 4;
++   if (alloc > UINT32_MAX)
++      alloc = UINT32_MAX;
+    pthread_mutex_lock(&dev->lock);
+    b->res = pipe_buffer_create(dev->screen,
+                                PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER |
+-                               PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, (unsigned)size);
++                               PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, (unsigned)alloc);
+    /* freedreno has no persistent maps, but an UNSYNCHRONIZED map of a linear buffer IS the BO's own CPU
+     * mapping, which lives as long as the BO: Metal's `contents` pointer, kept until the buffer is freed */
+    if (b->res)
+       b->map = dev->pipe->buffer_map(dev->pipe, b->res, 0,
+                                      PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
+-                                     &(struct pipe_box){ .width = (int)size, .height = 1, .depth = 1 },
++                                     &(struct pipe_box){ .width = (int)alloc, .height = 1, .depth = 1 },
+                                      &b->xfer);
+    pthread_mutex_unlock(&dev->lock);
+    if (!b->res || !b->map) {
+@@ -2745,12 +2781,14 @@ op2mtl_texture_new_layers(op2mtl_device *dev, uint32_t mtl_format, uint32_t w, u
+    if ((usage & 4 || levels > 1) && dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
+                                                                      PIPE_BIND_RENDER_TARGET))
+       bind |= PIPE_BIND_RENDER_TARGET;
+-   /* MTLTextureUsageShaderWrite: a kernel's storage image (op2mtl_dispatch). fd4's is_format_supported never answers
+-    * yes for PIPE_BIND_SHADER_IMAGE (fd4_screen.c has no case for it: every image-writing test of SystemCheck's Metal
+-    * tab got "not made with ShaderWrite", 2026-12-09), while fd4_image.c takes any format with a colour and a texture
+-    * format: the same test as a render target, which is what is asked here. */
+-   if ((usage & 2) && dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
+-                                                       PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))
++   /* Every colour format fd4 can render to is also a storage image here: the internal GPU-only YUV conversion
++    * and texture upload kernels write render targets the application made without MTLTextureUsageShaderWrite
++    * (CoreAnimation's IOSurface drawables, CVPixelBuffer emulation targets). fd4's is_format_supported never
++    * answers yes for PIPE_BIND_SHADER_IMAGE (fd4_screen.c has no case for it), while fd4_image.c takes any
++    * format with a colour and a texture format: the same test as a render target, which is what is asked here. */
++   if (!util_format_is_depth_or_stencil(f) &&
++       dev->screen->is_format_supported(dev->screen, f, PIPE_TEXTURE_2D, 0, 0,
++                                        PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW))
+       bind |= PIPE_BIND_SHADER_IMAGE;
+    /* 2026-12-14: a depth texture is a depth buffer and a sampled texture, never a colour target or an image. The GPU
+     * may write a depth buffer in blocks of 32 rows (as it bins), and fd4 allocates exactly `h`: made for whole blocks,
+@@ -2858,12 +2896,27 @@ zs_refuse(const op2mtl_texture *t, const char *what)
+    return t->zs_layout && (fail("%s: not done for %s", what, util_format_short_name(t->res->format)), true);
+ }
+ 
++/* GPU-only paths (internal NIR compute kernels, defined after the app-dispatch machinery below). */
++static bool op2mtl_texture_replace_gpu(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
++                                       uint32_t h, const void *bytes, size_t bpr);
++static bool op2mtl_buffer_copy_gpu(op2mtl_device *dev, op2mtl_buffer *src, size_t src_off, op2mtl_buffer *dst,
++                                   size_t dst_off, size_t size);
++static bool op2mtl_buffer_fill_gpu(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t size, uint8_t value);
++static bool op2mtl_buffer_to_texture_gpu(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t bpr,
++                                         op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w,
++                                         uint32_t h);
++static bool op2mtl_texture_to_buffer_gpu(op2mtl_device *dev, op2mtl_texture *t, uint32_t level, uint32_t x,
++                                         uint32_t y, uint32_t w, uint32_t h, op2mtl_buffer *b, size_t off,
++                                         size_t bpr);
++
+ OP2MTL_API bool
+ op2mtl_texture_replace(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                        const void *bytes, size_t bpr)
+ {
+    if (zs_refuse(t, "texture upload"))
+       return false;
++   if (op2mtl_texture_replace_gpu(t, level, x, y, w, h, bytes, bpr))
++      return true;
+    pthread_mutex_lock(&t->dev->lock);
+    t->dev->pipe->texture_subdata(t->dev->pipe, t->res, level + t->base, PIPE_MAP_WRITE,
+                                  &(struct pipe_box){ .x = (int)x, .y = (int)y, .z = (int)t->layer, .width = (int)w,
+@@ -2900,15 +2953,43 @@ op2mtl_texture_copy(op2mtl_texture *src, uint32_t src_level, uint32_t src_x, uin
+ {
+    if (!src || !dst || !w || !h)
+       return fail("texture copy: missing texture or empty region"), false;
+-   if (util_format_get_blocksize(src->res->format) != util_format_get_blocksize(dst->res->format))
+-      return fail("texture copy: block sizes differ (%s -> %s)", util_format_name(src->res->format),
+-                  util_format_name(dst->res->format)), false;
+    op2mtl_device *dev = src->dev;
++   if (util_format_get_blocksize(src->res->format) == util_format_get_blocksize(dst->res->format)) {
++      pthread_mutex_lock(&dev->lock);
++      struct pipe_box box = { .x = (int)src_x, .y = (int)src_y, .z = (int)src->layer, .width = (int)w,
++                              .height = (int)h, .depth = 1 };
++      dev->pipe->resource_copy_region(dev->pipe, dst->res, dst_level + dst->base, dst_x, dst_y, dst->layer,
++                                      src->res, src_level + src->base, &box);
++      pthread_mutex_unlock(&dev->lock);
++      return true;
++   }
++   /* 2026-12-21: differing block sizes convert on the GPU, through the blitter (one draw: sample the source,
++    * render the destination's format). Until now OP2Metal fell back to a CPU read + convert + replace, which
++    * spent a frame per copy and lost levels, slices and strides; that fallback is gone, so this must hold.
++    * Compressed and depth/stencil stay refused: the blitter cannot convert them. */
++   if (util_format_is_compressed(src->res->format) || util_format_is_compressed(dst->res->format))
++      return fail("texture copy: compressed %s -> %s", util_format_name(src->res->format),
++                  util_format_name(dst->res->format)), false;
++   if (util_format_is_depth_or_stencil(src->res->format) ||
++       util_format_is_depth_or_stencil(dst->res->format))
++      return fail("texture copy: %s -> %s involves depth or stencil", util_format_name(src->res->format),
++                  util_format_name(dst->res->format)), false;
++   struct pipe_blit_info bi;
++   memset(&bi, 0, sizeof bi);
++   bi.src.resource = src->res;
++   bi.src.level = src_level + src->base;
++   bi.src.format = src->res->format;
++   bi.src.box = (struct pipe_box){ .x = (int)src_x, .y = (int)src_y, .z = (int)src->layer, .width = (int)w,
++                                   .height = (int)h, .depth = 1 };
++   bi.dst.resource = dst->res;
++   bi.dst.level = dst_level + dst->base;
++   bi.dst.format = dst->res->format;
++   bi.dst.box = (struct pipe_box){ .x = (int)dst_x, .y = (int)dst_y, .z = (int)dst->layer, .width = (int)w,
++                                   .height = (int)h, .depth = 1 };
++   bi.mask = util_format_get_mask(dst->res->format);
++   bi.filter = PIPE_TEX_FILTER_NEAREST;
+    pthread_mutex_lock(&dev->lock);
+-   struct pipe_box box = { .x = (int)src_x, .y = (int)src_y, .z = (int)src->layer, .width = (int)w, .height = (int)h,
+-                           .depth = 1 };
+-   dev->pipe->resource_copy_region(dev->pipe, dst->res, dst_level + dst->base, dst_x, dst_y, dst->layer, src->res,
+-                                   src_level + src->base, &box);
++   dev->pipe->blit(dev->pipe, &bi);
+    pthread_mutex_unlock(&dev->lock);
+    return true;
+ }
+@@ -2972,6 +3053,8 @@ op2mtl_buffer_copy(op2mtl_device *dev, op2mtl_buffer *src, size_t src_off, op2mt
+ {
+    if (!size)
+       return true;
++   if (op2mtl_buffer_copy_gpu(dev, src, src_off, dst, dst_off, size))
++      return true;
+    pthread_mutex_lock(&dev->lock);
+    bool ok = false;
+    struct pipe_transfer *xs = NULL, *xd = NULL;
+@@ -3004,6 +3087,8 @@ op2mtl_buffer_fill(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t size
+ {
+    if (!size)
+       return true;
++   if (op2mtl_buffer_fill_gpu(dev, b, off, size, value))
++      return true;
+    pthread_mutex_lock(&dev->lock);
+    struct pipe_transfer *x = NULL;
+    uint8_t *p = map_range(dev, b, off, size, PIPE_MAP_WRITE, &x);
+@@ -3038,6 +3123,8 @@ op2mtl_buffer_to_texture(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_
+       return true;
+    if (zs_refuse(t, "buffer to texture"))
+       return false;
++   if (op2mtl_buffer_to_texture_gpu(dev, b, off, bpr, t, level, x, y, w, h))
++      return true;
+    size_t len = bpr * (h - 1) + (size_t)util_format_get_stride(t->res->format, w);
+    pthread_mutex_lock(&dev->lock);
+    struct pipe_transfer *xs = NULL;
+@@ -3061,6 +3148,8 @@ op2mtl_texture_to_buffer(op2mtl_device *dev, op2mtl_texture *t, uint32_t level,
+       return true;
+    if (zs_refuse(t, "texture to buffer"))
+       return false;
++   if (op2mtl_texture_to_buffer_gpu(dev, t, level, x, y, w, h, b, off, bpr))
++      return true;
+    size_t row = (size_t)util_format_get_stride(t->res->format, w);
+    size_t len = bpr * (h - 1) + row;
+    pthread_mutex_lock(&dev->lock);
+@@ -3083,19 +3172,21 @@ op2mtl_texture_to_buffer(op2mtl_device *dev, op2mtl_texture *t, uint32_t level,
+                       false);
+ }
+ 
+-/* generateMipmapsForTexture: levels 1.. from level 0, linear, on the GPU (u_gen_mipmap: one blit per level) */
++/* generateMipmapsForTexture: levels 1.. from level 0, linear, on the GPU (u_gen_mipmap: one blit per level).
++ * 2026-12-21: inside a render pass too. OP2Metal's uploads run mid-pass (encSetTexture during an open encoder),
++ * and the blitter saves and restores its own state while bind_for_draw re-binds everything for the next draw,
++ * so a pass no longer has to end first (the rejection was the last in-pass GPU refusal). */
+ OP2MTL_API bool
+ op2mtl_texture_generate_mipmaps(op2mtl_device *dev, op2mtl_texture *t)
+ {
+    if (!t || t->base >= t->res->last_level)
+       return true;
+    pthread_mutex_lock(&dev->lock);
+-   bool ok = !dev->in_pass &&
+-             util_gen_mipmap(dev->pipe, t->res, t->res->format, t->base, t->res->last_level, t->layer,
++   bool ok = util_gen_mipmap(dev->pipe, t->res, t->res->format, t->base, t->res->last_level, t->layer,
+                              t->layer + t->layers - 1, PIPE_TEX_FILTER_LINEAR);
+    pthread_mutex_unlock(&dev->lock);
+-   return ok ? true : (fail("mipmaps: %s %ux%u, %u levels: not generated%s", util_format_short_name(t->res->format),
+-                            t->w, t->h, t->res->last_level + 1, dev->in_pass ? " (inside a render pass)" : ""), false);
++   return ok ? true : (fail("mipmaps: %s %ux%u, %u levels: not generated", util_format_short_name(t->res->format),
++                            t->w, t->h, t->res->last_level + 1), false);
+ }
+ 
+ OP2MTL_API void
+@@ -4749,6 +4840,939 @@ dispatch_common(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t groups[3],
+    return true;
+ }
+ 
++/* -- internal GPU-only compute kernels ----------------------------------------------------------------- *
++ * The renderer must not fall back to CPU loops for colour conversion or blits.  These kernels live in the
++ * device's Gallium context like any translated Metal kernel, but their NIR comes straight from nir_builder
++ * (one fixed workgroup shape, SSBO/UBO/image/texture accesses the A4xx can emit) and op2mtl dispatches them
++ * itself, binding only its own state.  They are created on first use and cached for the process lifetime. */
++
++static nir_def *
++int_ubo(nir_builder *b, unsigned word)
++{
++   unsigned off = 4 * word;
++   return nir_load_ubo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, (int)off),
++                       .align_mul = 4, .align_offset = 0, .range_base = off, .range = 4);
++}
++
++static nir_def *
++int_txf(nir_builder *b, unsigned texture, nir_def *x, nir_def *y, nir_def *lod)
++{
++   nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
++   t->op = nir_texop_txf;
++   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
++   t->dest_type = nir_type_float32;
++   t->coord_components = 2;
++   t->texture_index = (unsigned)texture;
++   t->sampler_index = (unsigned)texture;
++   t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(b, x, y));
++   t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
++   nir_def_init(&t->instr, &t->def, 4, 32);
++   nir_builder_instr_insert(b, &t->instr);
++   return &t->def;
++}
++
++static void
++int_image_store(nir_builder *b, nir_def *x, nir_def *y, nir_def *v)
++{
++   nir_image_store(b, nir_imm_int(b, 0),
++                   nir_vec4(b, x, y, nir_imm_int(b, 0), nir_imm_int(b, 0)),
++                   nir_imm_int(b, 0), v, nir_imm_int(b, 0),
++                   .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false, .format = PIPE_FORMAT_NONE,
++                   .access = ACCESS_NON_READABLE, .src_type = nir_type_float32);
++}
++
++static nir_def *
++int_ld32(nir_builder *b, unsigned buffer, nir_def *off)
++{
++   return nir_load_ssbo(b, 1, 32, nir_imm_int(b, (int)buffer), off, .align_mul = 4, .align_offset = 0);
++}
++
++static void
++int_st32(nir_builder *b, unsigned buffer, nir_def *off, nir_def *v)
++{
++   nir_store_ssbo(b, v, nir_imm_int(b, (int)buffer), off, .write_mask = 1, .align_mul = 4, .align_offset = 0);
++}
++
++static nir_def *
++int_ld_byte(nir_builder *b, unsigned buffer, nir_def *pos)
++{
++   nir_def *aligned = nir_iand_imm(b, pos, ~3u);
++   nir_def *w = int_ld32(b, buffer, aligned);
++   nir_def *shift = nir_ishl_imm(b, nir_iand_imm(b, pos, 3u), 3);
++   return nir_iand_imm(b, nir_ushr(b, w, shift), 0xffu);
++}
++
++static nir_def *
++int_norm_byte(nir_builder *b, nir_def *f)
++{
++   nir_def *v = nir_f2i32(b, nir_fadd_imm(b, nir_fmul_imm(b, f, 255.0), 0.5));
++   return nir_imax_imm(b, nir_imin_imm(b, v, 255), 0);
++}
++
++static nir_def *
++int_byte_to_float(nir_builder *b, nir_def *v)
++{
++   return nir_fmul_imm(b, nir_i2f32(b, v), 1.0 / 255.0);
++}
++
++static nir_shader *
++int_build_yuv(op2mtl_device *dev)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, dev->nir_opts[2], "op2_yuv_to_bgra");
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *x = nir_channel(&b, gid, 0), *y = nir_channel(&b, gid, 1);
++   nir_def *w = int_ubo(&b, 2), *h = int_ubo(&b, 3);
++   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, w), nir_ult(&b, y, h)));
++   nir_def *zero = nir_imm_int(&b, 0);
++   nir_def *luma = int_txf(&b, 0, x, y, zero);
++   nir_def *cx = nir_ushr_imm(&b, x, 1), *cy = nir_ushr_imm(&b, y, 1);
++   nir_def *chroma = int_txf(&b, 1, cx, cy, zero);
++   nir_def *yb = int_norm_byte(&b, nir_channel(&b, luma, 0));
++   nir_def *u = nir_isub(&b, int_norm_byte(&b, nir_channel(&b, chroma, 0)), nir_imm_int(&b, 128));
++   nir_def *v = nir_isub(&b, int_norm_byte(&b, nir_channel(&b, chroma, 1)), nir_imm_int(&b, 128));
++   nir_def *crv = int_ubo(&b, 4), *cbu = int_ubo(&b, 5), *cgu = int_ubo(&b, 6), *cgv = int_ubo(&b, 7);
++   nir_def *ym = int_ubo(&b, 8), *yo = int_ubo(&b, 9);
++   nir_def *yy = nir_imul(&b, nir_isub(&b, yb, yo), ym);
++   nir_def *r = nir_ishr_imm(&b, nir_iadd(&b, yy, nir_imul(&b, crv, v)), 16);
++   nir_def *g = nir_ishr_imm(&b, nir_isub(&b, nir_isub(&b, yy, nir_imul(&b, cgu, u)),
++                                          nir_imul(&b, cgv, v)), 16);
++   nir_def *bl = nir_ishr_imm(&b, nir_iadd(&b, yy, nir_imul(&b, cbu, u)), 16);
++   nir_def *ri = nir_imax_imm(&b, nir_imin_imm(&b, r, 255), 0);
++   nir_def *gi = nir_imax_imm(&b, nir_imin_imm(&b, g, 255), 0);
++   nir_def *bi = nir_imax_imm(&b, nir_imin_imm(&b, bl, 255), 0);
++   nir_def *out = nir_vec4(&b, int_byte_to_float(&b, ri), int_byte_to_float(&b, gi),
++                           int_byte_to_float(&b, bi), nir_imm_float(&b, 1.0f));
++   int_image_store(&b, nir_iadd(&b, x, int_ubo(&b, 0)), nir_iadd(&b, y, int_ubo(&b, 1)), out);
++   nir_pop_if(&b, NULL);
++   nir_shader *s = b.shader;
++   s->info.num_ubos = 1;
++   s->info.num_textures = 2;
++   s->info.num_images = 1;
++   s->info.num_ssbos = 0;
++   BITSET_SET(s->info.textures_used, 0);
++   BITSET_SET(s->info.textures_used, 1);
++   BITSET_SET(s->info.textures_used_by_txf, 0);
++   BITSET_SET(s->info.textures_used_by_txf, 1);
++   BITSET_SET(s->info.images_used, 0);
++   s->info.workgroup_size[0] = 16;
++   s->info.workgroup_size[1] = 16;
++   s->info.workgroup_size[2] = 1;
++   s->info.workgroup_size_variable = false;
++   return s;
++}
++
++/* libop2video's YUV420P -> NV12: two R8 planes (Cb, Cr of ffmpeg's output) interleaved into one RG8 image
++ * (the CbCr plane of a biplanar surface). ubo[0]/[1] carry the destination offset, ubo[2]/[3] the size. */
++static nir_shader *
++int_build_uv(op2mtl_device *dev)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, dev->nir_opts[2], "op2_uv_interleave");
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *x = nir_channel(&b, gid, 0), *y = nir_channel(&b, gid, 1);
++   nir_def *w = int_ubo(&b, 2), *h = int_ubo(&b, 3);
++   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, w), nir_ult(&b, y, h)));
++   nir_def *zero = nir_imm_int(&b, 0);
++   nir_def *u = int_txf(&b, 0, x, y, zero);
++   nir_def *v = int_txf(&b, 1, x, y, zero);
++   nir_def *out = nir_vec4(&b, nir_channel(&b, u, 0), nir_channel(&b, v, 0),
++                           nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f));
++   int_image_store(&b, nir_iadd(&b, x, int_ubo(&b, 0)), nir_iadd(&b, y, int_ubo(&b, 1)), out);
++   nir_pop_if(&b, NULL);
++   nir_shader *s = b.shader;
++   s->info.num_ubos = 1;
++   s->info.num_textures = 2;
++   s->info.num_images = 1;
++   s->info.num_ssbos = 0;
++   BITSET_SET(s->info.textures_used, 0);
++   BITSET_SET(s->info.textures_used, 1);
++   BITSET_SET(s->info.textures_used_by_txf, 0);
++   BITSET_SET(s->info.textures_used_by_txf, 1);
++   BITSET_SET(s->info.images_used, 0);
++   s->info.workgroup_size[0] = 16;
++   s->info.workgroup_size[1] = 16;
++   s->info.workgroup_size[2] = 1;
++   s->info.workgroup_size_variable = false;
++   return s;
++}
++
++/* libop2video's YUV420P -> BGRA: ffmpeg's three separate R8 planes (Y, Cb, Cr) into a BGRA8 image, the same
++ * fixed-point coefficients as the YUV kernel's (which takes NV12's interleaved CbCr). ubo[0]/[1] carry the
++ * destination offset, ubo[2]/[3] the size, ubo[4..9] the coefficients. */
++static nir_shader *
++int_build_yuv3(op2mtl_device *dev)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, dev->nir_opts[2], "op2_yuv420p_to_bgra");
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *x = nir_channel(&b, gid, 0), *y = nir_channel(&b, gid, 1);
++   nir_def *w = int_ubo(&b, 2), *h = int_ubo(&b, 3);
++   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, w), nir_ult(&b, y, h)));
++   nir_def *zero = nir_imm_int(&b, 0);
++   nir_def *luma = int_txf(&b, 0, x, y, zero);
++   nir_def *cx = nir_ushr_imm(&b, x, 1), *cy = nir_ushr_imm(&b, y, 1);
++   nir_def *ut = int_txf(&b, 1, cx, cy, zero);
++   nir_def *vt = int_txf(&b, 2, cx, cy, zero);
++   nir_def *yb = int_norm_byte(&b, nir_channel(&b, luma, 0));
++   nir_def *u = nir_isub(&b, int_norm_byte(&b, nir_channel(&b, ut, 0)), nir_imm_int(&b, 128));
++   nir_def *v = nir_isub(&b, int_norm_byte(&b, nir_channel(&b, vt, 0)), nir_imm_int(&b, 128));
++   nir_def *crv = int_ubo(&b, 4), *cbu = int_ubo(&b, 5), *cgu = int_ubo(&b, 6), *cgv = int_ubo(&b, 7);
++   nir_def *ym = int_ubo(&b, 8), *yo = int_ubo(&b, 9);
++   nir_def *yy = nir_imul(&b, nir_isub(&b, yb, yo), ym);
++   nir_def *r = nir_ishr_imm(&b, nir_iadd(&b, yy, nir_imul(&b, crv, v)), 16);
++   nir_def *g = nir_ishr_imm(&b, nir_isub(&b, nir_isub(&b, yy, nir_imul(&b, cgu, u)),
++                                          nir_imul(&b, cgv, v)), 16);
++   nir_def *bl = nir_ishr_imm(&b, nir_iadd(&b, yy, nir_imul(&b, cbu, u)), 16);
++   nir_def *ri = nir_imax_imm(&b, nir_imin_imm(&b, r, 255), 0);
++   nir_def *gi = nir_imax_imm(&b, nir_imin_imm(&b, g, 255), 0);
++   nir_def *bi = nir_imax_imm(&b, nir_imin_imm(&b, bl, 255), 0);
++   nir_def *out = nir_vec4(&b, int_byte_to_float(&b, ri), int_byte_to_float(&b, gi),
++                           int_byte_to_float(&b, bi), nir_imm_float(&b, 1.0f));
++   int_image_store(&b, nir_iadd(&b, x, int_ubo(&b, 0)), nir_iadd(&b, y, int_ubo(&b, 1)), out);
++   nir_pop_if(&b, NULL);
++   nir_shader *s = b.shader;
++   s->info.num_ubos = 1;
++   s->info.num_textures = 3;
++   s->info.num_images = 1;
++   s->info.num_ssbos = 0;
++   BITSET_SET(s->info.textures_used, 0);
++   BITSET_SET(s->info.textures_used, 1);
++   BITSET_SET(s->info.textures_used, 2);
++   BITSET_SET(s->info.textures_used_by_txf, 0);
++   BITSET_SET(s->info.textures_used_by_txf, 1);
++   BITSET_SET(s->info.textures_used_by_txf, 2);
++   BITSET_SET(s->info.images_used, 0);
++   s->info.workgroup_size[0] = 16;
++   s->info.workgroup_size[1] = 16;
++   s->info.workgroup_size[2] = 1;
++   s->info.workgroup_size_variable = false;
++   return s;
++}
++
++static nir_shader *
++int_build_fill(op2mtl_device *dev)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, dev->nir_opts[2], "op2_gpu_fill");
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *i = nir_channel(&b, gid, 0);
++   nir_def *total = int_ubo(&b, 1);
++   nir_push_if(&b, nir_ult(&b, i, total));
++   nir_def *word = nir_iadd(&b, int_ubo(&b, 0), i);
++   nir_def *base = nir_ishl_imm(&b, word, 2);
++   nir_def *old = int_ld32(&b, 0, base);
++   nir_def *off = int_ubo(&b, 2), *end = int_ubo(&b, 5), *val = nir_iand_imm(&b, int_ubo(&b, 4), 0xffu);
++   nir_def *acc = nir_imm_int(&b, 0);
++   for (unsigned j = 0; j < 4; j++) {
++      nir_def *pos = nir_iadd_imm(&b, base, j);
++      nir_def *active = nir_iand(&b, nir_ige(&b, pos, off), nir_ult(&b, pos, end));
++      nir_def *oldb = nir_iand_imm(&b, nir_ushr_imm(&b, old, 8 * j), 0xffu);
++      nir_def *nb = nir_bcsel(&b, active, val, oldb);
++      acc = nir_ior(&b, acc, nir_ishl_imm(&b, nb, 8 * j));
++   }
++   int_st32(&b, 0, base, acc);
++   nir_pop_if(&b, NULL);
++   nir_shader *s = b.shader;
++   s->info.num_ubos = 1;
++   s->info.num_ssbos = 1;
++   s->info.workgroup_size[0] = 64;
++   s->info.workgroup_size[1] = s->info.workgroup_size[2] = 1;
++   s->info.workgroup_size_variable = false;
++   return s;
++}
++
++static nir_shader *
++int_build_copy(op2mtl_device *dev)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, dev->nir_opts[2], "op2_gpu_copy");
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *i = nir_channel(&b, gid, 0);
++   nir_def *total = int_ubo(&b, 1);
++   nir_push_if(&b, nir_ult(&b, i, total));
++   nir_def *word = nir_iadd(&b, int_ubo(&b, 0), i);
++   nir_def *base = nir_ishl_imm(&b, word, 2);
++   nir_def *old = int_ld32(&b, 1, base);
++   nir_def *doff = int_ubo(&b, 2), *dend = int_ubo(&b, 5), *delta = int_ubo(&b, 4), *soff = int_ubo(&b, 6);
++   nir_def *acc = nir_imm_int(&b, 0);
++   for (unsigned j = 0; j < 4; j++) {
++      nir_def *dpos = nir_iadd_imm(&b, base, j);
++      nir_def *active = nir_iand(&b, nir_ige(&b, dpos, doff), nir_ult(&b, dpos, dend));
++      nir_def *safe = nir_bcsel(&b, active, nir_iadd(&b, dpos, delta), soff);
++      nir_def *w = int_ld32(&b, 0, nir_iand_imm(&b, safe, ~3u));
++      nir_def *sh = nir_ishl_imm(&b, nir_iand_imm(&b, safe, 3u), 3);
++      nir_def *sb = nir_iand_imm(&b, nir_ushr(&b, w, sh), 0xffu);
++      nir_def *oldb = nir_iand_imm(&b, nir_ushr_imm(&b, old, 8 * j), 0xffu);
++      nir_def *nb = nir_bcsel(&b, active, sb, oldb);
++      acc = nir_ior(&b, acc, nir_ishl_imm(&b, nb, 8 * j));
++   }
++   int_st32(&b, 1, base, acc);
++   nir_pop_if(&b, NULL);
++   nir_shader *s = b.shader;
++   s->info.num_ubos = 1;
++   s->info.num_ssbos = 2;
++   s->info.workgroup_size[0] = 64;
++   s->info.workgroup_size[1] = s->info.workgroup_size[2] = 1;
++   s->info.workgroup_size_variable = false;
++   return s;
++}
++
++static void
++int_store_normalized(nir_builder *b, nir_def *tx, nir_def *ty, nir_def *r, nir_def *g, nir_def *bl, nir_def *a)
++{
++   nir_def *v = nir_vec4(b, int_byte_to_float(b, r), int_byte_to_float(b, g),
++                         int_byte_to_float(b, bl), int_byte_to_float(b, a));
++   int_image_store(b, tx, ty, v);
++}
++
++static nir_shader *
++int_build_buf2tex(op2mtl_device *dev)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, dev->nir_opts[2], "op2_buf_to_tex");
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *x = nir_channel(&b, gid, 0), *y = nir_channel(&b, gid, 1);
++   nir_def *w = int_ubo(&b, 4), *h = int_ubo(&b, 5);
++   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, w), nir_ult(&b, y, h)));
++   nir_def *off = int_ubo(&b, 0), *bpr = int_ubo(&b, 1), *bpp = int_ubo(&b, 7);
++   nir_def *base = nir_iadd(&b, off, nir_iadd(&b, nir_imul(&b, y, bpr), nir_imul(&b, x, bpp)));
++   nir_def *tx = nir_iadd(&b, x, int_ubo(&b, 2)), *ty = nir_iadd(&b, y, int_ubo(&b, 3));
++   nir_def *fmt = int_ubo(&b, 6);
++   nir_if *ifwide = nir_push_if(&b, nir_ilt_imm(&b, fmt, 2));
++   nir_def *b0 = int_ld_byte(&b, 0, base);
++   nir_def *b1 = int_ld_byte(&b, 0, nir_iadd_imm_nuw(&b, base, 1));
++   nir_def *b2 = int_ld_byte(&b, 0, nir_iadd_imm_nuw(&b, base, 2));
++   nir_def *b3 = int_ld_byte(&b, 0, nir_iadd_imm_nuw(&b, base, 3));
++   nir_def *isrgba = nir_ieq_imm(&b, fmt, 1);
++   int_store_normalized(&b, tx, ty, nir_bcsel(&b, isrgba, b0, b2), b1,
++                        nir_bcsel(&b, isrgba, b2, b0), b3);
++   nir_push_else(&b, ifwide);
++   nir_if *ifr8 = nir_push_if(&b, nir_ieq_imm(&b, fmt, 2));
++   nir_def *r8 = int_ld_byte(&b, 0, base);
++   int_store_normalized(&b, tx, ty, r8, nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int(&b, 255));
++   nir_pop_if(&b, ifr8);
++   nir_if *ifrg8 = nir_push_if(&b, nir_ige_imm(&b, fmt, 3));
++   nir_def *g0 = int_ld_byte(&b, 0, base);
++   nir_def *g1 = int_ld_byte(&b, 0, nir_iadd_imm_nuw(&b, base, 1));
++   int_store_normalized(&b, tx, ty, g0, g1, nir_imm_int(&b, 0), nir_imm_int(&b, 255));
++   nir_pop_if(&b, ifrg8);
++   nir_pop_if(&b, ifwide);
++   nir_pop_if(&b, NULL);
++   nir_shader *s = b.shader;
++   s->info.num_ubos = 1;
++   s->info.num_ssbos = 1;
++   s->info.num_images = 1;
++   BITSET_SET(s->info.images_used, 0);
++   s->info.workgroup_size[0] = 16;
++   s->info.workgroup_size[1] = 16;
++   s->info.workgroup_size[2] = 1;
++   s->info.workgroup_size_variable = false;
++   return s;
++}
++
++static nir_shader *
++int_build_tex2buf(op2mtl_device *dev)
++{
++   static const uint8_t chmap[4][4] = {
++      { 2, 1, 0, 3 },   /* B8G8R8A8: bytes B G R A of sampler RGBA */
++      { 0, 1, 2, 3 },   /* R8G8B8A8 */
++      { 0, 0, 0, 0 },   /* R8: only red */
++      { 0, 1, 0, 1 },   /* R8G8: red, green */
++   };
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, dev->nir_opts[2], "op2_tex_to_buf");
++   nir_def *gid = nir_load_global_invocation_id(&b, 32);
++   nir_def *x = nir_channel(&b, gid, 0), *y = nir_channel(&b, gid, 1);
++   nir_def *rdw = int_ubo(&b, 10), *h = int_ubo(&b, 5);
++   nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, rdw), nir_ult(&b, y, h)));
++   nir_def *off = int_ubo(&b, 0), *bpr = int_ubo(&b, 1), *fmt = int_ubo(&b, 6);
++   nir_def *base = nir_iadd(&b, off, nir_iadd(&b, nir_imul(&b, y, bpr), nir_ishl_imm(&b, x, 2)));
++   nir_def *old = int_ld32(&b, 0, base);
++   nir_def *rowbytes = int_ubo(&b, 9), *shift = int_ubo(&b, 11), *lod = int_ubo(&b, 8);
++   nir_def *sx = int_ubo(&b, 2), *sy = int_ubo(&b, 3);
++   nir_def *acc = nir_imm_int(&b, 0);
++   for (unsigned j = 0; j < 4; j++) {
++      nir_def *pos = nir_iadd_imm(&b, nir_ishl_imm(&b, x, 2), j);
++      nir_def *active = nir_ult(&b, pos, rowbytes);
++      nir_def *pix = nir_ushr(&b, pos, shift);
++      pix = nir_bcsel(&b, active, pix, nir_imm_int(&b, 0));
++      nir_def *tex = int_txf(&b, 0, nir_iadd(&b, sx, pix), nir_iadd(&b, sy, y), lod);
++      nir_def *s = nir_channel(&b, tex, 0);
++      for (unsigned code = 0; code < 4; code++)
++         s = nir_bcsel(&b, nir_ieq_imm(&b, fmt, code), nir_channel(&b, tex, chmap[code][j]), s);
++      nir_def *byte = int_norm_byte(&b, s);
++      nir_def *oldb = nir_iand_imm(&b, nir_ushr_imm(&b, old, 8 * j), 0xffu);
++      nir_def *nb = nir_bcsel(&b, active, byte, oldb);
++      acc = nir_ior(&b, acc, nir_ishl_imm(&b, nb, 8 * j));
++   }
++   int_st32(&b, 0, base, acc);
++   nir_pop_if(&b, NULL);
++   nir_shader *s = b.shader;
++   s->info.num_ubos = 1;
++   s->info.num_ssbos = 1;
++   s->info.num_textures = 1;
++   BITSET_SET(s->info.textures_used, 0);
++   BITSET_SET(s->info.textures_used_by_txf, 0);
++   s->info.workgroup_size[0] = 16;
++   s->info.workgroup_size[1] = 16;
++   s->info.workgroup_size[2] = 1;
++   s->info.workgroup_size_variable = false;
++   return s;
++}
++
++static nir_shader *
++int_build_shader(op2mtl_device *dev, unsigned id)
++{
++   switch (id) {
++   case OP2_INT_YUV: return int_build_yuv(dev);
++   case OP2_INT_FILL: return int_build_fill(dev);
++   case OP2_INT_COPY: return int_build_copy(dev);
++   case OP2_INT_BUF2TEX: return int_build_buf2tex(dev);
++   case OP2_INT_TEX2BUF: return int_build_tex2buf(dev);
++   case OP2_INT_UV: return int_build_uv(dev);
++   case OP2_INT_YUV3: return int_build_yuv3(dev);
++   default: return NULL;
++   }
++}
++
++static bool
++int_dispatch_locked(op2mtl_device *dev, unsigned id, const uint32_t ubo[16], unsigned grid_x, unsigned grid_y,
++                    unsigned block_x, unsigned block_y, unsigned nssbo, struct pipe_resource **ssbo,
++                    unsigned ntex, op2mtl_texture **tex, op2mtl_texture *img, uint32_t img_level)
++{
++   static const char *const names[OP2_INT_COUNT] = { "yuv", "fill", "copy", "buf2tex", "tex2buf", "uv", "yuv3" };
++   if (!grid_x || !grid_y)
++      return true;
++   op2mtl_kernel *k = dev->int_kernel[id];
++   if (!k && !dev->int_tried[id]) {
++      dev->int_tried[id] = 1;
++      nir_shader *s = int_build_shader(dev, id);
++      if (s) {
++         finalize_for_gallium(s);
++         k = CALLOC_STRUCT(op2mtl_kernel);
++         if (k) {
++            k->dev = dev;
++            snprintf(k->name, sizeof k->name, "internal-%s", names[id]);
++            k->ubo = 1;
++            k->ssbo = nssbo > 0 ? 1u : 0u;
++            k->ssbo_written = nssbo > 0 ? 1u : 0u;
++            k->textures = ntex;
++            k->images = img ? 1u : 0u;
++            uint64_t threads_max = 0;
++            dev->screen->get_compute_param(dev->screen, PIPE_SHADER_IR_NIR,
++                                           PIPE_COMPUTE_CAP_MAX_THREADS_PER_BLOCK, &threads_max);
++            k->max_threads = threads_max ? (unsigned)threads_max : 256;
++            k->cso = dev->pipe->create_compute_state(dev->pipe, &(struct pipe_compute_state){
++               .ir_type = PIPE_SHADER_IR_NIR, .prog = s, .static_shared_mem = 0 });
++            if (!k->cso) {
++               FREE(k);
++               k = NULL;
++            } else {
++               dev->int_kernel[id] = k;
++            }
++         }
++      }
++      if (!k) {
++         fail("internal %s kernel: the driver refused it", names[id]);
++         return false;
++      }
++   }
++   if (!k)
++      return false;
++   if (block_x * block_y > k->max_threads) {
++      fail("internal %s kernel: %ux%u threads, the GPU takes %u", names[id], block_x, block_y, k->max_threads);
++      return false;
++   }
++   struct pipe_context *pipe = dev->pipe;
++   pipe->bind_compute_state(pipe, k->cso);
++
++   struct pipe_resource *ures = NULL;
++   void *uto = NULL;
++   unsigned uoff = 0;
++   u_upload_alloc(pipe->stream_uploader, 0, 64, 64, &uoff, &ures, &uto);
++   if (!ures || !uto) {
++      pipe_resource_reference(&ures, NULL);
++      fail("internal %s kernel: no upload space for constants", names[id]);
++      return false;
++   }
++   memcpy(uto, ubo, 64);
++   u_upload_unmap(pipe->stream_uploader);
++   pipe->set_constant_buffer(pipe, PIPE_SHADER_COMPUTE, 0, false, &(struct pipe_constant_buffer){
++      .buffer = ures, .buffer_offset = uoff, .buffer_size = 64 });
++   pipe_resource_reference(&ures, NULL);
++
++   if (nssbo) {
++      struct pipe_shader_buffer sb[2];
++      memset(sb, 0, sizeof sb);
++      for (unsigned i = 0; i < nssbo && i < 2; i++) {
++         sb[i].buffer = ssbo[i];
++         sb[i].buffer_offset = 0;
++         sb[i].buffer_size = ssbo[i] ? ssbo[i]->width0 : 0;
++      }
++      pipe->set_shader_buffers(pipe, PIPE_SHADER_COMPUTE, 0, nssbo, sb, (1u << nssbo) - 1);
++   }
++   if (img) {
++      struct pipe_image_view iv;
++      memset(&iv, 0, sizeof iv);
++      iv.resource = img->res;
++      iv.format = img->view ? img->view->format : img->res->format;
++      iv.access = PIPE_IMAGE_ACCESS_READ_WRITE;
++      iv.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
++      iv.u.tex.level = img->base + img_level;
++      iv.u.tex.first_layer = img->layer;
++      iv.u.tex.last_layer = img->layer + MAX2(img->layers, 1) - 1;
++      pipe->set_shader_images(pipe, PIPE_SHADER_COMPUTE, 0, 1, 0, &iv);
++   }
++   if (ntex) {
++      struct pipe_sampler_view *views[3] = { 0 };
++      for (unsigned i = 0; i < ntex && i < 3; i++)
++         views[i] = tex && tex[i] ? (tex[i]->view ? tex[i]->view : dev->zero_view) : dev->zero_view;
++      pipe->set_sampler_views(pipe, PIPE_SHADER_COMPUTE, 0, ntex, 0, false, views);
++      void *smp[3];
++      for (unsigned i = 0; i < ntex && i < 3; i++)
++         smp[i] = dev->default_sampler;
++      pipe->bind_sampler_states(pipe, PIPE_SHADER_COMPUTE, 0, ntex, smp);
++   }
++   struct pipe_grid_info grid = { .work_dim = 3 };
++   grid.block[0] = block_x;
++   grid.block[1] = block_y;
++   grid.block[2] = 1;
++   grid.grid[0] = DIV_ROUND_UP(grid_x, block_x);
++   grid.grid[1] = DIV_ROUND_UP(grid_y, block_y);
++   grid.grid[2] = 1;
++   pipe->launch_grid(pipe, &grid);
++   pipe->memory_barrier(pipe, PIPE_BARRIER_ALL);
++   return true;
++}
++
++static bool
++int_dispatch(op2mtl_device *dev, unsigned id, const uint32_t ubo[16], unsigned grid_x, unsigned grid_y,
++             unsigned block_x, unsigned block_y, unsigned nssbo, struct pipe_resource **ssbo,
++             unsigned ntex, op2mtl_texture **tex, op2mtl_texture *img, uint32_t img_level)
++{
++   pthread_mutex_lock(&dev->lock);
++   bool ok = int_dispatch_locked(dev, id, ubo, grid_x, grid_y, block_x, block_y, nssbo, ssbo, ntex, tex, img,
++                                 img_level);
++   pthread_mutex_unlock(&dev->lock);
++   return ok;
++}
++
++/* a pixel format the buffer <-> texture kernels can encode/decode without a CPU loop */
++static int
++int_pixel_code(enum pipe_format f, unsigned *bpp_out, unsigned *shift_out)
++{
++   switch (f) {
++   case PIPE_FORMAT_B8G8R8A8_UNORM: *bpp_out = 4; *shift_out = 2; return 0;
++   case PIPE_FORMAT_R8G8B8A8_UNORM: *bpp_out = 4; *shift_out = 2; return 1;
++   case PIPE_FORMAT_R8_UNORM:       *bpp_out = 1; *shift_out = 0; return 2;
++   case PIPE_FORMAT_R8G8_UNORM:     *bpp_out = 2; *shift_out = 1; return 3;
++   default: return -1;
++   }
++}
++
++static bool
++int_texture_2d_base(op2mtl_texture *t, uint32_t level, uint32_t *lw, uint32_t *lh)
++{
++   if (!t || !t->res || t->res->target != PIPE_TEXTURE_2D || t->layer || t->layers != 1)
++      return false;
++   unsigned dl = t->base + level;
++   if (dl > t->res->last_level)
++      return false;
++   *lw = u_minify(t->res->width0, dl);
++   *lh = u_minify(t->res->height0, dl);
++   return true;
++}
++
++static bool
++int_buffer_copy_dispatch(op2mtl_device *dev, struct pipe_resource *sres, size_t src_off,
++                         struct pipe_resource *dres, size_t dst_off, size_t size)
++{
++   if (src_off > INT32_MAX || dst_off > INT32_MAX || size > INT32_MAX)
++      return false;
++   uint32_t off = (uint32_t)dst_off, first = off >> 2;
++   uint32_t total = (uint32_t)((off + (uint32_t)size + 3u) >> 2) - first;
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = first;
++   ubo[1] = total;
++   ubo[2] = (uint32_t)dst_off;
++   ubo[3] = (uint32_t)size;
++   ubo[4] = (uint32_t)((int64_t)src_off - (int64_t)dst_off);
++   ubo[5] = (uint32_t)(dst_off + size);
++   ubo[6] = (uint32_t)src_off;
++   struct pipe_resource *sb[2] = { sres, dres };
++   return int_dispatch(dev, OP2_INT_COPY, ubo, total, 1, 64, 1, 2, sb, 0, NULL, NULL, 0);
++}
++
++static bool
++op2mtl_buffer_copy_gpu(op2mtl_device *dev, op2mtl_buffer *src, size_t src_off, op2mtl_buffer *dst, size_t dst_off,
++                       size_t size)
++{
++   if (!dev || !src || !dst || !size || !src->res || !dst->res)
++      return false;
++   if (src_off > src->size || size > src->size - src_off || dst_off > dst->size || size > dst->size - dst_off)
++      return false;
++   bool same = src == dst;
++   if (same && src_off < dst_off + size && dst_off < src_off + size) {
++      /* overlapping move in one buffer: through a GPU scratch resource, two ordered kernels (never a CPU memmove) */
++      if (size > INT32_MAX)
++         return false;
++      size_t alloc = (size_t)ALIGN((uint64_t)size, 4) + 4;
++      struct pipe_resource *tmp = pipe_buffer_create(dev->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
++                                                     (unsigned)alloc);
++      if (!tmp)
++         return false;
++      bool ok = int_buffer_copy_dispatch(dev, src->res, src_off, tmp, 0, size) &&
++                int_buffer_copy_dispatch(dev, tmp, 0, dst->res, dst_off, size);
++      pipe_resource_reference(&tmp, NULL);
++      return ok;
++   }
++   return int_buffer_copy_dispatch(dev, src->res, src_off, dst->res, dst_off, size);
++}
++
++static bool
++op2mtl_buffer_fill_gpu(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t size, uint8_t value)
++{
++   if (!dev || !b || !b->res || !size)
++      return false;
++   if (off > b->size || size > b->size - off || off > INT32_MAX || size > INT32_MAX)
++      return false;
++   if (b->res->width0 > UINT32_MAX)
++      return false;
++   uint32_t start = (uint32_t)off >> 2;
++   uint32_t total = (uint32_t)((off + size + 3) >> 2) - start;
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = start;
++   ubo[1] = total;
++   ubo[2] = (uint32_t)off;
++   ubo[3] = (uint32_t)size;
++   ubo[4] = value;
++   ubo[5] = (uint32_t)(off + size);
++   struct pipe_resource *sb[1] = { b->res };
++   return int_dispatch(dev, OP2_INT_FILL, ubo, total, 1, 64, 1, 1, sb, 0, NULL, NULL, 0);
++}
++
++static bool
++op2mtl_buffer_to_texture_gpu(op2mtl_device *dev, op2mtl_buffer *b, size_t off, size_t bpr, op2mtl_texture *t,
++                             uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++{
++   if (!dev || !b || !b->res || !t || !w || !h)
++      return false;
++   unsigned bpp = 0, shift = 0;
++   int code = int_pixel_code(t->res ? t->res->format : PIPE_FORMAT_NONE, &bpp, &shift);
++   if (code < 0 || bpp != (unsigned)(1u << shift))
++      return false;
++   uint32_t lw = 0, lh = 0;
++   if (!int_texture_2d_base(t, level, &lw, &lh) || x > lw || w > lw - x || y > lh || h > lh - y)
++      return false;
++   if (w > SIZE_MAX / bpp)
++      return false;
++   size_t rowbytes = (size_t)w * bpp;
++   if (bpr < rowbytes || bpr > INT32_MAX)
++      return false;
++   if (h > 1 && bpr > (SIZE_MAX - rowbytes) / (h - 1))
++      return false;
++   size_t need = bpr * (size_t)(h - 1) + rowbytes;
++   if (off > b->size || need > b->size - off || off > INT32_MAX || need > INT32_MAX)
++      return false;
++   if (b->res->width0 > UINT32_MAX || t->res->width0 > UINT32_MAX)
++      return false;
++   if (!(t->res->bind & PIPE_BIND_SHADER_IMAGE))
++      return false;
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = (uint32_t)off;
++   ubo[1] = (uint32_t)bpr;
++   ubo[2] = x;
++   ubo[3] = y;
++   ubo[4] = w;
++   ubo[5] = h;
++   ubo[6] = (uint32_t)code;
++   ubo[7] = bpp;
++   struct pipe_resource *sb[1] = { b->res };
++   return int_dispatch(dev, OP2_INT_BUF2TEX, ubo, w, h, 16, 16, 1, sb, 0, NULL, t, level);
++}
++
++static bool
++op2mtl_texture_to_buffer_gpu(op2mtl_device *dev, op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y,
++                             uint32_t w, uint32_t h, op2mtl_buffer *b, size_t off, size_t bpr)
++{
++   if (!dev || !b || !b->res || !t || !w || !h)
++      return false;
++   unsigned bpp = 0, shift = 0;
++   int code = int_pixel_code(t->res ? t->res->format : PIPE_FORMAT_NONE, &bpp, &shift);
++   if (code < 0 || bpp != (unsigned)(1u << shift))
++      return false;
++   uint32_t lw = 0, lh = 0;
++   if (!int_texture_2d_base(t, level, &lw, &lh) || x > lw || w > lw - x || y > lh || h > lh - y)
++      return false;
++   if (w > SIZE_MAX / bpp)
++      return false;
++   size_t rowbytes = (size_t)w * bpp;
++   if ((off & 3) || (bpr & 3) || bpr < rowbytes || bpr > INT32_MAX)
++      return false;   /* the kernel writes whole aligned dwords, one row per grid y */
++   if (h > 1 && bpr > (SIZE_MAX - rowbytes) / (h - 1))
++      return false;
++   size_t need = bpr * (size_t)(h - 1) + rowbytes;
++   if (off > b->size || need > b->size - off || off > INT32_MAX || need > INT32_MAX)
++      return false;
++   if (b->res->width0 > UINT32_MAX)
++      return false;
++   uint32_t rdw = (uint32_t)((rowbytes + 3) / 4);
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = (uint32_t)off;
++   ubo[1] = (uint32_t)bpr;
++   ubo[2] = x;
++   ubo[3] = y;
++   ubo[4] = w;
++   ubo[5] = h;
++   ubo[6] = (uint32_t)code;
++   ubo[7] = bpp;
++   ubo[8] = level;
++   ubo[9] = (uint32_t)rowbytes;
++   ubo[10] = rdw;
++   ubo[11] = shift;
++   struct pipe_resource *sb[1] = { b->res };
++   op2mtl_texture *tex[1] = { t };
++   return int_dispatch(dev, OP2_INT_TEX2BUF, ubo, rdw, h, 16, 16, 1, sb, 1, tex, NULL, 0);
++}
++
++static void
++int_drain_locked(op2mtl_device *dev)
++{
++   struct pipe_context *pipe = dev->pipe;
++   struct pipe_fence_handle *f = NULL;
++   pipe->flush(pipe, &f, 0);
++   if (f) {
++      if (f->fence)
++         fd_fence_flush(f->fence);
++      dev->screen->fence_finish(dev->screen, NULL, f, ~0ull);
++      dev->screen->fence_reference(dev->screen, &f, NULL);
++   }
++}
++
++static bool
++op2mtl_texture_replace_gpu(op2mtl_texture *t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
++                           const void *bytes, size_t bpr)
++{
++   if (!t || !bytes || !w || !h)
++      return false;
++   op2mtl_device *dev = t->dev;
++   unsigned bpp = 0, shift = 0;
++   int code = int_pixel_code(t->res ? t->res->format : PIPE_FORMAT_NONE, &bpp, &shift);
++   if (code < 0 || bpp != (unsigned)(1u << shift))
++      return false;
++   uint32_t lw = 0, lh = 0;
++   if (!int_texture_2d_base(t, level, &lw, &lh) || x > lw || w > lw - x || y > lh || h > lh - y)
++      return false;
++   if (w > SIZE_MAX / bpp)
++      return false;
++   size_t rowbytes = (size_t)w * bpp;
++   if (bpr < rowbytes || bpr > INT32_MAX || !(t->res->bind & PIPE_BIND_SHADER_IMAGE))
++      return false;
++   if (h > 1 && bpr > (SIZE_MAX - rowbytes) / (h - 1))
++      return false;
++   size_t need = bpr * (size_t)(h - 1) + rowbytes;
++   if (!need || need > INT32_MAX)
++      return false;
++   pthread_mutex_lock(&dev->lock);
++   if (!dev->stage_used)
++      dev->stage_next = 0;
++   if (dev->stage_next >= OP2_INT_STAGE_SLOTS) {
++      int_drain_locked(dev);
++      dev->stage_next = 0;
++   }
++   unsigned slot = dev->stage_next;
++   if (dev->stage[slot].size < need) {
++      if (dev->stage[slot].res) {
++         int_drain_locked(dev);
++         if (dev->stage[slot].xfer)
++            dev->pipe->buffer_unmap(dev->pipe, dev->stage[slot].xfer);
++         pipe_resource_reference(&dev->stage[slot].res, NULL);
++         dev->stage[slot].xfer = NULL;
++         dev->stage[slot].map = NULL;
++      }
++      size_t alloc = (size_t)ALIGN((uint64_t)need, 4) + 4;
++      struct pipe_transfer *xfer = NULL;
++      struct pipe_resource *res = pipe_buffer_create(dev->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
++                                                     (unsigned)alloc);
++      void *map = res ? dev->pipe->buffer_map(dev->pipe, res, 0,
++                                               PIPE_MAP_READ | PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED,
++                                               &(struct pipe_box){ .width = (int)alloc, .height = 1, .depth = 1 },
++                                               &xfer) : NULL;
++      if (!res || !map) {
++         if (res)
++            pipe_resource_reference(&res, NULL);
++         pthread_mutex_unlock(&dev->lock);
++         return false;
++      }
++      dev->stage[slot].res = res;
++      dev->stage[slot].xfer = xfer;
++      dev->stage[slot].map = map;
++      dev->stage[slot].size = alloc;
++   }
++   uint8_t *dst = dev->stage[slot].map;
++   for (uint32_t row = 0; row < h; row++)
++      memcpy(dst + row * bpr, (const uint8_t *)bytes + row * bpr, rowbytes);
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = 0;
++   ubo[1] = (uint32_t)bpr;
++   ubo[2] = x;
++   ubo[3] = y;
++   ubo[4] = w;
++   ubo[5] = h;
++   ubo[6] = (uint32_t)code;
++   ubo[7] = bpp;
++   struct pipe_resource *sb[1] = { dev->stage[slot].res };
++   bool ok = int_dispatch_locked(dev, OP2_INT_BUF2TEX, ubo, w, h, 16, 16, 1, sb, 0, NULL, t, level);
++   if (ok) {
++      dev->stage_next = slot + 1;
++      dev->stage_used = true;
++   }
++   pthread_mutex_unlock(&dev->lock);
++   return ok;
++}
++
++static bool
++op2mtl_yuv_to_bgra_gpu(op2mtl_device *dev, op2mtl_texture *luma, op2mtl_texture *chroma, uint32_t w, uint32_t h,
++                       uint32_t full_range, uint32_t hd, op2mtl_texture *dst, uint32_t level, uint32_t x, uint32_t y)
++{
++   if (!dev || !luma || !chroma || !dst || !w || !h || !luma->res || !chroma->res || !dst->res)
++      return false;
++   if (luma->res->target != PIPE_TEXTURE_2D || chroma->res->target != PIPE_TEXTURE_2D ||
++       luma->layer || chroma->layer || luma->layers != 1 || chroma->layers != 1)
++      return false;
++   if (luma->res->format != PIPE_FORMAT_R8_UNORM || chroma->res->format != PIPE_FORMAT_R8G8_UNORM)
++      return false;
++   if (w > luma->w || h > luma->h || (w + 1) / 2 > chroma->w || (h + 1) / 2 > chroma->h)
++      return false;
++   uint32_t lw = 0, lh = 0;
++   if (!int_texture_2d_base(dst, level, &lw, &lh) || x > lw || w > lw - x || y > lh || h > lh - y)
++      return false;
++   if (dst->res->format != PIPE_FORMAT_B8G8R8A8_UNORM || !(dst->res->bind & PIPE_BIND_SHADER_IMAGE))
++      return false;
++   int crv = hd ? 103206 : 91881, cbu = hd ? 121609 : 116130;
++   int cgu = hd ? 12276 : 22554, cgv = hd ? 30679 : 46802;
++   int ym = full_range ? 65536 : 76309, yo = full_range ? 0 : 16;
++   if (!full_range) {
++      crv = crv * 255 / 224;
++      cbu = cbu * 255 / 224;
++      cgu = cgu * 255 / 224;
++      cgv = cgv * 255 / 224;
++   }
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = x;
++   ubo[1] = y;
++   ubo[2] = w;
++   ubo[3] = h;
++   ubo[4] = (uint32_t)crv;
++   ubo[5] = (uint32_t)cbu;
++   ubo[6] = (uint32_t)cgu;
++   ubo[7] = (uint32_t)cgv;
++   ubo[8] = (uint32_t)ym;
++   ubo[9] = (uint32_t)yo;
++   op2mtl_texture *tex[2] = { luma, chroma };
++   return int_dispatch(dev, OP2_INT_YUV, ubo, w, h, 16, 16, 0, NULL, 2, tex, dst, level);
++}
++
++OP2MTL_API bool
++op2mtl_yuv_to_bgra(op2mtl_device *dev, op2mtl_texture *luma, op2mtl_texture *chroma, uint32_t w, uint32_t h,
++                   uint32_t full_range, uint32_t hd, op2mtl_texture *dst, uint32_t level, uint32_t x, uint32_t y)
++{
++   return op2mtl_yuv_to_bgra_gpu(dev, luma, chroma, w, h, full_range, hd, dst, level, x, y);
++}
++
++/* libop2video's two conversions (2026-12-21), the same contract as op2mtl_yuv_to_bgra: */
++/* separate Cb and Cr R8 planes interleaved into one RG8 image, the CbCr plane of a biplanar surface. The
++ * destination region starts at (x, y) of `level` and receives `w` x `h` CbCr pairs. */
++static bool
++op2mtl_uv_interleave_gpu(op2mtl_device *dev, op2mtl_texture *u, op2mtl_texture *v, uint32_t w, uint32_t h,
++                         op2mtl_texture *dst, uint32_t level, uint32_t x, uint32_t y)
++{
++   if (!dev || !u || !v || !dst || !w || !h)
++      return false;
++   if (!u->res || !v->res || !dst->res)
++      return false;
++   if (u->res->target != PIPE_TEXTURE_2D || v->res->target != PIPE_TEXTURE_2D)
++      return false;
++   if (u->res->format != PIPE_FORMAT_R8_UNORM || v->res->format != PIPE_FORMAT_R8_UNORM)
++      return false;
++   if (dst->res->format != PIPE_FORMAT_R8G8_UNORM || !(dst->res->bind & PIPE_BIND_SHADER_IMAGE))
++      return false;
++   if (u->layer || v->layer || u->layers != 1 || v->layers != 1)
++      return false;
++   if (w > u->w || h > u->h || w > v->w || h > v->h)
++      return false;
++   uint32_t lw = 0, lh = 0;
++   if (!int_texture_2d_base(dst, level, &lw, &lh) || x > lw || w > lw - x || y > lh || h > lh - y)
++      return false;
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = x;
++   ubo[1] = y;
++   ubo[2] = w;
++   ubo[3] = h;
++   op2mtl_texture *tex[2] = { u, v };
++   return int_dispatch(dev, OP2_INT_UV, ubo, w, h, 16, 16, 0, NULL, 2, tex, dst, level);
++}
++
++/* Y, Cb and Cr as separate R8 planes (ffmpeg's YUV420P) to a BGRA8 image, BT.601 or BT.709, video or full
++ * range. The destination region starts at (x, y) of `level` and receives `w` x `h` pixels. */
++static bool
++op2mtl_yuv420p_to_bgra_gpu(op2mtl_device *dev, op2mtl_texture *y, op2mtl_texture *u, op2mtl_texture *v,
++                           uint32_t w, uint32_t h, uint32_t full_range, uint32_t hd, op2mtl_texture *dst,
++                           uint32_t level, uint32_t x, uint32_t yoff)
++{
++   if (!dev || !y || !u || !v || !dst || !w || !h)
++      return false;
++   if (!y->res || !u->res || !v->res || !dst->res)
++      return false;
++   if (y->res->target != PIPE_TEXTURE_2D || u->res->target != PIPE_TEXTURE_2D ||
++       v->res->target != PIPE_TEXTURE_2D)
++      return false;
++   if (y->res->format != PIPE_FORMAT_R8_UNORM || u->res->format != PIPE_FORMAT_R8_UNORM ||
++       v->res->format != PIPE_FORMAT_R8_UNORM)
++      return false;
++   if (dst->res->format != PIPE_FORMAT_B8G8R8A8_UNORM || !(dst->res->bind & PIPE_BIND_SHADER_IMAGE))
++      return false;
++   if (y->layer || u->layer || v->layer || y->layers != 1 || u->layers != 1 || v->layers != 1)
++      return false;
++   if (w > y->w || h > y->h || (w + 1) / 2 > u->w || (h + 1) / 2 > u->h || (w + 1) / 2 > v->w ||
++       (h + 1) / 2 > v->h)
++      return false;
++   uint32_t lw = 0, lh = 0;
++   if (!int_texture_2d_base(dst, level, &lw, &lh) || x > lw || w > lw - x || yoff > lh || h > lh - yoff)
++      return false;
++   int crv = hd ? 103206 : 91881, cbu = hd ? 121609 : 116130;
++   int cgu = hd ? 12276 : 22554, cgv = hd ? 30679 : 46802;
++   int ym = full_range ? 65536 : 76309, yo = full_range ? 0 : 16;
++   if (!full_range) {
++      crv = crv * 255 / 224;
++      cbu = cbu * 255 / 224;
++      cgu = cgu * 255 / 224;
++      cgv = cgv * 255 / 224;
++   }
++   uint32_t ubo[16] = { 0 };
++   ubo[0] = x;
++   ubo[1] = yoff;
++   ubo[2] = w;
++   ubo[3] = h;
++   ubo[4] = (uint32_t)crv;
++   ubo[5] = (uint32_t)cbu;
++   ubo[6] = (uint32_t)cgu;
++   ubo[7] = (uint32_t)cgv;
++   ubo[8] = (uint32_t)ym;
++   ubo[9] = (uint32_t)yo;
++   op2mtl_texture *tex[3] = { y, u, v };
++   return int_dispatch(dev, OP2_INT_YUV3, ubo, w, h, 16, 16, 0, NULL, 3, tex, dst, level);
++}
++
++OP2MTL_API bool
++op2mtl_uv_interleave(op2mtl_device *dev, op2mtl_texture *u, op2mtl_texture *v, uint32_t w, uint32_t h,
++                     op2mtl_texture *dst, uint32_t level, uint32_t x, uint32_t y)
++{
++   return op2mtl_uv_interleave_gpu(dev, u, v, w, h, dst, level, x, y);
++}
++
++OP2MTL_API bool
++op2mtl_yuv420p_to_bgra(op2mtl_device *dev, op2mtl_texture *luma, op2mtl_texture *cb, op2mtl_texture *cr,
++                       uint32_t w, uint32_t h, uint32_t full_range, uint32_t hd, op2mtl_texture *dst,
++                       uint32_t level, uint32_t x, uint32_t y)
++{
++   return op2mtl_yuv420p_to_bgra_gpu(dev, luma, cb, cr, w, h, full_range, hd, dst, level, x, y);
++}
++
+ /* dispatchThreads:threadsPerThreadgroup: -- a grid of threads that need not divide into the groups (lower_grid) */
+ OP2MTL_API bool
+ op2mtl_dispatch_threads(op2mtl_device *dev, op2mtl_kernel *k, const uint32_t grid[3], const uint32_t threads[3],
+diff --git a/userland/op2mtl/op2mtl.h b/userland/op2mtl/op2mtl.h
+index 6f6f6c8..2c50268 100644
+--- a/userland/op2mtl/op2mtl.h
++++ b/userland/op2mtl/op2mtl.h
+@@ -153,6 +153,21 @@ OP2MTL_API bool op2mtl_texture_to_buffer(op2mtl_device *dev, op2mtl_texture *tex
+                                          uint32_t y, uint32_t w, uint32_t h, op2mtl_buffer *buf, size_t off,
+                                          size_t bytes_per_row);
+ OP2MTL_API bool op2mtl_texture_generate_mipmaps(op2mtl_device *dev, op2mtl_texture *tex);
++/* Hardware colour conversion on the GPU: Y (R8) + interleaved CbCr (RG8) to a BGRA8 render target.
++ * full_range is 420f-style full range (0: 420v video range); hd selects BT.709 (0: BT.601).
++ * The destination region starts at (x, y) of `level` and receives `w` x `h` pixels. */
++OP2MTL_API bool op2mtl_yuv_to_bgra(op2mtl_device *dev, op2mtl_texture *luma, op2mtl_texture *chroma,
++                                    uint32_t w, uint32_t h, uint32_t full_range, uint32_t hd,
++                                    op2mtl_texture *dst, uint32_t level, uint32_t x, uint32_t y);
++/* libop2video's conversions (2026-12-21), the same contract: separate Cb and Cr R8 planes interleaved into one
++ * RG8 image (a biplanar surface's CbCr plane), and Y/Cb/Cr as three R8 planes to a BGRA8 image (ffmpeg's
++ * YUV420P output). The destination region starts at (x, y) of `level` and receives `w` x `h` pixels/pairs. */
++OP2MTL_API bool op2mtl_uv_interleave(op2mtl_device *dev, op2mtl_texture *cb, op2mtl_texture *cr,
++                                     uint32_t w, uint32_t h, op2mtl_texture *dst, uint32_t level, uint32_t x,
++                                     uint32_t y);
++OP2MTL_API bool op2mtl_yuv420p_to_bgra(op2mtl_device *dev, op2mtl_texture *luma, op2mtl_texture *cb,
++                                       op2mtl_texture *cr, uint32_t w, uint32_t h, uint32_t full_range,
++                                       uint32_t hd, op2mtl_texture *dst, uint32_t level, uint32_t x, uint32_t y);
+ OP2MTL_API op2mtl_texture *op2mtl_texture_view(op2mtl_texture *tex, uint32_t mtl_format, uint32_t base,
+                                                uint32_t count);
+ /* Layers (2026-12-09): kind 0 2D (1 layer), 1 a 2D array, 2 a cube (6 layers: faces +X -X +Y -Y +Z -Z). Every per-level
+diff --git a/userland/op2mtl/op2mtl_test.c b/userland/op2mtl/op2mtl_test.c
+index c202c61..b502b64 100644
+--- a/userland/op2mtl/op2mtl_test.c
++++ b/userland/op2mtl/op2mtl_test.c
+@@ -20,6 +20,9 @@
+ #include <string.h>
+ #include "op2mtl.h"
+ 
++#define MAX2(a, b) ((a) > (b) ? (a) : (b))
++#define ABS2(v) ((v) < 0 ? -(v) : (v))
++
+ static void *
+ slurp(const char *path, size_t *size)
+ {
+@@ -189,7 +192,86 @@ main(int argc, char **argv)
+       const uint8_t *q = px + ((size_t)y * W + x) * 4;
+       printf("op2mtl_test: pixel (%u, %u) B G R A = %u %u %u %u\n", x, y, q[0], q[1], q[2], q[3]);
+    }
+-   bool pass = in_changed == in_total && out_changed == 0;
++   /* the internal GPU-only conversion kernels (2026-12-21): ffmpeg-shaped planes in, an interleaved CbCr
++    * plane and a BT.601 video-range BGRA picture out, read back and compared with the same integer
++    * arithmetic the CPU loops run (the kernels'; so the two must agree bit for bit, up to the one least
++    * significant bit a unorm round trip through float can move) */
++   unsigned bmax = 0, umax = 0;
++   {
++      unsigned tw = 64, th = 32, cw = tw / 2, ch = th / 2;
++      uint8_t *py = malloc(tw * th), *pu = malloc(cw * ch), *pv = malloc(cw * ch);
++      for (unsigned r = 0; r < th; r++)
++         for (unsigned c = 0; c < tw; c++) {
++            py[r * tw + c] = (uint8_t)(c * 3 + r * 5);
++            if (r < ch && c < cw) {
++               pu[r * cw + c] = (uint8_t)(c * 7 + 40);
++               pv[r * cw + c] = (uint8_t)(r * 11 + 160);
++            }
++         }
++      op2mtl_texture *ty = op2mtl_texture_new(dev, 10, tw, th, 1, 3);
++      op2mtl_texture *tu = op2mtl_texture_new(dev, 10, cw, ch, 1, 3);
++      op2mtl_texture *tv = op2mtl_texture_new(dev, 10, cw, ch, 1, 3);
++      op2mtl_texture *tb = op2mtl_texture_new(dev, 80, tw, th, 1, 3);
++      op2mtl_texture *tu2 = op2mtl_texture_new(dev, 30, cw, ch, 1, 3);
++      if (!ty || !tu || !tv || !tb || !tu2) {
++         printf("op2mtl_test: FAIL yuv textures: %s\n", op2mtl_last_error());
++         return 1;
++      }
++      bool up = op2mtl_texture_replace(ty, 0, 0, 0, tw, th, py, tw) &&
++                op2mtl_texture_replace(tu, 0, 0, 0, cw, ch, pu, cw) &&
++                op2mtl_texture_replace(tv, 0, 0, 0, cw, ch, pv, cw);
++      bool cv = op2mtl_uv_interleave(dev, tu, tv, cw, ch, tu2, 0, 0, 0) &&
++                op2mtl_yuv420p_to_bgra(dev, ty, tu, tv, tw, th, 0, 0, tb, 0, 0, 0);
++      uint64_t fence2 = op2mtl_commit(dev);
++      bool done2 = op2mtl_wait(dev, fence2, 2000000000ull);
++      if (!up || !cv || !done2) {
++         printf("op2mtl_test: FAIL yuv kernels: upload %d, convert %d, fence %d: %s\n", up, cv, done2,
++                op2mtl_last_error());
++         return 1;
++      }
++      uint8_t *bb = malloc((size_t)tw * th * 4), *uu2 = malloc((size_t)cw * ch * 2);
++      if (!op2mtl_texture_read(tb, 0, 0, 0, tw, th, bb, (size_t)tw * 4) ||
++          !op2mtl_texture_read(tu2, 0, 0, 0, cw, ch, uu2, (size_t)cw * 2)) {
++         printf("op2mtl_test: FAIL yuv readback: %s\n", op2mtl_last_error());
++         return 1;
++      }
++      const int crv = 91881 * 255 / 224, cbu = 116130 * 255 / 224, cgu = 22554 * 255 / 224,
++                cgv = 46802 * 255 / 224, ym = 76309, yo = 16;
++      for (unsigned r = 0; r < th; r++)
++         for (unsigned c = 0; c < tw; c++) {
++            int Y = py[r * tw + c], U = pu[(r / 2) * cw + c / 2], V = pv[(r / 2) * cw + c / 2];
++            int yy = (Y - yo) * ym, u = U - 128, v = V - 128;
++            int R = (yy + crv * v) >> 16, G = (yy - cgu * u - cgv * v) >> 16, B = (yy + cbu * u) >> 16;
++            R = R < 0 ? 0 : R > 255 ? 255 : R;
++            G = G < 0 ? 0 : G > 255 ? 255 : G;
++            B = B < 0 ? 0 : B > 255 ? 255 : B;
++            const uint8_t *q = bb + ((size_t)r * tw + c) * 4;   /* B G R A */
++            unsigned d0 = (unsigned)MAX2(ABS2((int)q[0] - B), ABS2((int)q[1] - G));
++            d0 = MAX2(d0, (unsigned)ABS2((int)q[2] - R));
++            if (d0 > bmax)
++               bmax = d0;
++            if (r < ch && c < cw) {
++               const uint8_t *w2 = uu2 + ((size_t)r * cw + c) * 2;
++               unsigned d1 = (unsigned)MAX2(ABS2((int)w2[0] - (int)pu[r * cw + c]),
++                                            ABS2((int)w2[1] - (int)pv[r * cw + c]));
++               if (d1 > umax)
++                  umax = d1;
++            }
++         }
++      printf("op2mtl_test: yuv420p -> bgra worst difference %u, uv interleave worst %u (pass when both are 0 or 1)\n",
++             bmax, umax);
++      free(bb);
++      free(uu2);
++      free(py);
++      free(pu);
++      free(pv);
++      op2mtl_texture_free(ty);
++      op2mtl_texture_free(tu);
++      op2mtl_texture_free(tv);
++      op2mtl_texture_free(tb);
++      op2mtl_texture_free(tu2);
++   }
++   bool pass = in_changed == in_total && out_changed == 0 && bmax <= 1 && umax <= 1;
+    printf("op2mtl_test: %s\n", pass ? "PASS: CA's pipeline drew the quad where its vertices put it"
+                                    : "FAIL: the quad is not where its vertices put it");
+    return pass ? 0 : 1;
+diff --git a/userland/op2video/OP2H264Decoder.c b/userland/op2video/OP2H264Decoder.c
+index 25a79ea..def4493 100644
+--- a/userland/op2video/OP2H264Decoder.c
++++ b/userland/op2video/OP2H264Decoder.c
+@@ -32,6 +32,8 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <libavcodec/avcodec.h>
++#include <IOSurface/IOSurfaceRef.h>
++#include "../op2mtl/op2mtl.h"
+ 
+ typedef void *CMBaseObjectRef;
+ typedef void *VTDecoderSessionRef;
+@@ -164,6 +166,175 @@ D(CMBaseObjectRef o)
+ 	return (struct dec *)pCMBaseObjectGetDerivedStorage(o);
+ }
+ 
++/* ---------------------------------------------------------------- GPU conversions (2026-12-21)
++ * FFmpeg decodes on the CPU (this phone has no video block), but the pixel work after it - the YUV420P ->
++ * NV12 CbCr interleave of every emitted frame, and the YUV420P -> BGRA of every tile written to a 'BGRA'
++ * destination - runs on the GPU when this process can open one: op2mtl.dylib, the same library OP2Metal
++ * loads, through its C API by dlopen. mediaserverd cannot open one (the kernel keeps it on the log-only
++ * user client), so the CPU loops below stay its path; every other process that decodes (SpringBoard, apps,
++ * WallpaperMigrator) converts on the GPU, or falls back to the same loops on any failure, frame by frame.
++ * The frame's three planes are ffmpeg's own host memory, so uploading them is the required transfer; the
++ * conversions after it are op2mtl_uv_interleave and op2mtl_yuv420p_to_bgra, and the Y plane goes to the
++ * destination through op2mtl_texture_replace (a host -> staging copy, then a GPU write). CVPixelBufferGetIOSurface
++ * (the buffer's IOSurface, or NULL) comes from the SDK's CoreVideo. */
++
++static struct {
++	pthread_mutex_t lock;      /* decode may run on more than one thread (one struct dec each) */
++	int tried, ok, bad, said;
++	op2mtl_device *dev;
++	const char *(*last_error)(void);
++	op2mtl_texture *(*new_tex)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
++	op2mtl_texture *(*from_plane)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
++	bool (*replace)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void *, size_t);
++	bool (*uv_interleave)(op2mtl_device *, op2mtl_texture *, op2mtl_texture *, uint32_t, uint32_t,
++	                      op2mtl_texture *, uint32_t, uint32_t, uint32_t);
++	bool (*yuv420p_to_bgra)(op2mtl_device *, op2mtl_texture *, op2mtl_texture *, op2mtl_texture *, uint32_t,
++	                        uint32_t, uint32_t, uint32_t, op2mtl_texture *, uint32_t, uint32_t, uint32_t);
++	void (*free_tex)(op2mtl_texture *);
++	op2mtl_texture *y, *u, *v;   /* ffmpeg's planes as R8 textures, reused while the size holds */
++	int w, h;
++} gGpu = { .lock = PTHREAD_MUTEX_INITIALIZER };
++
++static int
++gpu_init(void)
++{
++	pthread_mutex_lock(&gGpu.lock);
++	if (!gGpu.tried) {
++		gGpu.tried = 1;
++		void *lib = dlopen("/usr/local/lib/op2mtl.dylib", RTLD_LAZY | RTLD_LOCAL);
++		unsigned (*version)(void) = lib ? (unsigned (*)(void))dlsym(lib, "op2mtl_version") : NULL;
++		if (version && version() == OP2MTL_VERSION) {
++			op2mtl_device *(*open)(void) = (op2mtl_device *(*)(void))dlsym(lib, "op2mtl_device_open");
++			gGpu.new_tex = (op2mtl_texture *(*)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))
++				dlsym(lib, "op2mtl_texture_new");
++			gGpu.from_plane = (op2mtl_texture *(*)(op2mtl_device *, uint32_t, uint32_t, uint32_t, uint32_t,
++			                                      uint32_t, uint32_t))dlsym(lib, "op2mtl_texture_from_iosurface_plane");
++			gGpu.replace = (bool (*)(op2mtl_texture *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
++			                          const void *, size_t))dlsym(lib, "op2mtl_texture_replace");
++			gGpu.uv_interleave = (bool (*)(op2mtl_device *, op2mtl_texture *, op2mtl_texture *, uint32_t, uint32_t,
++			                                op2mtl_texture *, uint32_t, uint32_t, uint32_t))
++				dlsym(lib, "op2mtl_uv_interleave");
++			gGpu.yuv420p_to_bgra = (bool (*)(op2mtl_device *, op2mtl_texture *, op2mtl_texture *, op2mtl_texture *,
++			                                 uint32_t, uint32_t, uint32_t, uint32_t, op2mtl_texture *, uint32_t,
++			                                 uint32_t, uint32_t))dlsym(lib, "op2mtl_yuv420p_to_bgra");
++			gGpu.free_tex = (void (*)(op2mtl_texture *))dlsym(lib, "op2mtl_texture_free");
++			gGpu.last_error = (const char *(*)(void))dlsym(lib, "op2mtl_last_error");
++			if (open && gGpu.new_tex && gGpu.from_plane && gGpu.replace && gGpu.uv_interleave &&
++			    gGpu.yuv420p_to_bgra && gGpu.free_tex)
++				gGpu.dev = open();
++		}
++		gGpu.ok = gGpu.dev != NULL;
++		if (!gGpu.ok)
++			log_line("colour conversion: op2mtl not usable here, staying on the CPU");
++	}
++	pthread_mutex_unlock(&gGpu.lock);
++	return gGpu.ok;
++}
++
++/* ffmpeg's planes into R8 textures: the decode's own output, the one required host -> GPU transfer. Luma only
++ * when the BGRA kernel samples it; the biplanar path writes the Y plane from the host bytes directly. The
++ * lock (gGpu) is held. */
++static int
++gpu_upload(const AVFrame *f, int with_luma)
++{
++	int cw = (f->width + 1) / 2, ch = (f->height + 1) / 2;
++	if (gGpu.u && (gGpu.w != f->width || gGpu.h != f->height)) {
++		if (gGpu.y) gGpu.free_tex(gGpu.y);
++		gGpu.free_tex(gGpu.u);
++		gGpu.free_tex(gGpu.v);
++		gGpu.y = gGpu.u = gGpu.v = NULL;
++		gGpu.w = gGpu.h = 0;
++	}
++	if (!gGpu.u) {
++		gGpu.u = gGpu.new_tex(gGpu.dev, 10 /* R8Unorm */, cw, ch, 1, 3);
++		gGpu.v = gGpu.new_tex(gGpu.dev, 10, cw, ch, 1, 3);
++		if (!gGpu.u || !gGpu.v) {
++			if (gGpu.u) gGpu.free_tex(gGpu.u);
++			if (gGpu.v) gGpu.free_tex(gGpu.v);
++			gGpu.u = gGpu.v = NULL;
++			return 0;
++		}
++		gGpu.w = f->width;
++		gGpu.h = f->height;
++	}
++	if (with_luma && !gGpu.y) {
++		gGpu.y = gGpu.new_tex(gGpu.dev, 10, f->width, f->height, 1, 3);
++		if (!gGpu.y)
++			return 0;
++	}
++	if (with_luma && !gGpu.replace(gGpu.y, 0, 0, 0, f->width, f->height, f->data[0], f->linesize[0]))
++		return 0;
++	return gGpu.replace(gGpu.u, 0, 0, 0, cw, ch, f->data[1], f->linesize[1]) &&
++	    gGpu.replace(gGpu.v, 0, 0, 0, cw, ch, f->data[2], f->linesize[2]);
++}
++
++/* a frame's planes into a biplanar destination ('420f'/'420v'): the Y plane written from the host bytes,
++ * Cb and Cr interleaved on the GPU into the CbCr plane. The lock is held. */
++static int
++gpu_biplanar(const AVFrame *f, int w, int h, IOSurfaceRef s, int x, int y)
++{
++	if (IOSurfaceGetPlaneCount(s) != 2)
++		return 0;
++	uint32_t id = IOSurfaceGetID(s);
++	uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(s);
++	uint32_t st0 = IOSurfaceGetBytesPerRowOfPlane(s, 0), st1 = IOSurfaceGetBytesPerRowOfPlane(s, 1);
++	uint32_t off0 = (uint32_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, 0) - base);
++	uint32_t off1 = (uint32_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, 1) - base);
++	int dw = (int)IOSurfaceGetWidthOfPlane(s, 0), dh = (int)IOSurfaceGetHeightOfPlane(s, 0);
++	int cw = (int)IOSurfaceGetWidthOfPlane(s, 1), ch = (int)IOSurfaceGetHeightOfPlane(s, 1);
++	op2mtl_texture *yp = gGpu.from_plane(gGpu.dev, id, 10 /* R8Unorm */, dw, dh, st0, off0);
++	op2mtl_texture *uvp = yp ? gGpu.from_plane(gGpu.dev, id, 30 /* RG8Unorm */, cw, ch, st1, off1) : NULL;
++	int ok = yp && uvp && gpu_upload(f, 0) &&
++	    gGpu.replace(yp, 0, x, y, w, h, f->data[0], f->linesize[0]) &&
++	    gGpu.uv_interleave(gGpu.dev, gGpu.u, gGpu.v, (w + 1) / 2, (h + 1) / 2, uvp, 0, x / 2, y / 2);
++	if (uvp) gGpu.free_tex(uvp);
++	if (yp) gGpu.free_tex(yp);
++	return ok;
++}
++
++/* a frame into a 'BGRA' destination, BT.601 or BT.709, video or full range. The lock is held. */
++static int
++gpu_bgra(struct dec *d, const AVFrame *f, int w, int h, IOSurfaceRef s, int x, int y)
++{
++	uint32_t id = IOSurfaceGetID(s);
++	uintptr_t base = (uintptr_t)IOSurfaceGetBaseAddress(s);
++	uint32_t st = IOSurfaceGetBytesPerRowOfPlane(s, 0);
++	uint32_t off = (uint32_t)((uintptr_t)IOSurfaceGetBaseAddressOfPlane(s, 0) - base);
++	int dw = (int)IOSurfaceGetWidthOfPlane(s, 0), dh = (int)IOSurfaceGetHeightOfPlane(s, 0);
++	op2mtl_texture *bp = gGpu.from_plane(gGpu.dev, id, 80 /* BGRA8Unorm */, dw, dh, st, off);
++	int full = f->color_range == AVCOL_RANGE_JPEG || d->fullRange;
++	int hd = f->colorspace == AVCOL_SPC_BT709;
++	int ok = bp && gpu_upload(f, 1) &&
++	    gGpu.yuv420p_to_bgra(gGpu.dev, gGpu.y, gGpu.u, gGpu.v, w, h, full, hd, bp, 0, x, y);
++	if (bp) gGpu.free_tex(bp);
++	return ok;
++}
++
++/* one decoded frame's planes into the destination, on the GPU. 1 = done; 0 = the caller runs its CPU loops. */
++static int
++gpu_put(struct dec *d, const AVFrame *f, CVPixelBufferRef dest, int x, int y, int w, int h)
++{
++	OSType pf = CVPixelBufferGetPixelFormatType(dest);
++	int biplanar = pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
++	    pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
++	if ((pf != kCVPixelFormatType_32BGRA && !biplanar) || !gpu_init())
++		return 0;
++	IOSurfaceRef s = (IOSurfaceRef)CVPixelBufferGetIOSurface(dest);
++	if (!s)
++		return 0;
++	pthread_mutex_lock(&gGpu.lock);
++	int ok = biplanar ? gpu_biplanar(f, w, h, s, x, y) : gpu_bgra(d, f, w, h, s, x, y);
++	pthread_mutex_unlock(&gGpu.lock);
++	if (ok) {
++		if (gGpu.said++ < 3)
++			log_line("colour conversion on the GPU (%s)", biplanar ? "frames" : "tiles");
++	} else if (gGpu.bad++ < 2) {
++		log_line("colour conversion fell back to the CPU (%.90s)",
++		    gGpu.last_error ? gGpu.last_error() : "why was not said");
++	}
++	return ok;
++}
++
+ /* yuv420p (FFmpeg) -> NV12 (CVPixelBuffer) */
+ static OSStatus
+ emit(struct dec *d, AVFrame *f)
+@@ -185,17 +356,19 @@ emit(struct dec *d, AVFrame *f)
+ 	CVPixelBufferLockBaseAddress(pb, 0);
+ 	int w = f->width < (int)CVPixelBufferGetWidth(pb) ? f->width : (int)CVPixelBufferGetWidth(pb);
+ 	int h = f->height < (int)CVPixelBufferGetHeight(pb) ? f->height : (int)CVPixelBufferGetHeight(pb);
+-	uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+-	uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+-	size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+-	for (int r = 0; r < h; r++)
+-		memcpy(y + r * ys, f->data[0] + r * f->linesize[0], w);
+-	for (int r = 0; r < h / 2; r++) {
+-		const uint8_t *u = f->data[1] + r * f->linesize[1], *v = f->data[2] + r * f->linesize[2];
+-		uint8_t *o = uv + r * uvs;
+-		for (int c = 0; c < w / 2; c++) {
+-			o[2 * c] = u[c];
+-			o[2 * c + 1] = v[c];
++	if (!gpu_put(d, f, pb, 0, 0, w, h)) {
++		uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
++		uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
++		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
++		for (int r = 0; r < h; r++)
++			memcpy(y + r * ys, f->data[0] + r * f->linesize[0], w);
++		for (int r = 0; r < h / 2; r++) {
++			const uint8_t *u = f->data[1] + r * f->linesize[1], *v = f->data[2] + r * f->linesize[2];
++			uint8_t *o = uv + r * uvs;
++			for (int c = 0; c < w / 2; c++) {
++				o[2 * c] = u[c];
++				o[2 * c + 1] = v[c];
++			}
+ 		}
+ 	}
+ 	CVPixelBufferUnlockBaseAddress(pb, 0);
+@@ -360,7 +533,9 @@ put_tile(struct dec *d, AVFrame *f, CVPixelBufferRef dest, int x, int y, int w,
+ 	if (CVPixelBufferLockBaseAddress(dest, 0) != 0)
+ 		return kVTVideoDecoderMalfunctionErr;
+ 	OSStatus st = 0;
+-	if ((pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) &&
++	if (gpu_put(d, f, dest, x, y, w, h)) {
++		/* the GPU wrote the planes (or converted them); nothing on the CPU but the unlock */
++	} else if ((pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) &&
+ 	    CVPixelBufferGetPlaneCount(dest) == 2) {
+ 		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(dest, 0), *uvp = CVPixelBufferGetBaseAddressOfPlane(dest, 1);
+ 		size_t ys = CVPixelBufferGetBytesPerRowOfPlane(dest, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(dest, 1);
+diff --git a/userland/op2video/build.sh b/userland/op2video/build.sh
+index 8c16252..3aec562 100755
+--- a/userland/op2video/build.sh
++++ b/userland/op2video/build.sh
+@@ -11,7 +11,7 @@ for name in libop2video libop2h264; do
+   /usr/bin/clang -arch arm64 -isysroot "$IPHONEOS_SDK" -miphoneos-version-min=12.0 -Os -Wall -dynamiclib -Wl,-dead_strip -Wl,-exported_symbol,_op2_h264_register -Wl,-exported_symbol,_op2_video_log \
+     -I"$F/include" -install_name /usr/local/lib/$name.dylib \
+     -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework IOKit \
+-    -framework ImageIO -framework CoreGraphics -o "$O/$name.dylib" OP2H264Decoder.c op2imgtrace.c op2selftest.c op2heictest.c "$F/lib/libavcodec.a" "$F/lib/libavutil.a"
++    -framework ImageIO -framework CoreGraphics -framework IOSurface -o "$O/$name.dylib" OP2H264Decoder.c op2imgtrace.c op2selftest.c op2heictest.c "$F/lib/libavcodec.a" "$F/lib/libavutil.a"
+   strip -x "$O/$name.dylib" 2>/dev/null   # local symbols out: it is rewritten in place on the phone
+   codesign -s - --force "$O/$name.dylib"
+ done

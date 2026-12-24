@@ -1,0 +1,63 @@
+diff -ruN a/userland/op2ssh/op2box.c b/userland/op2ssh/op2box.c
+--- a/userland/op2ssh/op2box.c	2026-12-17 17:15:48
++++ b/userland/op2ssh/op2box.c	2026-12-17 17:16:57
+@@ -1,6 +1,6 @@
+ /*
+  * op2box: the few file and process commands the SSH shell needs (iOS ships none). One program, named by its links:
+- * ls cat cp mv rm mkdir ln chmod head tail grep ps killall sha256 sync sleep. Plain versions: see usage() for the options.
++ * ls cat cp mv rm mkdir ln chmod head tail grep ps killall sha256 sync sleep date. Plain versions: see usage() for the options.
+  * cp and mv replace a file by renaming a complete new copy over it, so a library in use keeps its old contents until
+  * its program restarts. rm takes single files and empty folders only: no recursive delete, on purpose.
+  */
+@@ -14,6 +14,7 @@
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <sys/sysctl.h>
++#include <sys/time.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -29,7 +30,7 @@
+ {
+ 	fprintf(stderr, "ls [-l] [PATH..] | cat/sha256 [FILE..] | cp/mv FROM TO | rm FILE-OR-EMPTY-FOLDER.. | mkdir [-p] DIR.. |\n"
+ 	    "ln -s TO LINK | chmod OCTAL PATH.. | head/tail [-n N] [FILE] | grep [-v] TEXT [FILE] | ps | killall [-SIG] NAME |\n"
+-	    "sleep S | sync\n");
++	    "sleep S | sync | date [-s SECONDS-SINCE-1970]\n");
+ 	return 2;
+ }
+ 
+@@ -297,6 +298,22 @@
+ 		return i < argc && sig > 0 ? procs(argv[i], sig) : usage();
+ 	} else if (IS("sleep") && argc == 2) {
+ 		usleep((useconds_t)(atof(argv[1]) * 1e6));
++	} else if (IS("date")) {                  /* date, or date -s SECONDS-SINCE-1970 */
++		struct timeval tv;
++		char when[40];
++		if (argc == 3 && OPT("-s")) {
++			char *e;
++			tv = (struct timeval){ .tv_sec = strtol(argv[i], &e, 10) };
++			if (*e != '\0' || tv.tv_sec < 1794571200)
++				return usage();
++			if (settimeofday(&tv, NULL) != 0)
++				return bad("settimeofday");
++		} else if (argc != 1) {
++			return usage();
++		}
++		gettimeofday(&tv, NULL);
++		strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S %Z", localtime(&tv.tv_sec));
++		printf("%s (%ld)\n", when, (long)tv.tv_sec);
+ 	} else if (IS("sync")) {
+ 		sync();
+ 	} else {
+diff -ruN a/userland/op2ssh/op2ssh.c b/userland/op2ssh/op2ssh.c
+--- a/userland/op2ssh/op2ssh.c	2026-12-17 17:17:11
++++ b/userland/op2ssh/op2ssh.c	2026-12-17 17:17:11
+@@ -78,7 +78,7 @@
+ static int
+ server(void)
+ {
+-	static const char *const applets[] = { "ls", "cat", "cp", "mv", "rm", "mkdir", "ln", "chmod", "head", "tail", "ps",
++	static const char *const applets[] = { "ls", "date", "cat", "cp", "mv", "rm", "mkdir", "ln", "chmod", "head", "tail", "ps",
+ 		"killall", "sha256", "sync", "sleep", "grep", NULL };
+ 	struct stat st;
+ 	char p[128];

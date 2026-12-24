@@ -1,0 +1,68 @@
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2I2C.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2I2C.cpp
+@@ -42,6 +42,7 @@
+ extern "C" void op2_screen_user_input(void);    /* OP2Framebuffer: a real touch, the idle timer may turn the screen off */
+ extern "C" bool op2_fb_is_power_off(void);
+ extern "C" bool op2_fb_ios_asleep(void);   /* OP2Framebuffer: iOS asked for display sleep (op2fb_keepon keeps it lit) */
++extern "C" bool op2_fb_take_wake_open(void);   /* OP2Framebuffer: open the lock screen after an automatic wake */
+ extern "C" uint64_t op2_fb_get_last_kick(void);
+ extern "C" void op2_keep(const char *fmt, ...) __printflike(1, 2);
+ 
+@@ -846,6 +847,11 @@
+ 					    nudgeCount, nowS);
+ 				}
+ 			}
++		}
++		if (unlockState == 0 && !prevDown && op2_fb_take_wake_open()) {
++			unlockState = 1;   /* as after a tap-to-wake: the second press once iOS reports the display on */
++			unlockPolls = 0;
++			IOLog("OP2I2C: nobody has touched the lock screen: opening it, so iOS stops asking for display sleep\n");
+ 		}
+ 		if (unlockState == 2) {
+ 			op2_home_button_post(0);
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp
+@@ -2390,7 +2390,26 @@
+ static thread_call_t op2_fb_nosleep_call;
+ static uint64_t op2_fb_nosleep_last;
+ static uint32_t op2_fb_nosleep_count;
++static volatile bool op2_fb_wake_open;   /* OP2I2C's poll loop sends the second Home press that opens the lock screen */
++
++/*
++ * 2026-12-17 (heat): iOS asks for display sleep every ~7 s on an untouched lock screen, and every wake draws it again at
++ * 15 to 18 fps: about a quarter of a core and 10 % of the GPU for nothing (four idle boots with it, four without). The
++ * home screen has Auto-Lock "Never" and never asks. So after op2wakeopen=N automatic wakes the lock screen is opened,
++ * as tap-to-wake already does: the screen stays lit, on the home screen. 0 (default): off.
++ */
++extern "C" bool op2_fb_take_wake_open(void);
+ 
++bool
++op2_fb_take_wake_open(void)
++{
++	bool v = op2_fb_wake_open;
++	if (v) {
++		op2_fb_wake_open = false;
++	}
++	return v;
++}
++
+ static void
+ op2_fb_nosleep_run(__unused thread_call_param_t a, __unused thread_call_param_t b)
+ {
+@@ -2423,6 +2442,16 @@
+ 	op2_home_button_post(1);
+ 	IOSleep(80);
+ 	op2_home_button_post(0);
++	static int sOpenAfter = -1;
++	if (sOpenAfter < 0) {
++		sOpenAfter = 0;
++		PE_parse_boot_argn("op2wakeopen", &sOpenAfter, sizeof(sOpenAfter));
++	}
++	/* every 10th wake after that tries again, should the press have been lost */
++	if (sOpenAfter > 0 && op2_fb_nosleep_count + 1 >= (uint32_t)sOpenAfter &&
++	    (op2_fb_nosleep_count + 1 - (uint32_t)sOpenAfter) % 10 == 0) {
++		op2_fb_wake_open = true;
++	}
+ 	if (++op2_fb_nosleep_count <= 20 || (op2_fb_nosleep_count % 50) == 0) {
+ 		IOLog("OP2 FB: display sleep answered with a wake (Home press #%u)\n", op2_fb_nosleep_count);
+ 	}

@@ -1,0 +1,92 @@
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2GPU.h
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2GPU.h
+@@ -61,6 +61,7 @@
+ #define A4XX_CP_ME_STATUS               0x4d1
+ #define A4XX_CP_HW_FAULT                0x4d8
+ #define A4XX_CP_PROTECT_STATUS          0x4da
++#define A4XX_RBBM_CLOCK_CTL             0x020   /* master switch of the GPU's own clock gating */
+ #define A4XX_RBBM_SP_HYST_CNT           0x021
+ #define A4XX_RBBM_AHB_CMD               0x025
+ #define A4XX_RBBM_INTERFACE_HANG_INT_CTL 0x02f
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2GPU.cpp
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2GPU.cpp
+@@ -501,7 +501,51 @@
+ #define OP2_GPU_CP(n) do { if (fHangs == 0) op2_gpu_log("OP2 GPU: init checkpoint %s\n", n); } while (0)
+ 
+ /*
+- * gpu_init bits: 1 VBIF, 2 hang-detect, 4 UCHE, 8 SP regfile sleep, 16 SP/TP power
++ * Hardware clock gating (2026-12-17, heat; gpu_init bit 32, off by default). The GPU can stop the clock of each of its
++ * blocks by itself while that block has nothing to do. Nothing here ever switched that on. Linux does at every start
++ * (a4xx_enable_hwcg), with one exception: A430 before patch 2, where it is left off because of a timing problem with
++ * SP/TP power. Ours is patch 2 (live.dts qcom,chipid 0x4030002).
++ * Offsets: Mesa a4xx.xml. Values and order: compared with a4xx_enable_hwcg in Linux v6.6 (17 December).
++ * CLOCK_CTL is the master switch; 0 there puts everything back to ungated.
++ */
++static const struct { uint16_t reg; uint8_t count; uint32_t val; } kOP2GPUHwcg[] = {
++	{ 0x004, 4, 0x02222202 },   /* CLOCK_CTL_TP */
++	{ 0x008, 4, 0x00002222 },   /* CLOCK_CTL2_TP */
++	{ 0x00c, 4, 0x0e739ce7 },   /* CLOCK_HYST_TP */
++	{ 0x010, 4, 0x00111111 },   /* CLOCK_DELAY_TP */
++	{ 0x068, 4, 0x22222222 },   /* CLOCK_CTL_SP */
++	{ 0x06c, 4, 0x00222222 },   /* CLOCK_CTL2_SP */
++	{ 0x070, 4, 0x00000104 },   /* CLOCK_HYST_SP */
++	{ 0x074, 4, 0x00000081 },   /* CLOCK_DELAY_SP */
++	{ 0x014, 1, 0x22222222 },   /* CLOCK_CTL_UCHE */
++	{ 0x015, 1, 0x02222222 },   /* CLOCK_CTL2_UCHE */
++	{ 0x016, 1, 0x00000000 },   /* CLOCK_CTL3_UCHE */
++	{ 0x017, 1, 0x00000000 },   /* CLOCK_CTL4_UCHE */
++	{ 0x018, 1, 0x00004444 },   /* CLOCK_HYST_UCHE */
++	{ 0x019, 1, 0x00001112 },   /* CLOCK_DELAY_UCHE */
++	{ 0x078, 4, 0x22222222 },   /* CLOCK_CTL_RB */
++	{ 0x07c, 4, 0x00022020 },   /* CLOCK_CTL2_RB (A420 has 0x00002020) */
++	{ 0x082, 4, 0x00000922 },   /* CLOCK_CTL_MARB_CCU */
++	{ 0x086, 4, 0x00000000 },   /* CLOCK_HYST_RB_MARB_CCU */
++	{ 0x08e, 4, 0x00000001 },   /* CLOCK_DELAY_RB_MARB_CCU_L1 */
++	{ 0x01a, 1, 0x02222222 },   /* CLOCK_MODE_GPC */
++	{ 0x01c, 1, 0x04100104 },   /* CLOCK_HYST_GPC */
++	{ 0x01b, 1, 0x00022222 },   /* CLOCK_DELAY_GPC */
++	{ 0x081, 1, 0x00000022 },   /* CLOCK_CTL_COM_DCOM */
++	{ 0x080, 1, 0x0000010f },   /* CLOCK_HYST_COM_DCOM */
++	{ 0x08d, 1, 0x00000022 },   /* CLOCK_DELAY_COM_DCOM */
++	{ 0x01d, 1, 0x00222222 },   /* CLOCK_CTL_TSE_RAS_RBBM */
++	{ 0x01e, 1, 0x00004104 },   /* CLOCK_HYST_TSE_RAS_RBBM */
++	{ 0x01f, 1, 0x00000222 },   /* CLOCK_DELAY_TSE_RAS_RBBM */
++	{ 0x08a, 1, 0x00000000 },   /* CLOCK_CTL_HLSQ */
++	{ 0x08b, 1, 0x00000000 },   /* CLOCK_HYST_HLSQ */
++	{ 0x08c, 1, 0x00220000 },   /* CLOCK_DELAY_HLSQ */
++	{ A4XX_RBBM_CLOCK_CTL, 1, 0xaaaaaaaa },
++	{ 0x042, 1, 0x00000000 },   /* CLOCK_CTL2 */
++};
++
++/*
++ * gpu_init bits: 1 VBIF, 2 hang-detect, 4 UCHE, 8 SP regfile sleep, 16 SP/TP power, 32 hardware clock gating
+  * (checkpoints are logged on the first start only, so a bus stall names its block)
+  */
+ bool
+@@ -567,6 +611,11 @@
+ 		writeGPU(A4XX_RBBM_SP_REGFILE_SLEEP_CNTL_1, 0x00000441);
+ 		OP2_GPU_CP("sp-regfile");
+ 	}
++	if (fHangs == 0) {   /* read only: what the reset leaves */
++		op2_gpu_log("OP2 GPU: clock gating: CLOCK_CTL=0x%08x SP0=0x%08x TP0=0x%08x RB0=0x%08x UCHE=0x%08x; gpu_init 32 %s\n",
++		      readGPU(A4XX_RBBM_CLOCK_CTL), readGPU(0x068), readGPU(0x004), readGPU(0x078), readGPU(0x014),
++		      (gOP2GPUInitSteps & 32) ? "on" : "off");
++	}
+ 	uint32_t pwr = readGPU(A4XX_RBBM_POWER_STATUS);
+ 	bool sptp = (pwr & A4XX_SP_TP_PWR_ON) != 0;
+ 	if ((gOP2GPUInitSteps & 16) && !sptp) {
+@@ -579,6 +628,14 @@
+ 		}
+ 		OP2_GPU_CP("sp-tp");
+ 	}
++	if ((gOP2GPUInitSteps & 32) && sptp) {   /* after SP/TP power is up; runs again after every recovery */
++		for (uint32_t i = 0; i < sizeof(kOP2GPUHwcg) / sizeof(kOP2GPUHwcg[0]); i++) {
++			for (uint32_t n = 0; n < kOP2GPUHwcg[i].count; n++) {
++				writeGPU(kOP2GPUHwcg[i].reg + n, kOP2GPUHwcg[i].val);
++			}
++		}
++		OP2_GPU_CP("hwcg");
++	}
+ 	if (fHangs == 0) {
+ 		op2_gpu_log("OP2 GPU: core reset; RBBM_STATUS=0x%08x POWER_STATUS=0x%08x SP/TP=%s\n",
+ 		      readGPU(A4XX_RBBM_STATUS), pwr, sptp ? "on" : "off");

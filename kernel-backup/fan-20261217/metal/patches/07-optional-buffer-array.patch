@@ -1,0 +1,22 @@
+--- a/out/mesa-ios15/mesa-25.0.7/src/compiler/air/air_to_nir.c
++++ b/out/mesa-ios15/mesa-25.0.7/src/compiler/air/air_to_nir.c
+@@ -2404,6 +2404,19 @@
+                              (unsigned)index);
+          c->tg_param_plus1 = param + 1;
+          break;
++      case 0:
++         /* MPS's "linked kernel" arguments, array_ref<void> behind MPSImageLinkingEnabled (2026-12-17): absent unless
++          * the pipeline turns the predicate on. Nothing binds one here, and without this line 55 of the 1824 kernels
++          * of iOS 15.6's MPSImage (every histogram) were refused, which MPS answers with abort(). */
++         if (md_key_node(node, "air.function_constant")) {
++            const char *an = md_key_str(node, "air.arg_name");
++            air_note(c, "buffer %u (%s) is taken as absent: an optional array of buffers", (unsigned)index,
++                     an ? an : "unnamed");
++            p.class = AIR_PTR_UBO;
++            c->params[param] = air_val_ptr(c, p);
++            return true;
++         }
++         return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
+       default:
+          return air_error(c, "interface: a buffer in address space %u", (unsigned)as);
+       }

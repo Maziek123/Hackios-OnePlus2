@@ -1,0 +1,45 @@
+# Wi-Fi firmware (Qualcomm, not redistributed in this repository) and the header generated from it
+/firmware/qca6174/
+/xnu/xnu-4903.270.47/iokit/Kernel/arm/op2_wifi_fw.h
+/xnu/xnu-4903.270.47/iokit/Kernel/arm/op2_wifi_net.h
+/xnu/xnu-8020.140.41/iokit/Kernel/arm/op2_wifi_fw.h
+/xnu/xnu-8020.140.41/iokit/Kernel/arm/op2_wifi_net.h
+# op2shell built into the kernel (tools/build-xnu.sh)
+/xnu/xnu-4903.270.47/bsd/kern/op2_shell_blob.h
+/xnu/xnu-4903.270.47/bsd/kern/op2_netd_blob.h
+/xnu/xnu-4903.270.47/bsd/kern/op2_gpu_blob.h
+/xnu/xnu-8020.140.41/bsd/kern/op2_shell_blob.h
+/xnu/xnu-8020.140.41/bsd/kern/op2_netd_blob.h
+/xnu/xnu-8020.140.41/bsd/kern/op2_gpu_blob.h
+# local only (2026-11-29): round logs and camera frames (network names, the phone's MAC), backups read from the phone
+/logs/
+/backup/
+# fetched or built, never committed: the hakios checkout (tools/mesa-*.sh), Mesa trees, the kernel build, boot images,
+# OP2Metal's build, the camera tool's app bundle
+/reference/
+/out/mesa-host/
+/out/mesa-ios/
+/out/mesa-ios15/
+/out/op2netd/
+/out/xnu-boot.img
+/out/ios15-test-rd.img
+/out/ios15-userdata.dmg
+/xnu/xnu-4903.270.47/BUILD/
+/xnu/xnu-8020.140.41/BUILD/
+/userland/OP2Metal/build/
+/tools/camgrab/camgrab.app/
+# private: AI chat transcripts, session prompts (README "Repository layout")
+/history/
+/out/op2audio-ios15/
+# 2026-12-05: more build output and local files: tested boot images (tools/snapshot.sh), userdata images and their
+# dated copies, the file tool's test images, OP2Metal's iOS 15 build, the camera tools' compiled binaries, stray
+# npm files, Finder metadata
+/out/snapshots/
+/out/ios15-userdata*.dmg
+/out/hfstest/
+/out/op2metal-ios15/
+/out/package.json
+/out/package-lock.json
+/tools/camgrab/movframes
+/tools/camgrab/bands
+.DS_Store

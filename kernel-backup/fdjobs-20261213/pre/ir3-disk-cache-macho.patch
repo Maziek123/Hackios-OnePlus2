@@ -1,0 +1,49 @@
+--- a/src/freedreno/ir3/ir3_disk_cache.c	2026-12-08 11:17:40
++++ b/src/freedreno/ir3/ir3_disk_cache.c	2026-12-08 11:17:50
+@@ -8,6 +8,12 @@
+ #include "ir3_compiler.h"
+ #include "ir3_nir.h"
+ 
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#include "util/mesa-sha1.h"
++#endif
++
+ #define debug 0
+ 
+ /*
+@@ -34,8 +40,31 @@
+       return;
+ 
+ #ifdef __APPLE__
+-   /* no build id in a Mach-O library to tell one build's shaders from another's: no cache */
+-   return;
++   /*
++    * OnePlus 2 (2026-12-08): the build id is this library's LC_UUID, which ld64 derives from the contents (op2mtl's
++    * translation cache uses it the same way), so a rebuilt library never reads another build's binaries. Without
++    * an LC_UUID: no cache, as before.
++    */
++   Dl_info dl;
++   const struct uuid_command *uc = NULL;
++   if (dladdr((void *)ir3_disk_cache_init, &dl) && dl.dli_fbase) {
++      const struct mach_header_64 *mh = (const struct mach_header_64 *)dl.dli_fbase;
++      const struct load_command *lc = (const struct load_command *)(mh + 1);
++      for (uint32_t i = 0; i < mh->ncmds && !uc; i++, lc = (const struct load_command *)((const char *)lc + lc->cmdsize))
++         if (lc->cmd == LC_UUID)
++            uc = (const struct uuid_command *)lc;
++   }
++   if (!uc)
++      return;
++   uint8_t id_sha1[20];
++   _mesa_sha1_compute(uc->uuid, sizeof uc->uuid, id_sha1);
++
++   const char *renderer = fd_dev_name(compiler->dev_id);
++   char timestamp[41];
++   _mesa_sha1_format(timestamp, id_sha1);
++
++   uint64_t driver_flags = ir3_shader_debug_hash_key();
++   compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+ #else
+    const char *renderer = fd_dev_name(compiler->dev_id);
+    const struct build_id_note *note =

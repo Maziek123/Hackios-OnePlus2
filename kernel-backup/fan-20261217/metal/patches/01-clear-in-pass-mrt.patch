@@ -1,0 +1,18 @@
+--- a/userland/op2mtl/op2mtl.c
++++ b/userland/op2mtl/op2mtl.c
+@@ -3003,10 +3003,11 @@
+          c = (union pipe_color_union){ .f = { 0.0f, 1.0f, 0.0f, 1.0f } };
+       /* 2026-12-17: clear_render_target sets a framebuffer of its own, so each clear was a GPU job of its own, with the
+        * pass flushed around it (Flappy Bird: 602 jobs for 301 frames). pipe->clear draws the same rectangle, same colour,
+-       * same surface, as the first draw of the pass's job, as the depth clear below does. Only the plain case: one
+-       * colour attachment, not an integer format (the colour is floats). OP2MTL_CLEARJOB: the old way. */
+-      if (!dev->clear_job && fb.nr_cbufs == 1 && !util_format_is_pure_integer(color[i].texture->surf->format)) {
+-         dev->pipe->clear(dev->pipe, PIPE_CLEAR_COLOR0, NULL, &c, 0.0, 0);
++       * same surface, as the first draw of the pass's job, as the depth clear below does. With several attachments
++       * (every backboardd pass has a memoryless colour 1) the clear's blend state writes only attachment i: its
++       * colour mask is 0 for the others. Not an integer format (the colour is floats). OP2MTL_CLEARJOB: the old way. */
++      if (!dev->clear_job && !util_format_is_pure_integer(color[i].texture->surf->format)) {
++         dev->pipe->clear(dev->pipe, PIPE_CLEAR_COLOR0 << i, NULL, &c, 0.0, 0);
+          dev->clears_in++;
+       } else {
+          dev->pipe->clear_render_target(dev->pipe, color[i].texture->surf, &c, 0, 0, w, h, false);

@@ -1,0 +1,13 @@
+--- a/out/disabled/services-widgets-3.plist
++++ b/out/disabled/services-widgets-3.plist
+@@ -4,6 +4,10 @@
+ <dict>
+ 	<key>com.apple.Maps.mapspushd</key>
+ 	<true/>
++	<key>com.apple.aggregated</key>
++	<true/>
++	<key>com.apple.aggregated.addaily</key>
++	<true/>
+ 	<key>com.apple.akd</key>
+ 	<true/>
+ 	<key>com.apple.amsengagementd</key>

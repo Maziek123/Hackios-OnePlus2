@@ -1,0 +1,52 @@
+--- a/out/mesa-ios15/mesa-25.0.7/src/gallium/drivers/freedreno/a4xx/fd4_compute.c
++++ b/out/mesa-ios15/mesa-25.0.7/src/gallium/drivers/freedreno/a4xx/fd4_compute.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "pipe/p_state.h"
++#include "util/log.h"
+ 
+ #include "freedreno_resource.h"
+ 
+@@ -19,7 +20,11 @@
+ cs_program_emit(struct fd_ringbuffer *ring, struct ir3_shader_variant *v)
+ {
+    const struct ir3_info *i = &v->info;
+-   enum a3xx_threadsize thrsz = i->double_threadsize ? FOUR_QUADS : TWO_QUADS;
++   /* OnePlus 2 (2026-12-17): ir3 asks for the double thread size for every compute shader with a variable workgroup
++    * size (ir3_should_double_threadsize, gen < 6), and Metal's always is. Registers r24 and up need the small one
++    * (ir3_compiler.c, reg_size_vec4): MPS's MatrixMultiplyNN uses 48 and hung the GPU. */
++   enum a3xx_threadsize thrsz =
++      i->double_threadsize && i->max_reg < 24 ? FOUR_QUADS : TWO_QUADS;
+    unsigned instrlen = v->instrlen;
+ 
+    /* XXX verify that this is the case on a4xx */
+@@ -121,6 +126,12 @@
+    if (!v)
+       return;
+ 
++   /* as fd4_draw.c: private memory cannot be sized here, and SP_CS_PVT_MEM_* is never set */
++   if (unlikely(v->pvtmem_size)) {
++      mesa_loge("fd4: dispatch skipped: the shader needs %u bytes of private memory", v->pvtmem_size);
++      return;
++   }
++
+    if (ctx->dirty_shader[PIPE_SHADER_COMPUTE] & FD_DIRTY_SHADER_PROG)
+       cs_program_emit(ring, v);
+ 
+--- a/userland/op2mtl/op2mtl.c
++++ b/userland/op2mtl/op2mtl.c
+@@ -3849,6 +3849,13 @@
+    k->max_threads = threads_max ? (unsigned)threads_max : 256;
+    k->cso = dev->pipe->create_compute_state(dev->pipe, &(struct pipe_compute_state){
+       .ir_type = PIPE_SHADER_IR_NIR, .prog = cs, .static_shared_mem = k->shared_bytes });
++   /* more than 24 registers: the small thread size only (fd4_compute.c), 16 waves of 32 threads a group */
++   if (k->cso) {
++      struct ir3_shader *sh = ir3_get_shader(k->cso);
++      for (struct ir3_shader_variant *v = sh ? sh->variants : NULL; v; v = v->next)
++         if (v->info.max_reg >= 24 && k->max_threads > 512)
++            k->max_threads = 512;
++   }
+    pthread_mutex_unlock(&dev->lock);
+    if (!k->cso) {
+       op2mtl_kernel_free(k);

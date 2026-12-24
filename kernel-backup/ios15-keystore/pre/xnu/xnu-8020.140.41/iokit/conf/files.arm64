@@ -1,0 +1,13 @@
+iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+
+# Power Domains
+iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+
+# SMP
+iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+
+# OnePlus 2 (MSM8994)
+iokit/Kernel/arm/OP2Watchdog.cpp				optional iokitcpp
+iokit/Kernel/arm/OP2CPU.cpp					optional iokitcpp
+iokit/Kernel/arm/OP2PlatformExpert.cpp				optional iokitcpp
+iokit/Kernel/arm/OP2Entitlements.cpp				optional iokitcpp

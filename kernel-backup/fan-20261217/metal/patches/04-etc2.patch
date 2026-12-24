@@ -1,0 +1,32 @@
+--- a/userland/op2mtl/op2mtl.c
++++ b/userland/op2mtl/op2mtl.c
+@@ -165,6 +165,17 @@
+    case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+    case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    /* ASTC (the iOS 12.4 SDK's MTLPixelFormat values; fd4 samples all of them): CA's wallpaper is 4x4 LDR */
++   /* ETC2 and EAC (2026-12-17): fd4 samples them too (fd4_format.c); GLES-era games ship these */
++   case 170: return PIPE_FORMAT_ETC2_R11_UNORM;
++   case 172: return PIPE_FORMAT_ETC2_R11_SNORM;
++   case 174: return PIPE_FORMAT_ETC2_RG11_UNORM;
++   case 176: return PIPE_FORMAT_ETC2_RG11_SNORM;
++   case 178: return PIPE_FORMAT_ETC2_RGBA8;
++   case 179: return PIPE_FORMAT_ETC2_SRGBA8;
++   case 180: return PIPE_FORMAT_ETC2_RGB8;
++   case 181: return PIPE_FORMAT_ETC2_SRGB8;
++   case 182: return PIPE_FORMAT_ETC2_RGB8A1;
++   case 183: return PIPE_FORMAT_ETC2_SRGB8A1;
+    case 204: return PIPE_FORMAT_ASTC_4x4;
+    case 205: return PIPE_FORMAT_ASTC_5x4;
+    case 206: return PIPE_FORMAT_ASTC_5x5;
+--- a/userland/OP2Metal/OP2Metal.m
++++ b/userland/OP2Metal/OP2Metal.m
+@@ -1545,6 +1545,9 @@
+ 		*bw = astc[k][0];
+ 		*bh = astc[k][1];
+ 		*bytes = 16;
++	} else if (fmt >= 170 && fmt <= 183) {   /* ETC2 and EAC */
++		*bw = *bh = 4;
++		*bytes = fmt < 174 || fmt >= 180 ? 8 : 16;
+ 	} else {
+ 		*bw = *bh = 1;
+ 		*bytes = (unsigned)bytesPerPixel(fmt);

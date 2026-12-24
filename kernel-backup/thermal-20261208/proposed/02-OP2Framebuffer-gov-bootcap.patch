@@ -1,0 +1,43 @@
+--- a/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp	2026-12-08 09:48:20
++++ b/xnu/xnu-8020.140.41/iokit/Kernel/arm/OP2Framebuffer.cpp	2026-12-08 09:48:20
+@@ -757,16 +757,22 @@
+ 		OSIncrementAtomic((volatile SInt32 *)&op2_ui_touches);
+ 	}
+ }
++
++static uint32_t op2_gov_boot_s = 180;   /* boot-arg op2gov_boot: longest "fast until the UI is up" phase, s */
++static uint64_t op2_gov_t0;             /* when the governor started (mach_absolute_time) */
+ 
+ static int
+ op2_gov_want_fast(uint64_t now)
+ {
+-	uint64_t idle;
++	uint64_t idle, boot;
+ 	nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &idle);
++	nanoseconds_to_absolutetime((uint64_t)op2_gov_boot_s * NSEC_PER_SEC, &boot);
+ 	uint64_t last = op2_ui_activity_abs > op2_fb_last_present_abs ? op2_ui_activity_abs : op2_fb_last_present_abs;
+-	/* fast until the UI is up (OP2_UI_UP frames: the boot's 3-5 minutes of daemons and the lock screen loading),
+-	 * then only while the UI is in use */
+-	return !op2_cpu_thermal && (op2_fb_ui_frames < OP2_UI_UP || now - last < idle);
++	/* fast until the UI is up (OP2_UI_UP frames: the boot's 3-5 minutes of daemons and the lock screen loading), but
++	 * at most op2gov_boot seconds after the governor started (2026-12-08: metal boots that never reach OP2_UI_UP
++	 * frames kept 1536 MHz at the TURBO voltage for the whole run, "OP2 GOV: ... 100%" every minute), then only
++	 * while the UI is in use */
++	return !op2_cpu_thermal && ((op2_fb_ui_frames < OP2_UI_UP && now - op2_gov_t0 < boot) || now - last < idle);
+ }
+ 
+ static void __attribute__((noreturn))
+@@ -827,10 +833,13 @@
+ {
+ 	int on = 1;
+ 	PE_parse_boot_argn("op2gov", &on, sizeof(on));
++	PE_parse_boot_argn("op2gov_boot", &op2_gov_boot_s, sizeof(op2_gov_boot_s));
+ 	if (!on || op2_cpu_lock == NULL) {
+ 		IOLog("OP2 GOV: off (op2gov=0): 1536 MHz unless too hot, as before\n");
+ 		return;
+ 	}
++	op2_gov_t0 = mach_absolute_time();
++	IOLog("OP2 GOV: boot phase: 1536 MHz until %d frames or %u s, whichever comes first\n", OP2_UI_UP, op2_gov_boot_s);
+ 	op2_cpu_gov_on = 1;
+ 	thread_t th;
+ 	if (kernel_thread_start(op2_gov_thread, NULL, &th) == KERN_SUCCESS) {
