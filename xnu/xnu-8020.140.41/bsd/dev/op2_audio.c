@@ -10,6 +10,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <sys/conf.h>
 #include <sys/uio.h>
 #include <kern/clock.h>
@@ -24,6 +25,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IOSleep(unsigned int milliseconds);
 extern int op2_amp_on(void);       /* OP2I2C.cpp; 0 = ok */
 extern void op2_amp_off(void);
+extern void op2_adsp_cx_poll(void);
 extern void op2_keep(const char *fmt, ...) __printflike(1, 2);
 /* Into the kept log and, for the USB log, the console */
 #define SAY(f, ...) do { op2_keep(f, ##__VA_ARGS__); printf(f "\n", ##__VA_ARGS__); } while (0)
@@ -43,6 +45,72 @@ static volatile uint32_t tone_want;
 static volatile uint32_t is_open, in_write;
 static uint8_t wbuf[4096 * 4] __attribute__((aligned(16)));
 
+/* Kernel master volume and alert-slider state (2026-12-24). VirtualAudio's HardwareOnly volume never reaches the
+ * plug-in, so Volume Up/Down change vol_permille here directly. slider_mode: 0 = normal, 1 = silence (mute), 2 = focus
+ * (Focus itself is set in userland by op2sliderd watching kern.op2slidermode; sound stays unmuted for media in focus). */
+static volatile uint32_t vol_permille = 700;
+static volatile uint32_t slider_mode;
+
+void
+op2_audio_set_volume_permille(uint32_t p)
+{
+	if (p > 1000)
+		p = 1000;
+	if (vol_permille != p) {
+		vol_permille = p;
+		SAY("OP2 SOUND: master volume %u.%u%%", p / 10, p % 10);
+	}
+}
+
+void
+op2_audio_volume_step(int delta)
+{
+	int v = (int)vol_permille + delta;
+	if (v < 0)
+		v = 0;
+	op2_audio_set_volume_permille((uint32_t)v);
+}
+
+void
+op2_audio_set_slider_mode(uint32_t m)
+{
+	if (m > 2)
+		return;
+	if (slider_mode != m) {
+		slider_mode = m;
+		SAY("OP2 SOUND: slider mode %u (%s), volume %u.%u%%", m,
+		    m == 1 ? "silence" : m == 2 ? "focus" : "normal", vol_permille / 10, vol_permille % 10);
+	}
+}
+
+static int
+vol_sysctl(struct sysctl_oid *oidp, __unused void *arg1, int arg2, struct sysctl_req *req)
+{
+	int v = (int)vol_permille;
+	int err = sysctl_handle_int(oidp, &v, arg2, req);
+	if (err)
+		return err;
+	if (req->newptr != USER_ADDR_NULL)
+		op2_audio_set_volume_permille(v < 0 ? 0 : (uint32_t)v);
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, op2volume, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, vol_sysctl, "I",
+    "kernel master volume in permille (0..1000)");
+
+static int
+slidermode_sysctl(struct sysctl_oid *oidp, __unused void *arg1, int arg2, struct sysctl_req *req)
+{
+	int v = (int)slider_mode;
+	int err = sysctl_handle_int(oidp, &v, arg2, req);
+	if (err)
+		return err;
+	if (req->newptr != USER_ADDR_NULL)
+		op2_audio_set_slider_mode(v < 0 ? 0 : (uint32_t)v);
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, op2slidermode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, slidermode_sysctl, "I",
+    "alert slider mode: 0 normal, 1 silence, 2 focus");
+
 static uint32_t
 now_ms(void)
 {
@@ -54,7 +122,15 @@ now_ms(void)
 static void a_kick(void) { *(volatile uint32_t *)(ipc + 8) = 1U << 8; }
 static void a_sleep(uint32_t ms) { IOSleep(ms); }
 static void a_log(const char *what, uint32_t a, uint32_t b) { SAY("OP2 SOUND: %s: 0x%x 0x%x", what, a, b); }
-static void a_fill(int16_t *out) { ring_fill(&ring, out); }
+static void a_fill(int16_t *out)
+{
+	ring_fill(&ring, out);
+	uint32_t g = slider_mode == 1 ? 0 : vol_permille;
+	if (g < 1000) {
+		for (uint32_t i = 0; i < 2 * SND_FRAMES; i++)
+			out[i] = (int16_t)((int32_t)out[i] * (int32_t)g / 1000);
+	}
+}
 
 static void
 pins(uint32_t cfg)
@@ -168,6 +244,7 @@ op2_audio_main(vm_offset_t ch, vm_offset_t fifo, uint32_t fifo_size, uint32_t bu
 	SAY("OP2 SOUND: ready, /dev/op2audio");
 
 	for (;;) {
+		op2_adsp_cx_poll();
 		uint32_t t = now_ms();
 		bool want = tone_want != 0 || ring.tone_left != 0 || (last_write != 0 && t - last_write < 1000);
 		if (want) idle_since = t;

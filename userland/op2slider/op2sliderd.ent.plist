@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.private.dndtool</key><true/>
+	<key>com.apple.private.dndtool.user-requested</key><true/>
+	<key>com.apple.donotdisturb</key><true/>
+	<key>com.apple.private.donotdisturb</key><true/>
+	<key>com.apple.private.donotdisturb.mode.assertion.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.mode.assertion.user-requested.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.modeconfiguration.request.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.modeconfiguration.updates.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.modeconfiguration.availability.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.modeconfiguration.modify.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.settings.request.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.settings.updates.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.state.request.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+	<key>com.apple.private.donotdisturb.state.updates.client-identifiers</key>
+	<array><string>com.op2.sliderd</string></array>
+</dict>
+</plist>

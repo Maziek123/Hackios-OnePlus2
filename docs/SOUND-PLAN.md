@@ -128,6 +128,26 @@ ADSP: IPCRTR, DIAG, DIAG_CNTL, sys_mon, fastrpcsmd-apps-dsp, **apr_audio_svc**, 
   Off by hand: delete the bundle's file, or create `/private/var/tmp/op2va.off`. Tests: `tools/va-shim-test.sh`,
   `tools/oslog-test.c`.
 * `OP2NullAudio.c`: UID `Speaker`, no input streams, logs what is asked of it and missing.
+* 2026-12-23: `Speaker` was rejected by `Device_Speaker_Aspen.cpp:589` (`TapStream is enabled by policy but not found`)
+  and routes fell back to `pnul` (`Null_Device`). With the 6s Plus model `DeviceSupportsSiriBargeIn` is true, which turns
+  on `expanseEnabled` (needs a tap/reference input stream on the speaker). The VA shim now also patches `MGGetBoolAnswer`
+  (returns false only for `DeviceSupportsSiriBargeIn` and `DeviceSupportsStereoAudioRecording`) and
+  `_os_feature_enabled_impl` (false only for `VirtualAudio`/`expanseEnabled`): TapStream policy off, our output-only
+  device passes the check. All 6 imports land in `__got` (`imports changed 0x3f`).
+* 2026-12-23 (later): with TapStream past, `Speaker` (ID 35) was created and its port `pspk` published, but every route to it
+  failed with `AggregateDevice_Simple.cpp:95 PRECONDITION FAILURE` and fell back to `Null_Device` (`pnul`). Cause: model 94
+  sets VA's policy word `0x674924` to 2, so its selector `0x29d0ac` returns 1 (SPP aggregate mode 1), which requires >= 1
+  input stream on Speaker. The shim now runs VA's policy initialiser (`gBase + 0x4c548`) after `dlopen` and sets `0x674924`
+  to 1: selector returns 0 (plain aggregate, mode 0, no input-stream requirement) and the effect fourcc is `sprt` (speaker)
+  instead of `clsp` (speakerphone). `0x674938` stays non-zero so expanse stays off.
+* Volume buttons (2026-12-23): sound routed, but VA threw `OutputVolumeControl_HAL_Common.cpp:834 EXCEPTION ... Volume Mode
+  is HardwareOnly but physical device does not support HW volume` (`[volm/outp/0]`). VA's speaker VolumeMode is 0
+  (`HardwareOnly`); its byte flag for "device supports HW volume" is `HasProperty('vdb#', 'outp', element)` on the
+  physical device, and `'vdb#'` also returns the 16-byte `AudioValueRange` `{ min dB, max dB }`. With mode 0 and that flag
+  set, VA skips its (empty here) DSP volume chain and calls `SetPropertyData`/`GetPropertyData` for `'vold'` (Float32 dB).
+  `OP2NullAudio.c` now exposes `'vdb#'` (-60..0 dB), `'vold'` and `'volm'`, and multiplies samples by `10^(dB/20)` in
+  `passOn` before writing `/dev/op2audio` (0 at -60 dB). Kernel's -12 dB / limiter protection is unchanged, and max 0 dB is
+  the level already heard safely. Log: `speaker: volume ... dB (gain ...)`.
 * Which of the two (UID or model) caused the old crash was not tested apart.
 * VirtualAudio looks for its tunings under `iPhone7,1` (the model name in our device tree) and finds none: general sound only.
 

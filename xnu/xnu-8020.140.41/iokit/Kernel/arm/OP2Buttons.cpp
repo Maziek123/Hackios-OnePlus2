@@ -530,6 +530,8 @@ op2_homekey_start(void)
 extern "C" bool op2_spmi_read(uint8_t sid, uint16_t addr, uint8_t *buf, uint32_t len);   /* OP2Battery.cpp */
 extern "C" void op2_screen_power_key(void);   /* OP2Framebuffer.cpp: this press may turn the screen off */
 extern "C" void op2_screen_user_input(void);
+extern "C" void op2_audio_volume_step(int delta);      /* op2_audio.c */
+extern "C" void op2_audio_set_slider_mode(uint32_t mode);
 
 static const struct {
 	const char *name;
@@ -609,6 +611,13 @@ op2_keys_thread(__unused void *param, __unused wait_result_t wr)
 				IOLog("OP2 KEYS: %s %s (press #%u)%s\n", op2_keys[i].name, now ? "DOWN" : "UP", presses,
 				    sent[i] ? "" : ", ignored: the button service is not up yet");
 			}
+			/* Kernel master volume on DOWN press: VirtualAudio's HardwareOnly volume path never reaches the
+			 * plug-in, so the kernel scales samples itself (2026-12-24). */
+			if (now && i == 2) {
+				op2_audio_volume_step(50);
+			} else if (now && i == 1) {
+				op2_audio_volume_step(-50);
+			}
 			if (sent[i]) {
 				op2_screen_user_input();
 				if (now && op2_keys[i].usage == 0x30) {
@@ -617,6 +626,95 @@ op2_keys_thread(__unused void *param, __unused wait_result_t wr)
 				op2_button_post(op2_keys[i].usage, now ? 1 : 0);
 			}
 		}
+	}
+}
+
+/*
+ * Physical 3-position Alert Slider (2026-12-24): TLMM GPIO 34 (key1) and GPIO 77 (key2) with internal pull-ups
+ * and DIR=input (no other pin config writes). Pin-to-position mapping from OnePlus's own tri_state_key.c (drivers/input/misc): keyCode_slider_top /
+ * middle / bottom map to (key1=0, key2=1) / (1, 1) / (key2=0).
+ * In iOS the user wants: top = normal sound, middle = silence (speaker muted by the kernel), bottom = Focus mode on
+ * (kern.op2slidermode = 2; userland op2sliderd turns Focus on and off). Raw pin pairs are logged on every change so
+ * the encoding is verified against real flips.
+ */
+#define OP2_SLIDER_GPIO1   34
+#define OP2_SLIDER_GPIO2   77
+
+static void op2_slider_thread(void *param, wait_result_t wr) __attribute__((noreturn));
+
+static void
+op2_slider_thread(__unused void *param, __unused wait_result_t wr)
+{
+	thread_set_thread_name(current_thread(), "op2.slider");
+	volatile uint32_t *tlmm = (volatile uint32_t *)ml_io_map(OP2_HK_TLMM_PHYS, OP2_HK_TLMM_SIZE);
+	if (tlmm == NULL) {
+		IOLog("OP2 SLIDER: TLMM not mapped\n");
+		return;
+	}
+	uint32_t cfg1 = tlmm[OP2_HK_CFG(OP2_SLIDER_GPIO1) / 4], io1 = tlmm[OP2_HK_INOUT(OP2_SLIDER_GPIO1) / 4];
+	uint32_t cfg2 = tlmm[OP2_HK_CFG(OP2_SLIDER_GPIO2) / 4], io2 = tlmm[OP2_HK_INOUT(OP2_SLIDER_GPIO2) / 4];
+	char initline[160];
+	snprintf(initline, sizeof(initline), "OP2 SLIDER: pins 34/77 before cfg/io %08x/%08x, %08x/%08x", cfg1, io1, cfg2, io2);
+	IOLog("%s\n", initline);
+	op2_keep("%s", initline);
+	/* Internal pull-ups (PULL bits [1:0] = 3, DIR bit 9 = input): without them the switch pins float and GPIO 77 read
+	 * constant 0 with GPIO 34 bouncing, which made bottom mode flicker and re-trigger Focus. */
+	tlmm[OP2_HK_CFG(OP2_SLIDER_GPIO1) / 4] = (cfg1 & ~((1U << 9) | 0x3u)) | 0x3u;
+	tlmm[OP2_HK_CFG(OP2_SLIDER_GPIO2) / 4] = (cfg2 & ~((1U << 9) | 0x3u)) | 0x3u;
+	IOSleep(5);
+	cfg1 = tlmm[OP2_HK_CFG(OP2_SLIDER_GPIO1) / 4]; io1 = tlmm[OP2_HK_INOUT(OP2_SLIDER_GPIO1) / 4];
+	cfg2 = tlmm[OP2_HK_CFG(OP2_SLIDER_GPIO2) / 4]; io2 = tlmm[OP2_HK_INOUT(OP2_SLIDER_GPIO2) / 4];
+	snprintf(initline, sizeof(initline), "OP2 SLIDER: pull-ups on, after cfg/io %08x/%08x, %08x/%08x", cfg1, io1, cfg2, io2);
+	IOLog("%s\n", initline);
+	op2_keep("%s", initline);
+
+	uint32_t last_pair = (io1 & 1) | ((io2 & 1) << 1), cur_raw = ~0u;
+	for (;;) {
+		IOSleep(25);
+		uint32_t a = tlmm[OP2_HK_INOUT(OP2_SLIDER_GPIO1) / 4] & 1;
+		uint32_t b = tlmm[OP2_HK_INOUT(OP2_SLIDER_GPIO2) / 4] & 1;
+		uint32_t pair = a | (b << 1);
+		if (pair != last_pair) {
+			last_pair = pair;
+			continue;                       /* need two equal samples (50 ms) */
+		}
+		if (pair == cur_raw) {
+			continue;
+		}
+		cur_raw = pair;
+		uint32_t k1 = a, k2 = b, mode;
+		const char *pos;
+		if (k2 == 0) {
+			mode = 2;
+			pos = "bottom (Focus)";
+		} else if (k1 == 1) {
+			mode = 1;
+			pos = "middle (silence)";
+		} else {
+			mode = 0;
+			pos = "top (normal)";
+		}
+		char line[128];
+		snprintf(line, sizeof(line), "OP2 SLIDER: key1=%u key2=%u (raw %u) -> %s", k1, k2, pair, pos);
+		IOLog("%s\n", line);
+		op2_keep("%s", line);
+		op2_audio_set_slider_mode(mode);
+	}
+}
+
+static void
+op2_slider_start(void)
+{
+	static bool started;
+	int on = 1;
+	PE_parse_boot_argn("op2slider", &on, sizeof(on));
+	if (!on || started) {
+		return;
+	}
+	started = true;
+	thread_t th;
+	if (kernel_thread_start(op2_slider_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
 	}
 }
 
@@ -710,6 +808,7 @@ OP2Buttons::start(IOService *provider)
 	gOP2Buttons = this;
 	op2_homekey_start();
 	op2_keys_start();
+	op2_slider_start();
 	/*
 	 * iOS 15 (2026-12-04): registered only when the first Home press is needed (op2_home_button_post). Visible from
 	 * boot, it sent SpringBoard into CoreMedia, where it waited on the crash-looping mediaserverd and the UI never

@@ -39,7 +39,7 @@ static const uint8_t kUUID[16] = { 0x56, 0x95, 0xe8, 0x1b, 0xf5, 0x05, 0x3b, 0x3
 static int gPatched = -1;                         /* imports pointed here, -1: file not seen */
 static const char *gBase;
 
-static struct { const char *name; void *mine, *real; } gWant[4];
+static struct { const char *name; void *mine, *real; } gWant[6];
 
 /* ---------------------------------------------------------------- what VirtualAudio calls instead */
 
@@ -47,6 +47,29 @@ static uint64_t
 my_MGGetProductType(void)
 {
 	return MODEL;
+}
+
+/* iPhone 6s Plus answers DeviceSupportsSiriBargeIn, which turns on VirtualAudio's "expanse" mode; expanse demands a
+ * tap (reference) input stream on the speaker and throws "TapStream is enabled by policy but not found", dropping our
+ * OP2NullAudio from DeviceManager. Ours is output-only, so keep expanse off (2026-12-23). */
+static bool (*real_MGGetBoolAnswer)(CFStringRef);
+static bool (*real_os_feature_enabled)(const char *, const char *);
+
+static bool
+my_MGGetBoolAnswer(CFStringRef key)
+{
+	if (key && (CFEqual(key, CFSTR("DeviceSupportsSiriBargeIn")) ||
+	    CFEqual(key, CFSTR("DeviceSupportsStereoAudioRecording"))))
+		return false;
+	return real_MGGetBoolAnswer ? real_MGGetBoolAnswer(key) : false;
+}
+
+static bool
+my_os_feature_enabled(const char *sub, const char *feat)
+{
+	if (sub && feat && strcmp(sub, "VirtualAudio") == 0 && strcmp(feat, "expanseEnabled") == 0)
+		return false;
+	return real_os_feature_enabled ? real_os_feature_enabled(sub, feat) : false;
 }
 
 /* one kind of message at most 12 times: some come with every buffer */
@@ -131,7 +154,7 @@ imageAdded(const struct mach_header *mh32, intptr_t slide)
 		op2_log("shim: imports cannot be changed: %d", kr);
 		return;
 	}
-	for (unsigned k = 0; k < 4; k++) {
+	for (unsigned k = 0; k < 6; k++) {
 		for (unsigned long i = 0; gWant[k].real && i < size / sizeof(void *); i++) {
 			if (got[i] == gWant[k].real) {
 				got[i] = gWant[k].mine;
@@ -146,15 +169,18 @@ imageAdded(const struct mach_header *mh32, intptr_t slide)
 static void
 wanted(void)
 {
-	static const char *const names[4] = { "MGGetProductType", "_os_log_impl", "_os_log_error_impl", "os_log_type_enabled" };
-	void *const mine[4] = { (void *)my_MGGetProductType, (void *)my_os_log_impl, (void *)my_os_log_impl,
-		(void *)my_os_log_type_enabled };
+	static const char *const names[6] = { "MGGetProductType", "_os_log_impl", "_os_log_error_impl", "os_log_type_enabled",
+		"MGGetBoolAnswer", "_os_feature_enabled_impl" };
+	void *const mine[6] = { (void *)my_MGGetProductType, (void *)my_os_log_impl, (void *)my_os_log_impl,
+		(void *)my_os_log_type_enabled, (void *)my_MGGetBoolAnswer, (void *)my_os_feature_enabled };
 	dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
-	for (unsigned k = 0; k < 4; k++) {
+	for (unsigned k = 0; k < 6; k++) {
 		gWant[k].name = names[k];
 		gWant[k].mine = mine[k];
 		gWant[k].real = dlsym(RTLD_DEFAULT, names[k]);
 	}
+	real_MGGetBoolAnswer = (void *)gWant[4].real;
+	real_os_feature_enabled = (void *)gWant[5].real;
 }
 
 /* ---------------------------------------------------------------- guard */
@@ -223,7 +249,21 @@ New_VirtualAudio_PlugIn(CFAllocatorRef alloc, CFUUIDRef type)
 			return;
 		}
 		real = (void *(*)(CFAllocatorRef, CFUUIDRef))dlsym(h, "New_VirtualAudio_PlugIn");
-		op2_log("shim: loaded, imports changed 0x%x (0xf wanted), factory %s", gPatched, real ? "found" : "missing");
+		op2_log("shim: loaded, imports changed 0x%x (0x3f wanted), factory %s", gPatched, real ? "found" : "missing");
+#ifndef OP2VA_TEST
+		/* Model 94 sets policy word 0x674924 to 2, which makes VirtualAudio build Speaker as an SPP aggregate
+		 * of mode 1 (0x29d0ac -> 1): AggregateDevice_Simple then requires >= 1 input stream on Speaker and
+		 * throws at AggregateDevice_Simple.cpp:95. Value 1 selects aggregate mode 0 (no input streams) and
+		 * the plain speaker effect 'sprt' instead of speakerphone 'clsp'. */
+		if (gBase) {
+			((void (*)(void))(gBase + 0x4c548))();
+			volatile uint32_t *mode = (volatile uint32_t *)(gBase + 0x674924);
+			uint32_t was = *mode;
+			*mode = 1;
+			op2_log("shim: speaker policy mode %u -> %u (flags 0x%x)", was, *mode,
+			    *(volatile uint32_t *)(gBase + 0x674938));
+		}
+#endif
 	});
 	if (real == NULL)
 		return NULL;

@@ -132,6 +132,31 @@ main(__attribute__((unused)) int argc, char **argv)
 			dup2(fd, i);
 		_exit(server());
 	}
+	pid_t spid = fork();
+	if (spid == 0) {
+		setsid();
+		signal(SIGHUP, SIG_IGN);
+		chdir("/");
+		if (access("/usr/local/bin/op2sliderd", X_OK) != 0)
+			_exit(0);
+		for (;;) {
+			pid_t c = fork();
+			if (c == 0) {
+				int fd = open("/private/var/tmp/op2sliderd-stdout.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+				if (fd >= 0) {
+					dup2(fd, 1);
+					dup2(fd, 2);
+				}
+				execl("/usr/local/bin/op2sliderd", "op2sliderd", (char *)NULL);
+				_exit(127);
+			}
+			int st = 0;
+			while (c > 0 && waitpid(c, &st, 0) < 0 && errno == EINTR)
+				;
+			say("OP2 SLIDER: op2sliderd ended (status 0x%x)\n", "", st);
+			sleep(5);
+		}
+	}
 	argv[0] = (char *)REAL;
 	execv(REAL, argv);
 	return 1;

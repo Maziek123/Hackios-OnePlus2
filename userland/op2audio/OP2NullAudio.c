@@ -20,7 +20,19 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <fcntl.h>
+#include <math.h>
 #include <unistd.h>
+
+/* Hardware volume as far as VirtualAudio's OutputVolumeControl is concerned: it checks HasProperty('vdb#') on the
+ * physical device (its "+0xb7 supports HW volume" flag), reads the AudioValueRange { min dB, max dB } from 'vdb#',
+ * then sets 'vold' (Float32 dB). VirtualAudio's own DSP chain is empty here, so applying the gain to the samples
+ * ourselves is what makes its VolumeMode 0 (HardwareOnly) path audible and keeps its software-volume path unused. */
+#define kVolumeRangeDb   0x76646223u              /* 'vdb#' */
+#define kVolumeDb        0x766f6c64u              /* 'vold' */
+#define kVolumeScalar    0x766f6c6du              /* 'volm' */
+#define kMinVolumeDb     (-60.0)
+static _Atomic float gVolumeDb = 0.0f;
+static _Atomic float gGain = 1.0f;
 
 #define kPlugIn       kAudioObjectPlugInObject   /* 1 */
 #define kDevice       2
@@ -38,6 +50,18 @@
 #define op2_log(...)  ((void)0)
 #endif
 #define kModelUID     "OP2NullAudio_Model"
+
+static void
+setVolumeDb(float db)
+{
+	if (db < (float)kMinVolumeDb)
+		db = (float)kMinVolumeDb;
+	if (db > 0.0f)
+		db = 0.0f;
+	atomic_store(&gVolumeDb, db);
+	atomic_store(&gGain, db <= (float)kMinVolumeDb ? 0.0f : powf(10.0f, db / 20.0f));
+	op2_log("speaker: volume %.1f dB (gain %.3f)", (double)db, (double)atomic_load(&gGain));
+}
 
 static AudioServerPlugInHostRef gHost;
 static atomic_uint gRefs = 1;
@@ -207,6 +231,11 @@ propSize(AudioObjectID obj, const AudioObjectPropertyAddress *a)
 			return sizeof(AudioValueRange);
 		case kAudioDevicePropertyPreferredChannelsForStereo:
 			return 2 * sizeof(UInt32);
+		case kVolumeRangeDb:
+			return sizeof(AudioValueRange);
+		case kVolumeDb:
+		case kVolumeScalar:
+			return sizeof(Float32);
 		}
 		return 0;
 	case kStream:
@@ -277,7 +306,8 @@ IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, c
 	if (propSize(obj, a) == 0)
 		return kAudioHardwareUnknownPropertyError;
 	/* sample rate and formats accept their only value */
-	*out = (obj == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
+	*out = (obj == kDevice && (a->mSelector == kAudioDevicePropertyNominalSampleRate ||
+	    a->mSelector == kVolumeDb || a->mSelector == kVolumeScalar)) ||
 	    (obj == kStream && (a->mSelector == kAudioStreamPropertyVirtualFormat ||
 	    a->mSelector == kAudioStreamPropertyPhysicalFormat));
 	return 0;
@@ -363,6 +393,15 @@ GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, cons
 			((UInt32 *)out)[1] = 2;
 			*outSize = 2 * sizeof(UInt32);
 			return 0;
+		case kVolumeRangeDb: {
+			AudioValueRange r = { kMinVolumeDb, 0.0 };
+			PUT(AudioValueRange, r);
+		}
+		case kVolumeDb: PUT(Float32, atomic_load(&gVolumeDb));
+		case kVolumeScalar: {
+			float s = (float)((atomic_load(&gVolumeDb) - kMinVolumeDb) / -kMinVolumeDb);
+			PUT(Float32, s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s);
+		}
 		}
 		break;
 	case kStream:
@@ -396,6 +435,17 @@ SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj, pid_t pid, cons
     UInt32 qs, const void *q, UInt32 inSize, const void *in)
 {
 	(void)d; (void)pid; (void)qs; (void)q;
+	if (obj == kDevice && a->mSelector == kVolumeDb && inSize >= sizeof(Float32)) {
+		setVolumeDb(*(const Float32 *)in);
+		return 0;
+	}
+	if (obj == kDevice && a->mSelector == kVolumeScalar && inSize >= sizeof(Float32)) {
+		float s = *(const Float32 *)in;
+		if (s < 0.0f) s = 0.0f;
+		if (s > 1.0f) s = 1.0f;
+		setVolumeDb((float)(kMinVolumeDb * (1.0 - (double)s)));
+		return 0;
+	}
 	if (obj == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate && inSize == sizeof(Float64))
 		return (*(const Float64 *)in == kRate) ? 0 : kAudioHardwareIllegalOperationError;
 	if (obj == kStream && (a->mSelector == kAudioStreamPropertyVirtualFormat ||
@@ -424,10 +474,11 @@ passOn(const float *in, UInt32 frames)
 		if (gDev < 0)
 			return;
 	}
+	float gain = atomic_load(&gGain);
 	while (frames) {
 		UInt32 n = frames < 1024 ? frames : 1024;
 		for (UInt32 i = 0; i < 2 * n; i++) {
-			float v = in[i] * 32767.0f;
+			float v = in[i] * gain * 32767.0f;
 			out[i] = v >= 32767.0f ? 32767 : v <= -32767.0f ? -32767 : v == v ? (int16_t)v : 0;
 		}
 		if (write(gDev, out, n * 4) < 0) {
