@@ -70,7 +70,15 @@ def main():
     dtb_blob = os.path.join(repo_root, "dtb", "control_exp", "dtbs.blob")
     kernel_out = os.path.join(out_dir, "shim_kernel.bin")
 
-    ramdisk = args.payload if args.payload else os.path.join(repo_root, "dtb", "boot_unpacked", "ramdisk")
+    ramdisk = args.payload
+    if not ramdisk:
+        for cand in ("out/op2-hardware-payload.bin", "dtb/boot_unpacked/ramdisk"):
+            p = os.path.join(repo_root, cand)
+            if os.path.isfile(p):
+                ramdisk = p
+                break
+    if not ramdisk or not os.path.isfile(ramdisk):
+        parser.error("no payload found: pass --payload out/op2-hardware-payload.bin (or build it via tools/build-ios15-i2.sh --no-xnu)")
     boot_img = os.path.join(repo_root, args.output)
     mkbootimg = os.path.join(repo_root, "tools", "mkbootimg.py")
 

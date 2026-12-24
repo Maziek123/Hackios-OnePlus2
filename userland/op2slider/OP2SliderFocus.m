@@ -2,10 +2,11 @@
  * op2sliderd (OnePlus 2, iOS 15, 2026-12-24): alert-slider Focus controller.
  *
  * Kernel slider thread (OP2Buttons.cpp) sets kern.op2slidermode: 0 = top (normal), 1 = middle (silence; kernel also
- * mutes the speaker itself), 2 = bottom (Focus mode). This daemon polls kern.op2slidermode (150 ms) and turns iOS 15
+ * mutes the speaker itself), 2 = bottom (Focus mode). This daemon polls kern.op2slidermode (100 ms) and turns iOS 15
  * Focus on/off through DoNotDisturb.framework's client classes.
  *
- * Run with no arguments: daemon loop (started by /Library/LaunchDaemons/com.op2.sliderd.plist as root).
+ * Run with no arguments: daemon loop (supervised by /usr/local/bin/op2ssh as root; do NOT also install
+ * userland/op2slider/com.op2.sliderd.plist into LaunchDaemons, or two daemons would run).
  *   op2sliderd --probe          list methods of the DND classes used, to stdout and /var/tmp/op2sliderd.log
  *   op2sliderd --focus on|off   turn Focus on/off once (for testing from ssh or serial shell)
  */

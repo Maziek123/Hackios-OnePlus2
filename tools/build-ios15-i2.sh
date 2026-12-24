@@ -3,7 +3,7 @@
 # (no eMMC, no root file system, one CPU); it writes its log to ramoops and the deadline restarts it into TWRP.
 #   tools/build-ios15-i2.sh              # kernel (tools/build-ios15.sh MSM8994) + out/xnu-boot.img
 #   tools/build-ios15-i2.sh --no-xnu     # repackage only
-#   DEADLINE=60 tools/build-ios15-i2.sh  # op2_deadline in seconds (default 40; the user: 120 s is too long)
+#   DEADLINE=60 tools/build-ios15-i2.sh  # op2_deadline in seconds (default 300, as setup.sh; CPUS default 4)
 #   EXTRA="kt=6" tools/build-ios15-i2.sh # extra boot-args
 #   RAMDISK=out/ios15-test-rd.img tools/build-ios15-i2.sh   # root image as md0 (+ rd=md0); tools/mk-ios15-test-rd.sh
 # Boot it like every image, from TWRP (arms the BCB cookie, then fastboot boot; never flashes):
@@ -13,11 +13,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # -enable_kprintf_spam: xnu-8020 DEVELOPMENT kernels drop kprintf without it. debug=0x8 (DB_KPRT) sends kprintf to
-# the console; startup_debug=1 prints each startup step; cpus=${CPUS:-1} (I9 D6: the secondary-CPU entry is ported; CPUS=2 to try).
+# the console; startup_debug=1 prints each startup step; cpus=${CPUS:-4} (I9 D6: the secondary-CPU entry is ported; default 4).
 # KFLAGS (2026-12-05): the debug part, overridable for speed tests (KFLAGS="-v debug=0x8 serial=3 startup_debug=1"
 # drops kprintf: per-frame and per-call kernel traces stop costing CPU).
 KFLAGS="${KFLAGS:--v debug=0x8 serial=3 -enable_kprintf_spam startup_debug=1}"
-CMDLINE="$KFLAGS cpus=${CPUS:-1} keepsyms=1 op2_deadline=${DEADLINE:-40}${RAMDISK:+ rd=md0}${EXTRA:+ $EXTRA}"
+CMDLINE="$KFLAGS cpus=${CPUS:-4} keepsyms=1 op2_deadline=${DEADLINE:-300}${RAMDISK:+ rd=md0}${EXTRA:+ $EXTRA}"
 if [ ${#CMDLINE} -ge 250 ]; then
   echo "cmdline is ${#CMDLINE} bytes; the payload holds 255. Trim it." >&2; exit 1
 fi

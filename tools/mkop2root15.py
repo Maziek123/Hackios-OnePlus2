@@ -202,6 +202,49 @@ def tweak_audio(root):
         shutil.move(va, os.path.join(off, 'VirtualAudio.plugin'))
     print(f"  [AUDIO] VirtualAudio.plugin in /Library/Audio/Plug-Ins/HAL.op2-off: "
           f"{os.path.isdir(os.path.join(off, 'VirtualAudio.plugin'))}")
+    # Today's sound (SOUND-PLAN.md step 6): our shim bundle sits in HAL/VirtualAudio.plugin and loads Apple's
+    # untouched binary from HAL.op2-off, patching model, policy and MGGetBoolAnswer/_os_feature_enabled_impl.
+    vsrc = os.path.join(REPO_ROOT, 'out/op2audio-ios15/VirtualAudio.plugin')
+    if not os.path.isdir(vsrc):
+        sys.exit("out/op2audio-ios15/VirtualAudio.plugin missing: run userland/op2audio/build-ios15.sh")
+    vdst = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin')
+    if os.path.isdir(vdst):
+        shutil.rmtree(vdst)
+    shutil.copytree(vsrc, vdst)
+    print(f"  [AUDIO] VA shim installed at /Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin")
+
+
+def tweak_op2_userland(root):
+    """
+    Userland binaries installed on the phone today (2026-12-24), in preallocated zero-padded slots so later builds
+    update them in place from TWRP with tools/op2hfsw.py write (no delete/put, no reflash). Rebuild from source with:
+      bash userland/op2video/build.sh     -> out/op2video/libop2video.dylib (kernel DYLD inserts it into SpringBoard)
+      bash userland/op2slider/build.sh    -> out/op2slider/op2sliderd (supervised by /usr/local/bin/op2ssh)
+      bash tools/build-op2ssh.sh         -> out/op2ssh/op2ssh (embeds dash/dropbear; forks the op2sliderd supervisor)
+    The LaunchDaemon plist userland/op2slider/com.op2.sliderd.plist is deliberately NOT installed: op2ssh already
+    supervises op2sliderd and running both would start two daemons. Built before this root-only script runs (setup.sh
+    builds them as the normal user, or run the three build scripts above yourself) so out/ never becomes root-owned.
+    """
+    MiB = 1 << 20
+    for rel, size, src, script in (
+        ('usr/local/lib/libop2video.dylib', 4 * MiB, 'out/op2video/libop2video.dylib', 'bash userland/op2video/build.sh'),
+        ('usr/local/bin/op2sliderd', 1 * MiB, 'out/op2slider/op2sliderd', 'bash userland/op2slider/build.sh'),
+        ('usr/local/bin/op2ssh', 4 * MiB, 'out/op2ssh/op2ssh', 'bash tools/build-op2ssh.sh'),
+    ):
+        full_src = os.path.join(REPO_ROOT, src)
+        if not os.path.isfile(full_src):
+            sys.exit(f"{src} missing: run {script} (as your normal user, before sudo mkop2root15.py)")
+        data = open(full_src, 'rb').read()
+        if len(data) > size:
+            sys.exit(f"{src} is {len(data)} bytes; its slot is {size}")
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as f:
+            f.write(data)
+            f.write(b'\0' * (size - len(data)))
+        safe_chown(path, 0, 0)
+        os.chmod(path, 0o755)
+        print(f"  [USERLAND] /{rel}: {size}-byte slot ({len(data)} bytes of {src})")
 
 
 def tweak_prefs(root):
@@ -307,6 +350,7 @@ def tweak_only(img):
         tweak_audio(mnt)
         tweak_prefs(mnt)
         tweak_gpu_slots(mnt)
+        tweak_op2_userland(mnt)
         tweak_journal(mnt)
         check_root(mnt)
         check_owners(mnt)
@@ -362,6 +406,7 @@ def main():
             tweak_audio(dst_mnt)
             tweak_prefs(dst_mnt)
             tweak_gpu_slots(dst_mnt)
+            tweak_op2_userland(dst_mnt)
             tweak_journal(dst_mnt)
             check_root(dst_mnt)
             check_owners(dst_mnt)

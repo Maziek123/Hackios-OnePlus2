@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # After the phone is back in TWRP: save the previous boot's kernel log and
 # print a short health summary (CPU clock, display perf, crashes, panics).
+# Also writes the 14-byte boot-recovery BCB cookie at offset 0 of misc (saved misc words at the end stay intact).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SERIAL="${SERIAL:?set SERIAL=<serial>, the phone serial from adb devices: none is kept in the repo}"

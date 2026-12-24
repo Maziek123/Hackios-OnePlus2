@@ -3,7 +3,8 @@
 # Sources (not in git), unpacked in out/shell: dash-0.5.12 and dropbear-2026.94; checksums below are of their archives.
 #   6a474ac46e8b0b32916c4c60df694c82058d3297d8b385b74508030ca4a8f28a  dash-0.5.12.tar.gz (gondor.apana.org.au/~herbert/dash)
 #   e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81  dropbear-2026.94.tar.bz2 (matt.ucc.asn.au/dropbear)
-# The public key let in: OP2_SSH_PUB, default ~/.ssh/op2_ios15.pub. Builds only; nothing goes to the phone.
+# The public key let in: OP2_SSH_PUB, default ~/.ssh/op2_ios15.pub. Builds only unless --install is passed.
+#   SERIAL=<serial> bash tools/build-op2ssh.sh --install   # also write /usr/local/bin/op2ssh in place (phone in TWRP)
 # HOST_TEST=1: builds dropbear and dash for this Mac instead, into out/op2ssh/host (the test on 127.0.0.1).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -66,3 +67,12 @@ $CC -O2 -Wall -Wextra -DDASH_BIN="\"$OUT/dash\"" -DBOX_BIN="\"$OUT/op2box\"" -DD
   -DSCP_BIN="\"$OUT/scp\"" -DAUTHKEYS_BIN="\"$OUT/authorized_keys\"" -o "$OUT/op2ssh" userland/op2ssh/op2ssh.c
 strip -x "$OUT/op2ssh"; codesign -s - -i com.op2.ssh --force "$OUT/op2ssh"
 ls -l "$OUT" | awk '{print $5, $9}'
+if [ "${1:-}" = "--install" ]; then
+  : "${SERIAL:?set SERIAL=<serial>, the phone serial from adb devices}"
+  SLOT=/usr/local/bin/op2ssh
+  python3 -I tools/op2hfsw.py --adb "$SERIAL" replay
+  python3 -I tools/op2hfsw.py --adb "$SERIAL" write "$SLOT" 0 "$OUT/op2ssh"
+  n=$(stat -f %z "$OUT/op2ssh")
+  python3 -I tools/op2hfsw.py --adb "$SERIAL" read "$SLOT" 0 "$n" "$OUT/op2ssh.check"
+  cmp "$OUT/op2ssh" "$OUT/op2ssh.check" && rm -f "$OUT/op2ssh.check" && echo "installed $SLOT ($n bytes), verified"
+fi

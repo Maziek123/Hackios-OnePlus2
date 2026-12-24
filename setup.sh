@@ -408,8 +408,9 @@ fresh_install() {
 		fi
 
 		# --- prerequisites and free space ---
-		[ -d out/op2audio-ios15/OP2NullAudio.driver ] || die "out/op2audio-ios15/OP2NullAudio.driver is missing: the builder
-  installs this silent audio device and stops without it. Build it first: bash userland/op2audio/build-ios15.sh"
+		[ -f out/op2audio-ios15/OP2NullAudio.driver/OP2NullAudio ] && [ -f out/op2audio-ios15/VirtualAudio.plugin/VirtualAudio ] || die "audio bundles missing: the builder installs OP2NullAudio.driver and the VirtualAudio shim bundle and stops without them. Build them first: bash userland/op2audio/build-ios15.sh"
+		[ -f out/shell/dash-0.5.12/src/dash -o -d out/shell/dash-0.5.12 ] || { [ -d out/shell/dash-0.5.12 ] && [ -d out/shell/dropbear-2026.94 ]; } || die "SSH sources missing: tools/build-op2ssh.sh needs out/shell/dash-0.5.12 and out/shell/dropbear-2026.94"
+		[ -f "${OP2_SSH_PUB:-$HOME/.ssh/op2_ios15.pub}" ] || die "SSH public key missing: ${OP2_SSH_PUB:-$HOME/.ssh/op2_ios15.pub} (needed by tools/build-op2ssh.sh)"
 		[ -f out/op2metal-ios15/OP2Metal.bundle/OP2Metal ] && [ -f out/mesa-ios15/out/op2mtl.dylib ] || {
 			note "Note: the GPU userland is not built (out/op2metal-ios15, out/mesa-ios15): its slots on the volume stay"
 			note "      empty (zeros). Build it (userland/OP2Metal/build-ios15.sh, tools/mesa-ios15.sh) for metal>=2,"
@@ -426,7 +427,7 @@ fresh_install() {
 		[ $(( avail + have )) -ge "$need" ] || die "not enough free disk space for the build; free $(human_gb $(( need - avail - have ))) more."
 
 		# --- build ---
-		cmd="sudo python3 tools/mkop2root15.py $(q "$IPSW")"
+		cmd="bash userland/op2video/build.sh && bash userland/op2slider/build.sh && bash tools/build-op2ssh.sh && sudo python3 tools/mkop2root15.py $(q "$IPSW")"
 		cat <<EOF
 
 ${B}Build the iOS root filesystem${N}
@@ -435,12 +436,17 @@ ${B}Build the iOS root filesystem${N}
     and keeps Apple's file owners
   * extracts $ROOT_DMG ($(human_gb "$ROOTDMG_SIZE")) next to the output, creates a 12 GiB case-sensitive journaled
     HFS+ image, copies the whole root filesystem into it and applies the generic tweaks; several minutes or more
+  * builds libop2video.dylib (with the SpringBoard ringer HUD hook), op2sliderd and op2ssh as your normal user first,
+    then runs mkop2root15.py with sudo to install them into slots (along with the audio VA shim) on the image
   * writes $ROOTFS_IMG$( [ "$have" -gt 0 ] && echo " (REPLACES the existing one)"); nothing on the phone changes
 EOF
 		if [ "$DRY_RUN" = 1 ]; then
 			echo "--dry-run: not run."
 		else
 			confirm "Run it now?" || { echo "nothing built."; exit 0; }
+			bash userland/op2video/build.sh || die "userland/op2video/build.sh failed (needed for libop2video.dylib)"
+			bash userland/op2slider/build.sh || die "userland/op2slider/build.sh failed (needed for op2sliderd)"
+			bash tools/build-op2ssh.sh || die "tools/build-op2ssh.sh failed (needed for op2ssh)"
 			set +e
 			sudo python3 tools/mkop2root15.py "$IPSW"
 			rc=$?
