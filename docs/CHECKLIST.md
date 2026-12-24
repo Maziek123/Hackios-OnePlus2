@@ -50,10 +50,11 @@ covers it. Items still open are in the same order as the original to-do list (mo
   set to the Mac's (`/private/var/db/timezone/localtime`); see
   [HANDOVER §5](HANDOVER-IOS15.md#5-what-is-in-the-kernel-all-on-ios15) and
   [Findings of 17 December](HANDOVER-IOS15.md#findings-of-17-december-tried-on-the-phone-only-where-it-says-so).
-- [x] **OnePlus 2 own alert slider** Top - normal, middle - silent mode on, bottom - focus mode on.
+- [x] **OnePlus 2 own alert slider:** Top - normal, middle - silent mode on, bottom - focus mode on.
 
 ## To do, most important first
 
+- [ ] **Fingerprint:** because why not? + fits as iphone 6s plus have touch id
 - [ ] **Wi-Fi leftovers: switch, forget a network, other networks, speed** — see
   [IOS15-WIFI.md, what iOS 15 userland still needs](IOS15-WIFI.md#what-ios-15-userland-still-needs).
 - [ ] **TrollStore: test installing an app** — packaged in `ipa/TrollStore.ipa`; installing an IPA is untested
