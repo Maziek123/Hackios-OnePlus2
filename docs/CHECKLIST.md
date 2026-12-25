@@ -73,7 +73,12 @@ covers it. Items still open are in the same order as the original to-do list (mo
 - [ ] **Vibration** — not started.
 - [ ] **GPS** — not started.
 - [ ] **Motion sensors** — not started.
-- [ ] **Flashlight** — not started.
+- [x] **Flashlight** — works on OnePlus 2: Control Center torch button and brightness slider turn the QPNP flash LED
+  on/off and set brightness (25 December). Kernel driver `/dev/op2torch` (`bsd/dev/op2_torch.c`, default max 180 s on)
+  plus `libop2video.dylib` hooks (`userland/op2video/op2torchhook.m`) in SpringBoard (`AVFlashlight hasFlashlight`) and
+  `mediaserverd` (`FigFlashlight` callers get an `OP2TorchVendor` via `BWFigCaptureDeviceVendor`).
+  Requires `FlashlightModule.bundle/Info.plist` `UIRequiredDeviceCapabilities` removed on rootfs (MobileGestalt
+  `camera-flash` is 0 without camera). Camera itself is still not ported.
 - [ ] **App Library background** — the black background was fixed on 17 December; the blur is still lighter than
   on an iPhone ([ARCTURUS-PORT.md](ARCTURUS-PORT.md#app-library-background-fixed-17-december-2026)).
 - [ ] **Wallpaper colours and previews** — the two Settings > Wallpaper previews are grey; the colour workaround

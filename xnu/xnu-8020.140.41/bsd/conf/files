@@ -161,6 +161,7 @@ bsd/dev/op2_usb.c			standard
 bsd/dev/op2_rpm.c			standard
 bsd/dev/op2_adsp.c			standard
 bsd/dev/op2_audio.c			standard
+bsd/dev/op2_torch.c			standard
 bsd/dev/op2_wlan.c			standard
 bsd/dev/op2_a80211.c			standard
 bsd/dev/mem.c				standard

@@ -1074,6 +1074,8 @@ bsdinit_task(void)
 	{
 		extern void op2_clock_restore(void);   /* bsd/dev/op2_clock.c: clock chip + saved offset */
 		op2_clock_restore();
+		extern void op2_torch_init(void);      /* bsd/dev/op2_torch.c: /dev/op2torch flashlight */
+		op2_torch_init();
 	}
 #endif
 	load_init_program(p);
