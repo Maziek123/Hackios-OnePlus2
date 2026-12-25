@@ -77,8 +77,19 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/conf.h>
+#include <sys/errno.h>
+#include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/uio_internal.h>
+#include <miscfs/devfs/devfs.h>
 #include "op2_rpm.h"
 #include "op2_ath10k.h"
+
+/* BSD_KERNEL_PRIVATE declaration in sys/systm.h is not visible to IOKit C++ objects. */
+extern "C" int seltrue(dev_t dev, int which, struct proc *p);
 
 #ifndef OP2_WIFI_BT
 #define OP2_WIFI_BT 1   /* iOS 15 Bluetooth bring-up (boot-arg bt); see the top of the file */
@@ -1191,10 +1202,162 @@ bt_step2(void)
 			snprintf(a, sizeof(a), "BT STEP 2 FAIL: no byte from the chip at 115200 (by itself, to get version, to HCI "
 			    "Reset); cts %s", (rd(gBtUart, UDM_ISR) & UDM_ISR_CTS) ? "1" : "0");
 		}
+	} else {
+		/* Read-only HCI identity queries: the controller's NVM BD_ADDR, HCI/company version, buffer sizes, local name. */
+		static const uint8_t rd_ver[]  = { 0x01, 0x03, 0x10, 0x00 };   /* HCI_Read_Local_Version_Information */
+		static const uint8_t rd_bd[]   = { 0x01, 0x09, 0x10, 0x00 };   /* HCI_Read_BD_ADDR */
+		static const uint8_t rd_buf[]  = { 0x01, 0x05, 0x10, 0x00 };   /* HCI_Read_Buffer_Size */
+		static const uint8_t rd_name[] = { 0x01, 0x14, 0x10, 0x00 };   /* HCI_Read_Local_Name */
+		uint8_t ver[64], bd[64], bs[64], nm[64];
+		uint32_t lv = bt_hci("read local version", rd_ver, sizeof(rd_ver), ver, sizeof(ver));
+		uint32_t lb = bt_hci("read BD_ADDR", rd_bd, sizeof(rd_bd), bd, sizeof(bd));
+		(void)bt_hci("read buffer size", rd_buf, sizeof(rd_buf), bs, sizeof(bs));
+		(void)bt_hci("read local name", rd_name, sizeof(rd_name), nm, sizeof(nm));
+		for (uint32_t i = 0; i + 11 <= lb; i++) {
+			if (bd[i] == 0x04 && bd[i + 1] == 0x0e && bd[i + 3] == 0x01 && bd[i + 4] == 0x09 && bd[i + 5] == 0x10) {
+				snprintf(a, sizeof(a), "BT STEP 2 PASS: HCI Reset ok, BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x "
+				    "(local version %u bytes)", bd[i + 6], bd[i + 7], bd[i + 8], bd[i + 9], bd[i + 10], bd[i + 11], lv);
+				break;
+			}
+		}
 	}
 	(void)bt_reset_line(false);   /* back in reset until the next step needs it */
 	wr(gBtUart, UDM_CR, UDM_CR_RX_DIS | UDM_CR_TX_DIS);
 	bt_summary(a);
+}
+
+/* ---------------------------------------------------------------------------------------------------- */
+/* /dev/uart.bluetooth (bt>=4): H4 HCI transport for iOS's userspace bluetoothd                          */
+
+static volatile bool gBtDevOpen;
+
+static int
+bt_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	char why[200] = "", a[220];
+	uint8_t ans[96];
+	if (!gGcc || !gTlmm) {
+		return ENXIO;
+	}
+	if (gBtUart == NULL) {
+		gBtUart = (volatile uint32_t *)ml_io_map(W_BTUART_PHYS, 0x1000);
+	}
+	if (gBtUart == NULL) {
+		return ENXIO;
+	}
+	if (bt_chip_power() != NULL || !bt_uart_clocks(why, sizeof(why))) {
+		B_LOG("dev open: power/clocks failed: %s", why);
+		return EIO;
+	}
+	if (!bt_reset_line(false)) {
+		return EIO;
+	}
+	for (uint32_t p = PIN_BT_TX; p <= PIN_BT_RFR; p++) {
+		wr(gTlmm, TLMM_CFG(p), (2u << 2) | (7u << 6));
+	}
+	bt_uart_init();
+	IOSleep(20);
+	(void)bt_uart_recv(ans, sizeof(ans), 20);
+	if (!bt_reset_line(true)) {
+		return EIO;
+	}
+	IOSleep(50);
+	uint32_t got = bt_uart_recv(ans, sizeof(ans), 500);
+	hex_line(a, sizeof(a), ans, got);
+	B_LOG("dev open: %u bytes after reset: %s", got, a);
+	gBtDevOpen = true;
+	return 0;
+}
+
+static int
+bt_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	gBtDevOpen = false;
+	if (gBtUart != NULL) {
+		wr(gBtUart, UDM_CR, UDM_CR_RX_DIS | UDM_CR_TX_DIS);
+	}
+	return 0;
+}
+
+static int
+bt_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	uint8_t buf[256];
+	uint32_t got = 0;
+	if (!gBtDevOpen || gBtUart == NULL) {
+		return ENXIO;
+	}
+	for (int i = 0; i < 10 && got == 0; i++) {
+		got = bt_uart_recv(buf, sizeof(buf), 5);
+		if (got == 0) {
+			IOSleep(3);
+		}
+	}
+	if (got == 0) {
+		return EWOULDBLOCK;
+	}
+	return uiomove((caddr_t)buf, got, uio);
+}
+
+static int
+bt_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	uint8_t buf[512];
+	size_t n = (size_t)uio->uio_resid_64;
+	int error;
+	if (!gBtDevOpen || gBtUart == NULL) {
+		return ENXIO;
+	}
+	if (n > sizeof(buf)) {
+		n = sizeof(buf);
+	}
+	error = uiomove((caddr_t)buf, n, uio);
+	if (error) {
+		return error;
+	}
+	if (!bt_uart_send(buf, (uint32_t)n)) {
+		B_LOG("dev write: UART did not take %zu bytes", n);
+		return EIO;
+	}
+	return 0;
+}
+
+static const struct cdevsw bt_dev_cdevsw = {
+	.d_open = bt_dev_open, .d_close = bt_dev_close, .d_read = bt_dev_read, .d_write = bt_dev_write,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL,
+	.d_select = (select_fcn_t *)seltrue, .d_mmap = eno_mmap, .d_strategy = eno_strat,
+	.d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = 0,
+};
+
+/* Called from bsd_init.c after devfs is ready (bt>=4), so /dev/uart.bluetooth exists before launchd starts
+ * bluetoothd. op2_wifi_start()/wifi_thread can run before devfs is ready, so it cannot create devfs nodes. */
+extern "C" bool
+op2_bt_dev_init(void)
+{
+	int bt = 0;
+	PE_parse_boot_argn("bt", &bt, sizeof(bt));
+	if (bt < 4) {
+		return false;
+	}
+	if (gGcc == NULL) {
+		gGcc = (volatile uint32_t *)ml_io_map(W_GCC_PHYS, 0x2000);
+	}
+	if (gTlmm == NULL) {
+		gTlmm = (volatile uint32_t *)ml_io_map(W_TLMM_PHYS, 0x4000);
+	}
+	if (gGcc == NULL || gTlmm == NULL) {
+		B_LOG("%s", "dev init: ml_io_map failed");
+		return false;
+	}
+	int major = cdevsw_add(-1, &bt_dev_cdevsw);
+	void *node = (major >= 0) ? devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
+	    "uart.bluetooth") : NULL;
+	B_LOG("dev init: cdevsw_add major %d, devfs node %p", major, node);
+	if (node == NULL) {
+		return false;
+	}
+	B_LOG("%s", "dev init: /dev/uart.bluetooth ready");
+	return true;
 }
 #endif /* OP2_WIFI_BT */
 
@@ -1353,8 +1516,12 @@ static void __attribute__((noreturn))
 wifi_thread(__unused void *param, __unused wait_result_t wr_)
 {
 	IOSleep(120000);
-	gGcc = (volatile uint32_t *)ml_io_map(W_GCC_PHYS, 0x2000);
-	gTlmm = (volatile uint32_t *)ml_io_map(W_TLMM_PHYS, 0x4000);
+	if (gGcc == NULL) {
+		gGcc = (volatile uint32_t *)ml_io_map(W_GCC_PHYS, 0x2000);
+	}
+	if (gTlmm == NULL) {
+		gTlmm = (volatile uint32_t *)ml_io_map(W_TLMM_PHYS, 0x4000);
+	}
 	gParf = (volatile uint32_t *)ml_io_map(W_PARF_PHYS, 0x2000);
 	gPhy = (volatile uint32_t *)ml_io_map(W_PHY_PHYS, 0x1000);
 	gDbi = (volatile uint32_t *)ml_io_map(W_DBI_PHYS, 0x1000);

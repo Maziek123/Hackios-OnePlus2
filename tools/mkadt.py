@@ -241,6 +241,19 @@ def build(seed=None, qemu=False, nvram=False):
                 ('reg', u64(0xf9924000 - SOC_BASE, 0x1000)),
             ])
         )
+        # OP2_ADT_BT=1 (opt-in): bluetoothd looks up IODeviceTree services "marconi-bt" and "bluetooth" and reads
+        # local-mac-address before opening /dev/uart.bluetooth. This is the QCA6174's own BD_ADDR from
+        # HCI_Read_BD_ADDR (bt=3 probe), so bluetoothd's address matches the controller's NVM.
+        if os.environ.get('OP2_ADT_BT') == '1':
+            bt_addr = bytes([0x00, 0xad, 0x5a, 0x00, 0x00, 0x00])
+            for bt_name in ('marconi-bt', 'bluetooth'):
+                arm_io_children.append(
+                    node(bt_name, [
+                        ph(),
+                        ('compatible', cstr('marconi-bt') + cstr('bluetooth')),
+                        ('local-mac-address', bt_addr),
+                    ])
+                )
 
     arm_io = node('arm-io', [
         ph(),
@@ -290,7 +303,11 @@ def build(seed=None, qemu=False, nvram=False):
                     'device-perf-memory-class', 'large-format-phone', 'compatible-device-fallback',
                     'compatible-app-variant', 'graphics-featureset-class', 'graphics-featureset-fallbacks')
             real_product.props = [(k, f, v) for k, f, v in real_product.props if k in keep]
-            real_product.children = []
+            # OP2_ADT_CAMERA_CHILD=1 keeps only product/camera (its `flash` property is what MobileGestalt
+            # reads for camera-flash, which Control Center's flashlight button and lock-screen torch require).
+            real_product.children = ([c for c in real_product.children
+                                      if dict((k, v) for k, f, v in c.props).get('name') == b'camera\0']
+                                     if os.environ.get('OP2_ADT_CAMERA_CHILD') == '1' else [])
     product = [real_product] if real_product is not None else []
 
     options = [node('options', [ph()])]

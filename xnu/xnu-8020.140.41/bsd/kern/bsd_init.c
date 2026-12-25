@@ -1076,6 +1076,8 @@ bsdinit_task(void)
 		op2_clock_restore();
 		extern void op2_torch_init(void);      /* bsd/dev/op2_torch.c: /dev/op2torch flashlight */
 		op2_torch_init();
+		extern bool op2_bt_dev_init(void);     /* iokit/Kernel/arm/OP2Wifi.cpp: /dev/uart.bluetooth (bt>=4) */
+		op2_bt_dev_init();
 	}
 #endif
 	load_init_program(p);

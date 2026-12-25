@@ -291,7 +291,7 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 		ramoops_puts("  No ramdisk present in /chosen.\n");
 	}
 
-	char cmdline[256];
+	char cmdline[608];
 	if (fdt_chosen_str(fdt_addr, "bootargs", cmdline, sizeof(cmdline))) {
 		ramoops_puts("  Bootargs        : ");
 		ramoops_puts(cmdline);

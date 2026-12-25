@@ -13,8 +13,8 @@ Payload layout (little endian, all offsets from payload start):
   0x030  u64   kernel_end_va  end of the highest segment (page aligned)
   0x038  u64   phys_base      kernel-managed RAM (from ADT dram-base)
   0x040  u64   mem_size       kernel-managed RAM size (from ADT dram-size)
-  0x048  char  cmdline[256]   BOOT_LINE_LENGTH in xnu-4903 is 256
-  0x148  seg[nsegs] { u64 vmaddr, vmsize, file_off(in payload), file_size }
+  0x048  char  cmdline[608]   BOOT_LINE_LENGTH from xnu-8020 pexpert/pexpert/arm64/boot.h
+  0x2a8  seg[nsegs] { u64 vmaddr, vmsize, file_off(in payload), file_size }
 """
 import argparse, os, struct, sys
 
@@ -23,9 +23,9 @@ import adt  # noqa: E402
 
 LC_SEGMENT_64, LC_UNIXTHREAD, LC_DYLD_CHAINED_FIXUPS = 0x19, 0x5, 0x80000034
 PAGE = 0x1000  # 4 KB pages on ARMv8.0 / MSM8994
-BOOT_LINE_LENGTH = 256
+BOOT_LINE_LENGTH = 608   # xnu-8020 pexpert/pexpert/arm64/boot.h (xnu-4903 was 256)
 CMDLINE = 0x48
-SEG_TABLE = CMDLINE + BOOT_LINE_LENGTH  # 0x148
+SEG_TABLE = CMDLINE + BOOT_LINE_LENGTH  # 0x2a8
 
 
 def parse_macho(buf):

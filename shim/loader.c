@@ -11,7 +11,7 @@
 #include "fdt.h"
 #include "loader.h"
 
-#define BOOT_LINE_LENGTH	256	/* the payload's command line (tools/mkpayload.py) */
+#define BOOT_LINE_LENGTH	608	/* xnu-8020 pexpert/pexpert/arm64/boot.h (tools/mkpayload.py) */
 #define XNU_BOOT_LINE_LENGTH	608	/* xnu-8020 pexpert/pexpert/arm64/boot.h (xnu-4903: 256) */
 #define PAGE_4K			0x1000UL
 
@@ -70,7 +70,7 @@ struct boot_args {
 	uint64_t memSizeActual;
 };
 
-_Static_assert(__builtin_offsetof(struct payload, segs) == 0x148, "payload header offset");
+_Static_assert(__builtin_offsetof(struct payload, segs) == 0x2a8, "payload header offset");
 _Static_assert(__builtin_offsetof(struct boot_args, Video) == 40, "boot_args Video offset");
 _Static_assert(__builtin_offsetof(struct boot_args, CommandLine) == 108, "boot_args CommandLine offset");
 _Static_assert(__builtin_offsetof(struct boot_args, bootFlags) == 720, "boot_args bootFlags offset (xnu-8020)");
