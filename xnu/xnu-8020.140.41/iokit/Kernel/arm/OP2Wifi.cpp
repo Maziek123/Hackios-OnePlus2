@@ -62,9 +62,9 @@
  *  - Started by the OP2Wifi IOService (iokit/KernelConfigTables.cpp, on IOResources) instead of main's
  *    op2_threaddump_start (osfmk/arm64/op2_snapshot.c, not on ios15). The thread still waits 120 s first, now
  *    counted from IOKit matching (a few seconds into the boot): RPM (OP2GPU) and SPMI (OP2Battery) are up by then.
- *  - The Bluetooth part (boot-arg bt) is compiled out (OP2_WIFI_BT 0): not Wi-Fi, never passed its step 2 on main,
- *    and it would add register writes (BLSP2 UART clocks, pins 45-48, PM8994 GPIO 19) nobody has approved for
- *    iOS 15. bt=N is ignored and logged.
+ *  - The Bluetooth part (boot-arg bt) is enabled (OP2_WIFI_BT 1) for bring-up on iOS 15. The QCA6174's BT side
+ *    shares the chip's CNSS power with Wi-Fi (bt_vreg, L30, bootstrap 112, WLAN_EN 113, cnss.c), so bt=2/3 now
+ *    runs that same power-on sequence before touching BLSP2 UART2 (pins 45-48) and PM8994 GPIO 19.
  *  - Default unchanged: without boot-arg wifi (or wifi=0) nothing touches the Wi-Fi hardware.
  */
 
@@ -81,7 +81,7 @@
 #include "op2_ath10k.h"
 
 #ifndef OP2_WIFI_BT
-#define OP2_WIFI_BT 0   /* iOS 15: the Bluetooth part of main's file is not built (see the top of the file) */
+#define OP2_WIFI_BT 1   /* iOS 15 Bluetooth bring-up (boot-arg bt); see the top of the file */
 #endif
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -912,15 +912,34 @@ bt_result(bool alive, const char *when)
 	bt_summary(line);
 }
 
+/* QCA6174 BT shares the chip's CNSS power with Wi-Fi (cnss.c: vregs, 2 ms, bootstrap high, 10 ms, WLAN_EN high, 10 ms).
+ * bt_qca6174 only names bt_vreg/S4/L30 and PM8994 GPIO 19; WLAN_EN (TLMM 113) and bootstrap (TLMM 112) come from
+ * the cnss node. Without WLAN_EN the whole chip stays off and the BT UART is silent even with GPIO 19 released. */
+static const char *
+bt_chip_power(void)
+{
+	if (!ldo_on(30, 1800000, 0)) {
+		return "FAIL: RPM did not ack L30 (vdd-bt-xtal)";
+	}
+	const char *why = bt_vreg_on(true);
+	if (why != NULL) {
+		return why;
+	}
+	IOSleep(2);
+	pin_out(PIN_BOOTSTRAP, 7, true);
+	IOSleep(10);
+	pin_out(PIN_WLAN_EN, 7, true);
+	IOSleep(10);
+	B_LOG("%s", "chip power on: bt_vreg, L30, bootstrap, WLAN_EN");
+	return NULL;
+}
+
 static void
 bt_step1(void)
 {
-	/* 1. Supplies (bt_power.c: vdd-io S4 1.8 V always on, vdd-xtal L30 1.8 V, vdd-pa bt_vreg). */
-	if (!ldo_on(30, 1800000, 0)) {
-		bt_summary("FAIL: RPM did not ack L30 (vdd-bt-xtal)");
-		return;
-	}
-	const char *why = bt_vreg_on(true);
+	/* 1. Supplies and CNSS power (bt_power.c: vdd-io S4 1.8 V always on, vdd-xtal L30 1.8 V, vdd-pa bt_vreg;
+	 *    cnss.c: bootstrap 112, WLAN_EN 113). */
+	const char *why = bt_chip_power();
 	if (why != NULL) {
 		bt_summary(why);
 		return;
@@ -1113,11 +1132,7 @@ bt_step2(void)
 {
 	char why[200], a[220];
 	uint8_t ans[96];
-	if (!ldo_on(30, 1800000, 0)) {
-		bt_summary("BT STEP 2 FAIL: RPM did not ack L30 (vdd-bt-xtal)");
-		return;
-	}
-	const char *vr = bt_vreg_on(true);
+	const char *vr = bt_chip_power();
 	if (vr != NULL) {
 		bt_summary(vr);
 		return;
