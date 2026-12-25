@@ -34,6 +34,10 @@ ALLOC = 0x1005c6670         # malloc(size in w0)
 INIT = 0x10021f22c          # init(ptr in x0, size in w1)
 SIZE = 904                  # same allocation as the ACI BT branch (0x100266394)
 INIT_SIZE = 2000            # same second argument as 0x1002663a0
+TRANSPORT_GETENV = 0x10012b06c  # bl getenv("BT_HCI_TRANSPORT")
+TRANSPORT_CONT = 0x10012b070    # cbz x0, plist fallback
+H4_STRING = 0x10064b970          # "H4\0" in __cstring
+H4_CAVE = 0x1002662f0            # right after the lazy-singleton trampoline
 EXPECTED_SIZE = 7913808     # iOS 15.6 19G71 /usr/sbin/bluetoothd
 
 
@@ -86,6 +90,17 @@ def patch(data):
     for i, w in enumerate(seq):
         struct.pack_into('<I', out, BASE - 0x100000000 + 4 * i, w)
     struct.pack_into('<I', out, GETTER - 0x100000000, b(GETTER, BASE))
+    # Force H4 UART transport: iOS 15's default AppleBTMgmt/AppleBTHci client needs
+    # IOBluetoothFamily.kext, which this port does not have. Returning "H4" from
+    # getenv("BT_HCI_TRANSPORT") makes bluetoothd open /dev/uart.bluetooth instead.
+    h4 = [
+        adrp(H4_CAVE, H4_STRING & ~0xfff, 0),          # adrp x0, 0x10064b000
+        0x91000000 | ((H4_STRING & 0xfff) << 10),       # add x0, x0, #0x970  ("H4")
+        b(H4_CAVE + 8, TRANSPORT_CONT),                # continue with x0 = "H4"
+    ]
+    for i, w in enumerate(h4):
+        struct.pack_into('<I', out, H4_CAVE - 0x100000000 + 4 * i, w)
+    struct.pack_into('<I', out, TRANSPORT_GETENV - 0x100000000, b(TRANSPORT_GETENV, H4_CAVE))
     return bytes(out)
 
 
