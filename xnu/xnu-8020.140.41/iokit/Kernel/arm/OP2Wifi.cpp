@@ -1074,28 +1074,72 @@ bt_uart_send(const uint8_t *b, uint32_t n)
 	return wait_bits(u, UDM_SR, UDM_SR_TXEMT, true, 20000);   /* gone out of the shifter (at 115200: 87 us a byte) */
 }
 
-/* whatever arrives in ms milliseconds (full FIFO words, then a partial word pushed out by a forced stale event) */
+/* bytes popped from a 32-bit FIFO word that didn't fit in the previous caller's max (lossless stream) */
+static uint8_t gBtRxCarry[8];
+static uint32_t gBtRxCarryLen;
+
+/* Lossless byte-stream read for up to max bytes within ms milliseconds.
+ *
+ * UART_DM rules (same as Linux msm_poll_get_char_dm):
+ *  - Only read UDM_RF when UDM_SR.RXRDY is set. Reading UDM_RF on an empty FIFO returns stale bus data
+ *    (the previous H4 header bytes!), which injects phantom "04 0e ..." events into bluetoothd and
+ *    desynchronizes H4 framing until ByteStream asserts.
+ *  - On RXRDY the FIFO has a 32-bit word: take all 4 bytes and keep overflow in gBtRxCarry.
+ *  - Partial tail (<4 bytes still in the RX packing buffer, RXFS bits 9:7 != 0): after ~1 ms quiet do
+ *    FORCE_STALE, then ONLY pop RF if RXRDY actually became set, and keep exactly pend bytes (the rest of
+ *    that single popped word is padding). Never loop popping a second word here. */
 static uint32_t
 bt_uart_recv(uint8_t *out, uint32_t max, uint32_t ms)
 {
 	volatile uint32_t *u = gBtUart;
 	uint32_t got = 0, quiet = 0;
-	for (uint32_t t = 0; t < ms * 10; t++) {   /* 100 us steps */
+	while (gBtRxCarryLen != 0 && got < max) {
+		uint32_t i;
+		out[got++] = gBtRxCarry[0];
+		gBtRxCarryLen--;
+		for (i = 0; i < gBtRxCarryLen; i++) {
+			gBtRxCarry[i] = gBtRxCarry[i + 1];
+		}
+	}
+	for (uint32_t t = 0; got < max && t < ms * 10; t++) {   /* 100 us steps */
 		if (rd(u, UDM_SR) & UDM_SR_RXRDY) {
 			uint32_t w = rd(u, UDM_RF);
-			for (uint32_t k = 0; k < 4 && got < max; k++) {
-				out[got++] = (uint8_t)(w >> (8 * k));
+			for (uint32_t k = 0; k < 4; k++) {
+				uint8_t b = (uint8_t)(w >> (8 * k));
+				if (got < max) {
+					out[got++] = b;
+				} else if (gBtRxCarryLen < sizeof(gBtRxCarry)) {
+					gBtRxCarry[gBtRxCarryLen++] = b;
+				}
 			}
 			quiet = 0;
 			continue;
 		}
-		uint32_t pend = (rd(u, UDM_RXFS) >> 7) & 7u;   /* characters in the packing buffer (less than a word) */
-		if (pend != 0 && ++quiet >= 20) {           /* 2 ms with no new word: the rest of a message */
-			wr(u, UDM_CR, UDM_CMD_FORCE_STALE);
-			IODelay(50);
-			uint32_t w = rd(u, UDM_RF);
-			for (uint32_t k = 0; k < pend && k < 4 && got < max; k++) {
-				out[got++] = (uint8_t)(w >> (8 * k));
+		uint32_t pend = (rd(u, UDM_RXFS) >> 7) & 7u;
+		if (pend != 0 && ++quiet >= 10) {           /* 1 ms quiet: flush the partial tail */
+			pend = (rd(u, UDM_RXFS) >> 7) & 7u;
+			if (pend != 0) {
+				uint32_t w = 0;
+				bool have = false;
+				wr(u, UDM_CR, UDM_CMD_FORCE_STALE);
+				for (uint32_t q = 0; q < 20; q++) {
+					if (rd(u, UDM_SR) & UDM_SR_RXRDY) {
+						w = rd(u, UDM_RF);
+						have = true;
+						break;
+					}
+					IODelay(2);
+				}
+				if (have) {
+					for (uint32_t k = 0; k < pend && k < 4; k++) {
+						uint8_t b = (uint8_t)(w >> (8 * k));
+						if (got < max) {
+							out[got++] = b;
+						} else if (gBtRxCarryLen < sizeof(gBtRxCarry)) {
+							gBtRxCarry[gBtRxCarryLen++] = b;
+						}
+					}
+				}
 			}
 			wr(u, UDM_CR, UDM_CMD_RESET_STALE);
 			wr(u, UDM_DMRX, 0xFFFFFFu);
@@ -1230,6 +1274,7 @@ bt_step2(void)
 /* /dev/uart.bluetooth (bt>=4): H4 HCI transport for iOS's userspace bluetoothd                          */
 
 static volatile bool gBtDevOpen;
+static uint32_t gBtDevRefs;
 
 static int
 bt_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
@@ -1238,6 +1283,11 @@ bt_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unus
 	uint8_t ans[96];
 	if (!gGcc || !gTlmm) {
 		return ENXIO;
+	}
+	if (gBtDevRefs != 0) {
+		gBtDevRefs++;
+		B_LOG("dev open: already open (refs %u)", gBtDevRefs);
+		return 0;
 	}
 	if (gBtUart == NULL) {
 		gBtUart = (volatile uint32_t *)ml_io_map(W_BTUART_PHYS, 0x1000);
@@ -1265,14 +1315,20 @@ bt_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unus
 	uint32_t got = bt_uart_recv(ans, sizeof(ans), 500);
 	hex_line(a, sizeof(a), ans, got);
 	B_LOG("dev open: %u bytes after reset: %s", got, a);
+	gBtRxCarryLen = 0;
 	gBtDevOpen = true;
+	gBtDevRefs = 1;
 	return 0;
 }
 
 static int
 bt_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	if (gBtDevRefs == 0 || --gBtDevRefs != 0) {
+		return 0;
+	}
 	gBtDevOpen = false;
+	wakeup((void *)&gBtDevOpen);
 	if (gBtUart != NULL) {
 		wr(gBtUart, UDM_CR, UDM_CR_RX_DIS | UDM_CR_TX_DIS);
 	}
@@ -1284,17 +1340,42 @@ bt_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	uint8_t buf[256];
 	uint32_t got = 0;
+	size_t cap = (size_t)uio->uio_resid_64;
 	if (!gBtDevOpen || gBtUart == NULL) {
 		return ENXIO;
 	}
-	for (int i = 0; i < 10 && got == 0; i++) {
-		got = bt_uart_recv(buf, sizeof(buf), 5);
-		if (got == 0) {
-			IOSleep(3);
+	if (cap > sizeof(buf)) {
+		cap = sizeof(buf);
+	}
+	if (cap == 0) {
+		return 0;
+	}
+	/* bluetoothd's POSIX RxLoop (0x100055a74) sets the next read() count from H4 rxData()'s return value
+	 * (e.g. 5 bytes for the next header), so read() must never pull or copy more than uio->uio_resid_64
+	 * bytes. Block until HCI bytes arrive; msleep with PCATCH returns EINTR/ERESTART on signals/exit, and
+	 * EWOULDBLOCK on a normal timeout (keep waiting on timeout). */
+	while (gBtDevOpen) {
+		got = bt_uart_recv(buf, (uint32_t)cap, 4);
+		if (got != 0) {
+			break;
+		}
+		struct timespec ts;
+		ts.tv_sec = 0;
+		ts.tv_nsec = 10000000;   /* 10 ms */
+		int sr = msleep((void *)&gBtDevOpen, NULL, PWAIT | PCATCH, "btuart", &ts);
+		/* msleep returns EWOULDBLOCK on a normal timeout: keep waiting. Only a signal or thread
+		 * cancellation (EINTR / ERESTART) or close() ends the read with EOF so RxLoop can exit. */
+		if (sr == EINTR || sr == ERESTART) {
+			return 0;
 		}
 	}
-	if (got == 0) {
-		return EWOULDBLOCK;
+	if (!gBtDevOpen) {
+		return 0;
+	}
+	{
+		char a[3 * 64 + 8];
+		hex_line(a, sizeof(a), buf, got > 64 ? 64 : got);
+		B_LOG("dev read: %u bytes: %s", got, a);
 	}
 	return uiomove((caddr_t)buf, got, uio);
 }
@@ -1318,6 +1399,11 @@ bt_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if (!bt_uart_send(buf, (uint32_t)n)) {
 		B_LOG("dev write: UART did not take %zu bytes", n);
 		return EIO;
+	}
+	{
+		char a[3 * 64 + 8];
+		hex_line(a, sizeof(a), buf, n > 64 ? 64 : (uint32_t)n);
+		B_LOG("dev write: %zu bytes: %s", n, a);
 	}
 	return 0;
 }
@@ -1527,7 +1613,10 @@ wifi_thread(__unused void *param, __unused wait_result_t wr_)
 	gDbi = (volatile uint32_t *)ml_io_map(W_DBI_PHYS, 0x1000);
 	gConf = (volatile uint32_t *)ml_io_map(W_CONF_PHYS, 0x1000);
 #if OP2_WIFI_BT
-	if (gGcc && gTlmm && gBtMode >= 1) {
+	/* bt=1..3: kernel probe only. bt>=4: the probe stays out of the way: /dev/uart.bluetooth belongs to
+	 * bluetoothd (bt_dev_init), and running bt_step2() here 120 s after boot toggles the reset line and
+	 * eats the HCI responses while bluetoothd has the port open. */
+	if (gGcc && gTlmm && gBtMode >= 1 && gBtMode <= 3) {
 		B_LOG("mode %u (%s)", gBtMode, gBtMode == 1 ? "read-only probe" : gBtMode == 2 ?
 		    "step 1: out of reset, the UART lines" : "step 2: the UART, HCI commands");
 		bt_dump("before");
@@ -1538,6 +1627,8 @@ wifi_thread(__unused void *param, __unused wait_result_t wr_)
 		} else {
 			bt_summary("probe only (bt=1): states above; bt=2 takes the chip out of reset");
 		}
+	} else if (gBtMode >= 4) {
+		B_LOG("mode %u (userspace: /dev/uart.bluetooth, no kernel probe)", gBtMode);
 	}
 #endif
 	if (gMode == 0) {
